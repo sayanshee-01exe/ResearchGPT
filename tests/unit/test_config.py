@@ -55,3 +55,33 @@ def test_error_message_explains_how_to_fix(monkeypatch):
     message = str(excinfo.value)
     assert ".env" in message
     assert "token_urlsafe" in message
+
+
+def _memory_config(env: dict) -> list[str]:
+    """Import backend.memory in a fresh interpreter so the reload cannot leak
+    into modules that already copied the old values. dotenv is stubbed, as in
+    load_config, so the developer's .env cannot fill in what `env` leaves out."""
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import dotenv; dotenv.load_dotenv = lambda *a, **k: False; "
+        "from backend import memory; "
+        "print(repr(memory.MEMORY_QDRANT_TIMEOUT_S), repr(memory.MEMORY_EMBED_TIMEOUT_S))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], env={**os.environ, **env},
+        capture_output=True, text=True, check=True,
+    )
+    return result.stdout.split()
+
+
+def test_memory_timeouts_default_to_two_seconds(monkeypatch):
+    monkeypatch.delenv("MEMORY_QDRANT_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("MEMORY_EMBED_TIMEOUT_S", raising=False)
+    assert _memory_config({}) == ["2", "2.0"]
+
+
+def test_memory_timeouts_come_from_environment():
+    assert _memory_config({"MEMORY_QDRANT_TIMEOUT_S": "8", "MEMORY_EMBED_TIMEOUT_S": "4.5"}) == ["8", "4.5"]

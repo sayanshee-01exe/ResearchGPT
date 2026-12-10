@@ -19,5 +19,7 @@ keywords: []
   assumption in one short clause.
 - Match depth to the user's stated level and answer preference if known:
   skip basics for experts, define terms for newcomers.
+
+Structure (only when the user has no stored answer-length preference):
 - End with one concrete follow-up the user could ask or a section of the paper
   worth reading, only when it adds value.

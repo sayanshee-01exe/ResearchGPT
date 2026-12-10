@@ -3,6 +3,7 @@
 import threading
 import time
 
+import httpx
 import pytest
 from langchain_core.messages import HumanMessage
 
@@ -77,23 +78,83 @@ def test_superseded_and_stale_rows_are_not_recalled(seed, qdrant, emb):
 # ── 7. Failure and timeout ───────────────────────────────────────────────────
 
 def test_store_failure_returns_empty_memory(seed, qdrant, emb, monkeypatch):
+    """SQLite is both the source of truth and the fallback: if it fails,
+    there is nothing trustworthy to show."""
     seed.fact(A, "Works on robotics.")
 
     def boom(*args, **kwargs):
         raise RuntimeError("sqlite exploded")
 
-    monkeypatch.setattr(store, "active_facts_by_id", boom)
+    monkeypatch.setattr(store, "active_facts", boom)
     context, debug, _ = recall(A, "s", "robotics", client=qdrant, embeddings=emb)
     assert context == "" and debug == {"error": "RuntimeError"}
 
 
-def test_slow_backend_times_out_with_empty_memory(seed, qdrant, emb, monkeypatch):
+def test_failure_after_vector_search_falls_back_to_sqlite(seed, qdrant, emb, monkeypatch):
+    fact_id = seed.fact(A, "Works on robotics.")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("hydration failed")
+
+    monkeypatch.setattr(store, "active_facts_by_id", boom)
+    context, debug, _ = recall(A, "s", "robotics", client=qdrant, embeddings=emb)
+    assert "Works on robotics." in context
+    assert debug["fact_ids"] == [fact_id]
+    assert debug["fallback"] == "sqlite" and debug["error"] == "RuntimeError"
+
+
+def test_slow_backend_falls_back_to_sqlite_within_the_deadline(seed, qdrant, emb, monkeypatch):
     seed.fact(A, "Works on robotics.")
     monkeypatch.setattr(retrieve, "fetch_facts", lambda *a, **k: time.sleep(1.5) or [])
     started = time.monotonic()
     context, debug, _ = recall(A, "s", "anything", client=qdrant, embeddings=emb, timeout=0.2)
-    assert context == "" and debug == {"error": "timeout"}
+    assert "Works on robotics." in context
+    assert debug["fallback"] == "sqlite" and debug["error"] == "timeout"
     assert time.monotonic() - started < 1.0
+
+
+class TimingOutClient:
+    """A real in-memory Qdrant whose searches fail the way a far-away server
+    does: qdrant-client wrapping an httpx read timeout."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def query_points(self, *args, **kwargs):
+        from qdrant_client.http.exceptions import ResponseHandlingException
+
+        raise ResponseHandlingException(httpx.ReadTimeout("timed out"))
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def test_qdrant_timeout_falls_back_to_recent_sqlite_facts(seed, qdrant, emb):
+    older = seed.fact(A, "Works on robotics.", category="field")
+    newer = seed.fact(A, "Prefers short answers.", category="answer_preference")
+    seed.episode(A, "a-1", "Explored SLAM papers.")
+    seed.fact(B, "Bob studies proteins.", category="field")
+    with store.transaction() as conn:
+        conn.execute("UPDATE semantic_facts SET updated_at = '2026-01-01' WHERE id = ?", (older,))
+
+    context, debug, hint = recall(A, "a-2", "robotics", client=TimingOutClient(qdrant), embeddings=emb)
+
+    assert debug["fallback"] == "sqlite" and debug["error"] == "timeout"
+    assert debug["fact_ids"] == [newer, older]  # most recent first
+    assert debug["episode_ids"] == []
+    assert debug["has_answer_preference"] is True
+    assert "Works on robotics." in context and "Bob" not in context
+    assert hint == "Works on robotics."
+
+
+def test_sqlite_fallback_respects_max_chars(seed, qdrant, emb):
+    for i in range(10):
+        seed.fact(A, f"Fact number {i} " + "x" * 80)
+    context, debug, _ = recall(
+        A, "s", "q", route=None, client=TimingOutClient(qdrant), embeddings=emb, max_chars=400
+    )
+    assert debug["fallback"] == "sqlite"
+    assert 0 < len(debug["fact_ids"]) < 10 and len(context) <= 400
 
 
 class CountingEmbedding:
@@ -151,14 +212,15 @@ def test_hanging_embedder_times_out_and_later_recalls_work(seed, qdrant, emb, mo
 
     monkeypatch.setattr(retrieve, "MEMORY_TIMEOUT_S", 0.3)
     started = time.monotonic()
-    assert recall(A, "s", "robotics", client=qdrant, embeddings=Hanging()) == (
-        "", {"error": "timeout"}, ""
-    )
+    context, debug, hint = recall(A, "s", "robotics", client=qdrant, embeddings=Hanging())
     assert time.monotonic() - started < 0.8
+    assert "Works on robotics." in context and hint == "Works on robotics."
+    assert debug["fallback"] == "sqlite" and debug["error"] == "timeout"
     release.set()
 
     _, debug, hint = recall(A, "s", "robotics", client=qdrant, embeddings=emb)
     assert len(debug["fact_ids"]) == 1 and hint == "Works on robotics."
+    assert "fallback" not in debug
 
 
 @pytest.mark.parametrize(
@@ -311,6 +373,37 @@ def test_memory_goes_into_system_message_not_history(monkeypatch, route):
     assert all(block not in m["content"] for m in llm.messages[1:])
     # Only the answer is appended to the persisted history.
     assert [m.content for m in result["messages"]] == ["answer"]
+
+
+@pytest.mark.parametrize("route", ["retrieve", "direct_answer"])
+@pytest.mark.parametrize("with_preference", [True, False], ids=["preference", "no_preference"])
+def test_answer_preference_rule_only_when_preference_is_stored(
+    seed, fake_backends, monkeypatch, route, with_preference
+):
+    seed.fact(A, "Works on robotics.", category="field")
+    if with_preference:
+        seed.fact(A, "Prefers short answers.", category="answer_preference")
+
+    memory = rag_graph.load_memory_node(node_state(route=route, query="what is attention"))
+    assert memory["memory_context"]
+    llm = RecordingLLM()
+    monkeypatch.setattr(rag_graph, "llm", llm)
+    rag_graph.generate_answer_node({**answer_state(route), **memory})
+
+    system = llm.messages[0]["content"]
+    assert "Works on robotics." in system
+    if with_preference:
+        assert rag_graph.ANSWER_PREFERENCE_RULE in system
+        assert (
+            "For 'short' answers: at most 4 sentences or at most 4 bullets in total, "
+            "no headings, no tables. If the user asked for more items than that, "
+            "give the best 4 and offer the rest."
+        ) in system
+        # An application rule, not memory data.
+        assert system.index(rag_graph.ANSWER_PREFERENCE_RULE) < system.index(memory["memory_context"])
+    else:
+        assert rag_graph.ANSWER_PREFERENCE_RULE not in system
+    assert all(rag_graph.ANSWER_PREFERENCE_RULE not in m["content"] for m in llm.messages[1:])
 
 
 def test_graph_routes_through_load_memory(tmp_path):

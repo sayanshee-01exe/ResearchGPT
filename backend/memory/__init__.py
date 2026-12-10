@@ -35,11 +35,12 @@ MEMORY_TURN_LOG_DAYS = float(os.environ.get("MEMORY_TURN_LOG_DAYS", "7"))
 # ...and every row older than this, consolidated or not.
 MEMORY_TURN_LOG_MAX_DAYS = float(os.environ.get("MEMORY_TURN_LOG_MAX_DAYS", "30"))
 
-# Per-request Qdrant timeout for memory calls. Kept below MEMORY_TIMEOUT_S so a
-# timed-out recall frees its worker quickly instead of after the client's 120s.
-MEMORY_QDRANT_TIMEOUT_S = 2
+# Per-request Qdrant timeout for memory calls. Keep it below MEMORY_TIMEOUT_S so
+# a timed-out recall frees its worker quickly instead of after the client's
+# 120s. Whole seconds: qdrant-client takes an int.
+MEMORY_QDRANT_TIMEOUT_S = int(os.environ.get("MEMORY_QDRANT_TIMEOUT_S", "2"))
 # Same idea for the recall embedder: one attempt, no retries.
-MEMORY_EMBED_TIMEOUT_S = 2
+MEMORY_EMBED_TIMEOUT_S = float(os.environ.get("MEMORY_EMBED_TIMEOUT_S", "2"))
 # Consolidation runs in the background with no deadline, so it can afford to
 # wait and retry rather than leave turns unconsolidated.
 MEMORY_CONSOLIDATE_EMBED_TIMEOUT_S = 30

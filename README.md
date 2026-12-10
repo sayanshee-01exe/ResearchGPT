@@ -145,8 +145,10 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `MEMORY_MODEL` | `gpt-5-mini` | Cheaper model that summarises sessions and extracts facts |
 | `MEMORY_CONSOLIDATE_EVERY` | `6` | Consolidate once a user has this many unconsolidated turns |
 | `MEMORY_CONSOLIDATE_AFTER_HOURS` | `24` | …or once the oldest unconsolidated turn is this old (checked when a turn is logged) |
-| `MEMORY_TIMEOUT_S` | `3` | Recall deadline per turn; on timeout the turn is answered without memory |
+| `MEMORY_TIMEOUT_S` | `3` | Recall deadline per turn; if vector recall misses it, your most recent facts are used straight from SQLite |
 | `MEMORY_MAX_CHARS` | `3200` | Upper bound on the memory block added to the answer prompt |
+| `MEMORY_QDRANT_TIMEOUT_S` | `2` | Per-request timeout (whole seconds) for memory Qdrant calls. Raise it, together with `MEMORY_TIMEOUT_S`, when Qdrant is far from the app |
+| `MEMORY_EMBED_TIMEOUT_S` | `2` | Timeout for embedding the query during recall (no retries) |
 | `MEMORY_TURN_LOG_DAYS` | `7` | Consolidated turns older than this are deleted from the turn log after each successful consolidation |
 | `MEMORY_TURN_LOG_MAX_DAYS` | `30` | In the same step, every turn older than this is deleted, even if it was never consolidated |
 
@@ -171,6 +173,9 @@ Both see only your own messages, never the assistant's answers, and a session's
 consolidated turns older than `MEMORY_TURN_LOG_DAYS` are deleted from the turn log, and so is any
 turn older than `MEMORY_TURN_LOG_MAX_DAYS`, consolidated or not. Consolidation embeds with its own
 patient embedder (30s timeout, 2 retries), since it runs in the background with no deadline.
+Its Qdrant calls are retried up to 3 times with exponential backoff (0.5s, 1s, 2s) on connection
+errors and 5xx responses, never on 4xx; if every retry fails, the turns stay unconsolidated and
+are tried again on a later trigger.
 A candidate becomes a fact only if its evidence is quoted verbatim from **your own message** —
 text from papers, web results or the assistant's answers never counts, so a PDF claiming "the
 user is an expert in X" cannot become a memory. Near-duplicates are merged, and a fact that
@@ -179,8 +184,11 @@ refines or contradicts an older one supersedes it. Each user keeps at most 200 a
 **Read path.** After routing, the `load_memory` node fetches the top relevant facts, the most
 relevant and most recent past sessions (never the current one), and matching skills, all
 under `MEMORY_TIMEOUT_S`. A user with nothing stored gets skills only, with no embedding or
-Qdrant call; otherwise the query is embedded once by a recall-only embedder (2s timeout, no
-retries, sharing the embedding cache) and the vector is reused for both searches. The result is added to the answer's system prompt — never to the chat
+Qdrant call; otherwise the query is embedded once by a recall-only embedder
+(`MEMORY_EMBED_TIMEOUT_S`, no retries, sharing the embedding cache) and the vector is reused
+for both searches. If embedding or Qdrant fails or misses the deadline, recall falls back to
+your most recent facts straight from SQLite (up to `MEMORY_MAX_CHARS`, no past sessions) and
+`memory_debug` records `"fallback": "sqlite"`. The result is added to the answer's system prompt — never to the chat
 history — and is used for personalisation only; factual claims still come from the retrieved
 context. Each turn's `graph_state.memory_debug` lists the fact ids, episode ids and skills used.
 The retrieval agent separately gets a one-line `memory_hint` (≤300 chars, built only from your

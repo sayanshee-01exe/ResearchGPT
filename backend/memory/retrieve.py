@@ -8,6 +8,8 @@ import logging
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
+import httpx
+
 from backend.memory import MEMORY_MAX_CHARS, MEMORY_TIMEOUT_S, store, vectors
 from backend.memory.skills import Skill, select_skills
 
@@ -105,6 +107,10 @@ def format_memory(
         "episode_ids": [e["id"] for e in chosen["episodes"]],
         "skills": [s.name for s in chosen["skills"]],
     }
+    # Tells the answer prompt to let the preference override <skills>. Only
+    # facts that made it into the block count.
+    if any(f["category"] == "answer_preference" for f in chosen["facts"]):
+        debug["has_answer_preference"] = True
     return text, debug
 
 
@@ -135,6 +141,14 @@ def _result(future: Future, deadline: float):
     return future.result(timeout=max(0.0, deadline - time.monotonic()))
 
 
+def _reason(error: Exception) -> str:
+    # qdrant-client wraps transport errors, timeouts included, in `.source`.
+    source = getattr(error, "source", error)
+    if isinstance(source, (TimeoutError, httpx.TimeoutException)):
+        return "timeout"
+    return type(error).__name__
+
+
 def recall(
     user_id: str,
     session_id: str | None,
@@ -146,12 +160,14 @@ def recall(
     timeout: float | None = None,
     max_chars: int | None = None,
 ) -> tuple[str, dict, str]:
-    """(memory_context, memory_debug, memory_hint). Empty context and hint on
-    any error or timeout.
+    """(memory_context, memory_debug, memory_hint).
 
     A user with no stored facts or other-session episodes gets skills only:
     no embedding and no Qdrant call. Otherwise the query is embedded once and
-    the vector shared by the fact and episode searches.
+    the vector shared by the fact and episode searches. If that vector stage
+    fails or times out, the user's most recent active facts, already read from
+    SQLite, are used instead and memory_debug records "fallback": "sqlite".
+    If SQLite itself fails, context and hint are empty.
     """
     timeout = MEMORY_TIMEOUT_S if timeout is None else timeout
     deadline = time.monotonic() + timeout
@@ -160,29 +176,43 @@ def recall(
         _executor.submit(_stored_memory, user_id, session_id),
     ]
     skills_future, stored_future = futures
+
+    def give_up(error: Exception) -> tuple[str, dict, str]:
+        for future in futures:
+            future.cancel()
+        logger.warning("memory recall failed (%s): %s", _reason(error), error)
+        return "", {"error": _reason(error)}, ""
+
     try:
         hint_facts, has_episodes = _result(stored_future, deadline)
-        facts, episodes = [], []
-        if hint_facts or has_episodes:
+    except Exception as e:
+        return give_up(e)
+
+    facts, episodes, fallback = [], [], {}
+    if hint_facts or has_episodes:
+        try:
             futures.append(_executor.submit(vectors.embed, query, embeddings))
             vector = _result(futures[-1], deadline)
             futures.append(_executor.submit(fetch_facts, user_id, vector, client=client))
             futures.append(_executor.submit(fetch_episodes, user_id, session_id, vector, client=client))
             facts = _result(futures[-2], deadline)
             episodes = _result(futures[-1], deadline)
+        except Exception as e:
+            for future in futures[2:]:
+                future.cancel()
+            logger.warning("memory vector recall failed (%s); using SQLite facts", _reason(e))
+            facts, episodes = hint_facts, []
+            fallback = {"fallback": "sqlite", "error": _reason(e)}
+
+    try:
         skills = _result(skills_future, deadline)
-    except TimeoutError:
-        for future in futures:
-            future.cancel()
-        logger.warning("memory recall timed out after %ss", timeout)
-        return "", {"error": "timeout"}, ""
     except Exception as e:
-        logger.warning("memory recall failed: %s", e)
-        return "", {"error": type(e).__name__}, ""
+        return give_up(e)
+
     context, debug = format_memory(
         facts,
         episodes,
         skills,
         MEMORY_MAX_CHARS if max_chars is None else max_chars,
     )
-    return context, debug, format_hint(hint_facts)
+    return context, {**debug, **fallback}, format_hint(hint_facts)

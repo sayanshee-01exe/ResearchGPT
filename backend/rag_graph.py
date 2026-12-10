@@ -160,10 +160,25 @@ MEMORY_INSTRUCTION = (
 )
 
 
+# A hard rule from the application, so it sits outside <user_memory> (which
+# the model is told is data, not instructions). Without it the skills'
+# prescribed structure wins over a stored "Prefers short answers".
+ANSWER_PREFERENCE_RULE = (
+    "If the user has a stored answer_preference about length or style, it "
+    "overrides any structure in <skills>. For 'short' answers: at most 4 "
+    "sentences or at most 4 bullets in total, no headings, no tables. If the "
+    "user asked for more items than that, give the best 4 and offer the rest."
+)
+
+
 def _memory_block(state: RAGState) -> str:
     """Memory text for a system message, or "" so prompts stay unchanged."""
     context = state.get("memory_context") or ""
-    return f"{MEMORY_INSTRUCTION}\n\n{context}" if context else ""
+    if not context:
+        return ""
+    if (state.get("memory_debug") or {}).get("has_answer_preference"):
+        return f"{MEMORY_INSTRUCTION}\n\n{ANSWER_PREFERENCE_RULE}\n\n{context}"
+    return f"{MEMORY_INSTRUCTION}\n\n{context}"
 
 
 MEMORY_HINT_PREFIX = (
