@@ -11,6 +11,7 @@ import ConfirmDialog from "../components/ConfirmDialog";
 import Composer from "../components/Composer";
 import type { SendOptions } from "../components/Composer";
 import HistoryView from "../components/HistoryView";
+import MemoryView from "../components/MemoryView";
 import PlaceholderView from "../components/PlaceholderView";
 import Sidebar from "../components/Sidebar";
 import ThreadView from "../components/ThreadView";
@@ -260,6 +261,7 @@ export default function AppShell() {
           onDeleteSession={requestDelete}
         />
       )}
+      {view === "memory" && <MemoryView />}
       {view in PLACEHOLDER_VIEWS && (
         <PlaceholderView
           title={PLACEHOLDER_VIEWS[view].title}

@@ -1,0 +1,169 @@
+"""Shared test setup.
+
+Dummy credentials are forced *before* any backend module is imported: those
+modules build OpenAI / Qdrant clients at import time and config.py validates
+JWT_SECRET on import. load_dotenv() never overrides variables that are
+already set, so these win over a real .env and no test can reach a real
+service by accident.
+"""
+
+import os
+import tempfile
+
+os.environ["JWT_SECRET"] = "test-secret-" + "x" * 40
+os.environ["OPENAI_API_KEY"] = "sk-test-dummy-key"
+os.environ["QDRANT_URL"] = "http://127.0.0.1:6333"
+os.environ["QDRANT_API_KEY"] = "test-qdrant-key"
+os.environ["TAVILY_API_KEY"] = "tvly-test-dummy"
+# Default memory DB outside the repo. Each test still gets its own (see the
+# memory_db fixture); this only catches a background thread that outlives it.
+os.environ["PAPEER_MEMORY_DB"] = os.path.join(tempfile.mkdtemp(prefix="papeer-test-"), "memory.db")
+
+import pytest  # noqa: E402
+from langchain_core.embeddings import DeterministicFakeEmbedding  # noqa: E402
+from qdrant_client import QdrantClient  # noqa: E402
+
+EMBED_DIM = 64
+
+
+@pytest.fixture(autouse=True)
+def memory_db(tmp_path, monkeypatch):
+    """Every test gets its own memory database, so nothing writes memory.db
+    in the repo — including chat tests that now log turns."""
+    from backend.memory import store
+
+    path = tmp_path / "memory.db"
+    monkeypatch.setattr(store, "DB_PATH", path)
+    return path
+
+
+@pytest.fixture
+def qdrant():
+    return QdrantClient(location=":memory:")
+
+
+@pytest.fixture
+def emb():
+    return DeterministicFakeEmbedding(size=EMBED_DIM)
+
+
+@pytest.fixture
+def fake_backends(monkeypatch, qdrant, emb):
+    """Point the memory modules' *default* Qdrant client and embeddings at
+    fakes, for code paths (API, background trigger) that don't take them as
+    parameters."""
+    from backend import vector_store
+
+    monkeypatch.setattr(vector_store, "qdrant_client", qdrant)
+    monkeypatch.setattr(vector_store, "embeddings", emb)
+    return qdrant, emb
+
+
+class FakeLLM:
+    """Stand-in for a chat model used via `.with_structured_output(Schema)`.
+
+    `responses` maps a schema to a queue of canned results. Each call pops the
+    next one and the last one repeats. An Exception instance is raised, and a
+    callable is called with the messages and its return value used.
+    """
+
+    def __init__(self, responses: dict | None = None):
+        self.responses = {k: list(v) for k, v in (responses or {}).items()}
+        self.calls: list[tuple[type, list]] = []
+
+    def with_structured_output(self, schema):
+        llm = self
+
+        class _Bound:
+            def invoke(self, messages):
+                llm.calls.append((schema, messages))
+                queue = llm.responses.get(schema)
+                if not queue:
+                    raise AssertionError(f"no canned response for {schema.__name__}")
+                item = queue.pop(0) if len(queue) > 1 else queue[0]
+                if isinstance(item, Exception):
+                    raise item
+                if callable(item):
+                    return item(messages)
+                return item
+
+        return _Bound()
+
+    def calls_for(self, schema) -> list[list]:
+        return [messages for s, messages in self.calls if s is schema]
+
+
+@pytest.fixture
+def make_llm():
+    return FakeLLM
+
+
+class MappedEmbedding:
+    """Fixed vectors for chosen texts, so a test can place two facts at an
+    exact cosine similarity, which random fake vectors cannot do."""
+
+    def __init__(self, mapping: dict[str, list[float]], dim: int = EMBED_DIM):
+        self.mapping = mapping
+        self.fallback = DeterministicFakeEmbedding(size=dim)
+
+    def embed_query(self, text: str) -> list[float]:
+        return self.mapping.get(text) or self.fallback.embed_query(text)
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self.embed_query(t) for t in texts]
+
+
+@pytest.fixture
+def mapped_embedding():
+    return MappedEmbedding
+
+
+class Seeder:
+    """Write memory rows + vectors directly, bypassing the summarizer."""
+
+    def __init__(self, client, embeddings):
+        self.client = client
+        self.embeddings = embeddings
+
+    def fact(self, user_id, text, category="research_interest", session_id="s-seed") -> str:
+        import uuid
+
+        from backend.memory import store, vectors
+
+        fact_id = str(uuid.uuid4())
+        with store.transaction() as conn:
+            store.insert_fact(
+                conn, fact_id=fact_id, user_id=user_id, fact=text, category=category,
+                evidence_quote=text, source_session_id=session_id, confidence=0.9,
+            )
+        vectors.upsert_fact(fact_id, user_id, category, self.embeddings.embed_query(text), self.client)
+        return fact_id
+
+    def episode(self, user_id, session_id, summary, updated_at=None) -> str:
+        import uuid
+
+        from backend.memory import store, vectors
+
+        episode_id, point_id = str(uuid.uuid4()), str(uuid.uuid4())
+        with store.transaction() as conn:
+            store.write_episode(
+                conn, episode_id=episode_id, user_id=user_id, session_id=session_id,
+                previous=None, summary=summary, topics=[], papers=[], added_turns=1,
+                started_at=store.now_iso(), vector_id=point_id,
+            )
+            if updated_at:
+                conn.execute("UPDATE episodes SET updated_at = ? WHERE id = ?", (updated_at, episode_id))
+        vectors.upsert_episode(
+            point_id, episode_id, user_id, session_id, self.embeddings.embed_query(summary), self.client
+        )
+        return episode_id
+
+    def turns(self, user_id, session_id, messages, answer="Here is an answer.") -> list[int]:
+        from backend.memory.consolidate import log_turn
+
+        return [log_turn(user_id, session_id, m, answer, "retrieve") for m in messages]
+
+
+@pytest.fixture
+def seed(qdrant, emb):
+    return Seeder(qdrant, emb)

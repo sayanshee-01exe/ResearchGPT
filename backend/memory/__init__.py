@@ -1,0 +1,38 @@
+"""Per-user long-term memory: skills (procedural), facts (semantic) and
+session summaries (episodic).
+
+Config lives here so every memory module reads the same values and tests can
+monkeypatch one place.
+"""
+
+import os
+from typing import get_args
+
+from dotenv import load_dotenv
+
+from backend.models import FactCategory
+
+load_dotenv()
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+# ── Config ───────────────────────────────────────────────────────────────────
+
+MEMORY_ENABLED = _env_bool("MEMORY_ENABLED", True)
+MEMORY_MODEL = os.environ.get("MEMORY_MODEL", "gpt-5-mini")
+MEMORY_CONSOLIDATE_EVERY = int(os.environ.get("MEMORY_CONSOLIDATE_EVERY", "6"))
+MEMORY_CONSOLIDATE_AFTER_HOURS = float(os.environ.get("MEMORY_CONSOLIDATE_AFTER_HOURS", "24"))
+MEMORY_TIMEOUT_S = float(os.environ.get("MEMORY_TIMEOUT_S", "3"))
+MEMORY_MAX_CHARS = int(os.environ.get("MEMORY_MAX_CHARS", "3200"))
+
+# Per-request Qdrant timeout for memory calls. Kept below MEMORY_TIMEOUT_S so a
+# timed-out recall frees its worker quickly instead of after the client's 120s.
+MEMORY_QDRANT_TIMEOUT_S = 2
+
+FACT_CATEGORIES: tuple[str, ...] = get_args(FactCategory)

@@ -3,6 +3,7 @@ import type {
   ChatMessage,
   ChatStreamEvent,
   DocResult,
+  MemoryResponse,
   Session,
   User,
 } from "./types";
@@ -103,6 +104,7 @@ export interface DeleteResult {
   id: string;
   vectors_deleted: boolean;
   checkpoints_deleted: boolean;
+  memory_deleted?: boolean;
 }
 
 /** Deletes the thread along with its embeddings and its chat history. */
@@ -152,6 +154,26 @@ export function loadArxiv(sessionId: string, query: string): Promise<DocResult> 
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ query }),
   }).then(json<DocResult>);
+}
+
+// ── Long-term memory ────────────────────────────────────────────────────────
+
+export function getMemory(): Promise<MemoryResponse> {
+  return fetch(`${BASE}/memory`, { headers: authHeaders() }).then(json<MemoryResponse>);
+}
+
+export function deleteMemoryFact(factId: string): Promise<{ id: string; deleted: boolean }> {
+  return fetch(`${BASE}/memory/facts/${factId}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  }).then(json<{ id: string; deleted: boolean }>);
+}
+
+/** Forgets every fact, past-session summary and logged turn for this user. */
+export function forgetMemory(): Promise<{ deleted: boolean }> {
+  return fetch(`${BASE}/memory`, { method: "DELETE", headers: authHeaders() }).then(
+    json<{ deleted: boolean }>
+  );
 }
 
 // ── Streaming ───────────────────────────────────────────────────────────────

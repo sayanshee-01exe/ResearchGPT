@@ -2624,6 +2624,11 @@ dependencies = [
     { name = "uvicorn", extra = ["standard"] },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "arxiv", specifier = ">=3.0.0" },
@@ -2652,6 +2657,9 @@ requires-dist = [
     { name = "tavily-python", specifier = ">=0.7.24" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.46.0" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=9.0.3" }]
 
 [[package]]
 name = "referencing"
