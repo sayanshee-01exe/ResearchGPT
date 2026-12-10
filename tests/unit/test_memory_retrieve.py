@@ -394,6 +394,11 @@ def test_answer_preference_rule_only_when_preference_is_stored(
     assert "Works on robotics." in system
     if with_preference:
         assert rag_graph.ANSWER_PREFERENCE_RULE in system
+        assert (
+            "For 'short' answers: at most 4 sentences or at most 4 bullets in total, "
+            "no headings, no tables. If the user asked for more items than that, "
+            "give the best 4 and offer the rest."
+        ) in system
         # An application rule, not memory data.
         assert system.index(rag_graph.ANSWER_PREFERENCE_RULE) < system.index(memory["memory_context"])
     else:

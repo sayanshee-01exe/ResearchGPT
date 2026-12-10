@@ -166,7 +166,8 @@ MEMORY_INSTRUCTION = (
 ANSWER_PREFERENCE_RULE = (
     "If the user has a stored answer_preference about length or style, it "
     "overrides any structure in <skills>. For 'short' answers: at most 4 "
-    "sentences, no headings, no tables."
+    "sentences or at most 4 bullets in total, no headings, no tables. If the "
+    "user asked for more items than that, give the best 4 and offer the rest."
 )
 
 
