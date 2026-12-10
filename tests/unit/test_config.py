@@ -59,12 +59,14 @@ def test_error_message_explains_how_to_fix(monkeypatch):
 
 def _memory_config(env: dict) -> list[str]:
     """Import backend.memory in a fresh interpreter so the reload cannot leak
-    into modules that already copied the old values."""
+    into modules that already copied the old values. dotenv is stubbed, as in
+    load_config, so the developer's .env cannot fill in what `env` leaves out."""
     import os
     import subprocess
     import sys
 
     code = (
+        "import dotenv; dotenv.load_dotenv = lambda *a, **k: False; "
         "from backend import memory; "
         "print(repr(memory.MEMORY_QDRANT_TIMEOUT_S), repr(memory.MEMORY_EMBED_TIMEOUT_S))"
     )
