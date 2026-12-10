@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -14,14 +15,23 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, field_validator
 
-from backend import users
+from backend import memory, users
 from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
 from backend.btw_handler import handle_btw
+from backend.memory import store as memory_store
+from backend.memory.consolidate import (
+    forget_fact,
+    forget_session,
+    forget_user,
+    log_turn,
+    maybe_consolidate,
+)
 from backend.paper_loader import load_arxiv, load_document, load_webpage
 from backend.rag_graph import build_graph
 from backend.vector_store import add_paper, delete_session_vectors, list_papers
 
 app = FastAPI(title="ResearchGPT API")
+logger = logging.getLogger(__name__)
 
 app.add_middleware(
     CORSMiddleware,
@@ -272,6 +282,17 @@ def delete_session(session_id: str, user: dict = Depends(get_current_user)):
         # will never be reused — so this must not block the delete.
         checkpoints_deleted = False
 
+    # The session's episode, turn log and the facts learned in it. Same rule
+    # as the checkpoint: a failure must not block deleting the thread — any
+    # leftover facts stay visible in the Memory view, where they can be
+    # deleted individually.
+    memory_deleted = True
+    try:
+        forget_session(user["id"], session_id)
+    except Exception:
+        logger.exception("memory cleanup failed for session %s", session_id)
+        memory_deleted = False
+
     with _sessions_lock:
         sessions_meta = load_sessions()
         sessions_meta.pop(session_id, None)
@@ -281,6 +302,7 @@ def delete_session(session_id: str, user: dict = Depends(get_current_user)):
         "id": session_id,
         "vectors_deleted": vectors_deleted,
         "checkpoints_deleted": checkpoints_deleted,
+        "memory_deleted": memory_deleted,
     }
 
 
@@ -312,6 +334,7 @@ def get_session_messages(session_id: str, user: dict = Depends(get_current_user)
 # Shown to the user while each graph node runs.
 STAGE_LABELS = {
     "router": "Understanding your question",
+    "load_memory": "Recalling past sessions",
     "agent_node": "Choosing where to look",
     "retrieval": "Searching your papers",
     "relevancy_check": "Checking whether that answers it",
@@ -340,6 +363,12 @@ def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_use
             "rewrite_count": 0,
             "deep": req.deep,
             "corpus": req.corpus,
+            # Reset every turn so no memory from a previous turn lingers in
+            # the checkpoint; load_memory fills these in for this turn.
+            "user_id": user["id"],
+            "memory_context": "",
+            "memory_debug": {},
+            "memory_hint": "",
         }
         config = {"configurable": {"thread_id": session_id}}
 
@@ -385,6 +414,15 @@ def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_use
             response_text = final_values.get("answer") or "No response generated."
 
         state_snapshot = _serialize_state(final_values)
+
+        # Feed the write path. Logging is a single insert; consolidation (and
+        # even deciding whether it is due) happens on a background thread.
+        if memory.MEMORY_ENABLED and user.get("id"):
+            try:
+                log_turn(user["id"], session_id, req.message, response_text, final_values.get("route"))
+                maybe_consolidate(user["id"])
+            except Exception:
+                logger.exception("could not log turn for long-term memory")
 
         session_name = None
         if is_first_message:
@@ -488,6 +526,46 @@ def load_arxiv_paper(
         return {"name": loaded_title, "status": "ok"}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+# ── Long-term memory ────────────────────────────────────────────────────────
+
+FACT_FIELDS = ("id", "fact", "category", "source_session_id", "created_at", "updated_at")
+EPISODE_FIELDS = ("id", "session_id", "summary", "topics", "papers", "turn_count", "started_at", "updated_at")
+
+
+@app.get("/api/memory")
+def get_memory(user: dict = Depends(get_current_user)):
+    """Everything the assistant currently remembers about the caller."""
+    facts = memory_store.active_facts(user["id"])
+    episodes = memory_store.list_episodes(user["id"])
+    return {
+        "facts": [{k: f[k] for k in FACT_FIELDS} for f in facts],
+        "episodes": [{k: e[k] for k in EPISODE_FIELDS} for e in episodes],
+    }
+
+
+@app.delete("/api/memory/facts/{fact_id}")
+def delete_memory_fact(fact_id: str, user: dict = Depends(get_current_user)):
+    # Scoped by user id, so another user's fact is indistinguishable from a
+    # missing one.
+    if not forget_fact(user["id"], fact_id):
+        raise HTTPException(status_code=404, detail="Fact not found")
+    return {"id": fact_id, "deleted": True}
+
+
+@app.delete("/api/memory")
+def delete_memory(user: dict = Depends(get_current_user)):
+    """Forget everything: facts, episodes and the turn log, plus their vectors."""
+    try:
+        forget_user(user["id"])
+    except Exception as e:
+        # Rows go first, so a retry only has vectors left to remove.
+        raise HTTPException(
+            status_code=502,
+            detail=f"Memory was deleted but its search index could not be cleared; try again: {e}",
+        )
+    return {"deleted": True}
 
 
 # ── Static frontend (production build, served if present) ──────────────────

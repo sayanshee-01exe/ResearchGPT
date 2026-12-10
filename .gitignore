@@ -229,7 +229,6 @@ CLAUDE.md
 report.md
 
 # tests
-tests/
 graph_diag.ipynb
 
 
@@ -250,4 +249,10 @@ users.json
 # e2e artefacts
 .e2e-data/
 tests/test-results/
+tests/screenshots/.DS_Store
+.DS_Store
 tests/screenshots/
+tests/test-results/
+.DS_Store
+tests/screenshots/
+tests/test-results/

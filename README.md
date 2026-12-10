@@ -33,6 +33,7 @@ Papeer is a Retrieval-Augmented Generation (RAG) application built with LangGrap
 | **Multiple Paper Sources** | Load papers via file upload (PDF, TXT, MD), web URL, or ArXiv ID/title search |
 | **Graph State Inspector** | Each assistant turn exposes an expandable JSON view of the LangGraph state for debugging |
 | **Streaming Responses** | Assistant responses stream token-by-token with a cursor animation |
+| **Long-term Memory** | Remembers your research interests, expertise and answer preferences, and summaries of past sessions, across threads. Review or delete it in the **Memory** view — see [Long-term Memory](#long-term-memory) |
 
 ---
 
@@ -133,6 +134,63 @@ QDRANT_URL=https://your-cluster.qdrant.io
 QDRANT_API_KEY=your-qdrant-api-key
 ```
 
+`.env.example` lists every variable, including `JWT_SECRET` and the optional memory settings below.
+
+### Long-term memory settings (optional)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MEMORY_ENABLED` | `true` | `false` turns memory off: no turn logging and no recall, so answers behave exactly as without memory |
+| `PAPEER_MEMORY_DB` | `memory.db` | SQLite file for facts, session summaries and the turn log |
+| `MEMORY_MODEL` | `gpt-5-mini` | Cheaper model that summarises sessions and extracts facts |
+| `MEMORY_CONSOLIDATE_EVERY` | `6` | Consolidate once a user has this many unconsolidated turns |
+| `MEMORY_CONSOLIDATE_AFTER_HOURS` | `24` | …or once the oldest unconsolidated turn is this old (checked when a turn is logged) |
+| `MEMORY_TIMEOUT_S` | `3` | Recall deadline per turn; on timeout the turn is answered without memory |
+| `MEMORY_MAX_CHARS` | `3200` | Upper bound on the memory block added to the answer prompt |
+| `MEMORY_TURN_LOG_DAYS` | `7` | Consolidated turns older than this are deleted from the turn log after each successful consolidation |
+| `MEMORY_TURN_LOG_MAX_DAYS` | `30` | In the same step, every turn older than this is deleted, even if it was never consolidated |
+
+---
+
+## Long-term Memory
+
+Chat history is per thread, but some things about *you* are worth carrying across threads.
+ResearchGPT keeps three kinds of per-user memory:
+
+| Kind | What | Stored in |
+|---|---|---|
+| **Procedural** | How to answer: `skills/*.md` (answering from papers, comparing papers, literature reviews, explaining concepts). Up to 2 are chosen per turn by route and keywords — no LLM call | The repo |
+| **Semantic** | Durable facts about you, limited to: research interest, field, expertise level, current project, answer preference, tool preference | SQLite `semantic_facts` + Qdrant `papeer_memory_semantic` |
+| **Episodic** | A ≤120-word summary of each past session | SQLite `episodes` + Qdrant `papeer_memory_episodic` |
+
+**Write path.** Each chat turn (never `/btw`) is logged with emails, phone numbers and key-like
+strings masked. After `MEMORY_CONSOLIDATE_EVERY` turns (or `MEMORY_CONSOLIDATE_AFTER_HOURS`), a
+background thread summarises each session and extracts candidate facts with `MEMORY_MODEL`.
+Both see only your own messages, never the assistant's answers, and a session's
+`papers_discussed` keeps only titles you named yourself. After a successful consolidation,
+consolidated turns older than `MEMORY_TURN_LOG_DAYS` are deleted from the turn log, and so is any
+turn older than `MEMORY_TURN_LOG_MAX_DAYS`, consolidated or not. Consolidation embeds with its own
+patient embedder (30s timeout, 2 retries), since it runs in the background with no deadline.
+A candidate becomes a fact only if its evidence is quoted verbatim from **your own message** —
+text from papers, web results or the assistant's answers never counts, so a PDF claiming "the
+user is an expert in X" cannot become a memory. Near-duplicates are merged, and a fact that
+refines or contradicts an older one supersedes it. Each user keeps at most 200 active facts.
+
+**Read path.** After routing, the `load_memory` node fetches the top relevant facts, the most
+relevant and most recent past sessions (never the current one), and matching skills, all
+under `MEMORY_TIMEOUT_S`. A user with nothing stored gets skills only, with no embedding or
+Qdrant call; otherwise the query is embedded once by a recall-only embedder (2s timeout, no
+retries, sharing the embedding cache) and the vector is reused for both searches. The result is added to the answer's system prompt — never to the chat
+history — and is used for personalisation only; factual claims still come from the retrieved
+context. Each turn's `graph_state.memory_debug` lists the fact ids, episode ids and skills used.
+The retrieval agent separately gets a one-line `memory_hint` (≤300 chars, built only from your
+research interest, field and current project facts) to phrase better search queries.
+
+**Deleting.** The **Memory** view lists everything remembered, with a delete button per fact and
+a **Forget everything** button. Deleting a thread also deletes its session summary, its logged
+turns and the facts learned in it. API: `GET /api/memory`, `DELETE /api/memory/facts/{id}`,
+`DELETE /api/memory`.
+
 ---
 
 ## Architecture
@@ -145,6 +203,7 @@ frontend/ (React + Vite + TypeScript UI)
                   ├── backend/rag_graph.py     — LangGraph RAG workflow (router → retrieve/verify/direct → answer)
                   ├── backend/btw_handler.py   — Off-topic /btw handler (streaming, not stored in history)
                   ├── backend/vector_store.py  — Qdrant Cloud vector store with cached embeddings
+                  ├── backend/memory/          — Long-term memory: store, vectors, policy, skills, consolidate, retrieve
                   ├── backend/paper_loader.py  — Multi-source paper loader (PDF, TXT, MD, URL, ArXiv)
                   └── backend/models.py        — Pydantic models for routing and structured LLM outputs
 ```
@@ -157,6 +216,9 @@ User Query
     ▼
  Router (LLM)
     │
+    ▼
+ Load Memory (facts, past sessions, skills — skipped for "which papers do I have?")
+    │
     ├── direct_answer ──────────────────────────► Generate Answer
     │
     ├── retrieve ──► Agent (retriever + web tools) ──► Relevancy Check
@@ -165,6 +227,47 @@ User Query
     │                        └──────────────────────────────► Generate Answer
     │
     └── verify_claim ──► Web Search + ArXiv Search ──► Verdict + Paper Links
+```
+
+The compiled graph, generated with `build_graph().get_graph().draw_mermaid()` (dotted edges are conditional):
+
+```mermaid
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	router(router)
+	load_memory(load_memory)
+	agent_node(agent_node)
+	retrieval(retrieval)
+	relevancy_check(relevancy_check)
+	query_rewrite(query_rewrite)
+	verify_claim(verify_claim)
+	list_papers(list_papers)
+	generate_answer(generate_answer)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> router;
+	agent_node -.-> generate_answer;
+	agent_node -.-> relevancy_check;
+	agent_node -.-> retrieval;
+	load_memory -. &nbsp;retrieve&nbsp; .-> agent_node;
+	load_memory -. &nbsp;direct_answer&nbsp; .-> generate_answer;
+	load_memory -.-> list_papers;
+	load_memory -.-> verify_claim;
+	query_rewrite --> agent_node;
+	relevancy_check -.-> generate_answer;
+	relevancy_check -.-> query_rewrite;
+	retrieval --> agent_node;
+	router --> load_memory;
+	verify_claim --> generate_answer;
+	generate_answer --> __end__;
+	list_papers --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
 ```
 
 ---
@@ -211,6 +314,16 @@ Papeer includes an automated RAG evaluation pipeline (`evaluate.py`) built on [D
 | **Contextual Relevancy** | Is the context relevant to both the input and the expected output? |
 | **Answer Relevancy** | Does the generated answer actually address the question? |
 | **Faithfulness** | Is the answer grounded in the retrieved context (no hallucination)? |
+
+### Running Tests
+
+```bash
+uv sync            # installs the dev group, including pytest
+uv run pytest
+```
+
+Tests never call OpenAI, Tavily or Qdrant: `tests/conftest.py` forces dummy credentials, and the
+memory tests use an in-memory Qdrant client, fake embeddings and a fake LLM.
 
 ### Running Evaluation
 

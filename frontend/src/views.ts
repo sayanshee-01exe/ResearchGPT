@@ -1,4 +1,4 @@
-export type View = "home" | "library" | "history" | "tool-citation-graph";
+export type View = "home" | "library" | "history" | "memory" | "tool-citation-graph";
 
 export const PLACEHOLDER_VIEWS: Record<string, { title: string; body: string }> = {
   library: {

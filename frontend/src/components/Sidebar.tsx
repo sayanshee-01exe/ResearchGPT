@@ -13,6 +13,7 @@ import {
   MoonIcon,
   PanelIcon,
   PlusIcon,
+  SparkleIcon,
   SunIcon,
   TrashIcon,
 } from "./icons";
@@ -35,6 +36,7 @@ const NAV_ITEMS = [
   { view: "home" as const, testId: "nav-home", label: "Home", Icon: HomeIcon },
   { view: "library" as const, testId: "nav-library", label: "My Library", Icon: BookmarkIcon },
   { view: "history" as const, testId: "nav-history", label: "History", Icon: HistoryIcon },
+  { view: "memory" as const, testId: "nav-memory", label: "Memory", Icon: SparkleIcon },
 ];
 
 const TOOL_ITEMS = [

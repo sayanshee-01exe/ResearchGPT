@@ -29,6 +29,31 @@ export interface ChatMessage {
   stage?: string;
 }
 
+export interface MemoryFact {
+  id: string;
+  fact: string;
+  category: string;
+  source_session_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemoryEpisode {
+  id: string;
+  session_id: string;
+  summary: string;
+  topics: string[];
+  papers: string[];
+  turn_count: number;
+  started_at: string;
+  updated_at: string;
+}
+
+export interface MemoryResponse {
+  facts: MemoryFact[];
+  episodes: MemoryEpisode[];
+}
+
 export interface DocResult {
   name: string;
   status: "ok" | "error";
