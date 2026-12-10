@@ -145,7 +145,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `MEMORY_MODEL` | `gpt-5-mini` | Cheaper model that summarises sessions and extracts facts |
 | `MEMORY_CONSOLIDATE_EVERY` | `6` | Consolidate once a user has this many unconsolidated turns |
 | `MEMORY_CONSOLIDATE_AFTER_HOURS` | `24` | …or once the oldest unconsolidated turn is this old (checked when a turn is logged) |
-| `MEMORY_TIMEOUT_S` | `3` | Recall deadline per turn; on timeout the turn is answered without memory |
+| `MEMORY_TIMEOUT_S` | `3` | Recall deadline per turn; if vector recall misses it, your most recent facts are used straight from SQLite |
 | `MEMORY_MAX_CHARS` | `3200` | Upper bound on the memory block added to the answer prompt |
 | `MEMORY_QDRANT_TIMEOUT_S` | `2` | Per-request timeout (whole seconds) for memory Qdrant calls. Raise it, together with `MEMORY_TIMEOUT_S`, when Qdrant is far from the app |
 | `MEMORY_EMBED_TIMEOUT_S` | `2` | Timeout for embedding the query during recall (no retries) |
@@ -183,7 +183,9 @@ relevant and most recent past sessions (never the current one), and matching ski
 under `MEMORY_TIMEOUT_S`. A user with nothing stored gets skills only, with no embedding or
 Qdrant call; otherwise the query is embedded once by a recall-only embedder
 (`MEMORY_EMBED_TIMEOUT_S`, no retries, sharing the embedding cache) and the vector is reused
-for both searches. The result is added to the answer's system prompt — never to the chat
+for both searches. If embedding or Qdrant fails or misses the deadline, recall falls back to
+your most recent facts straight from SQLite (up to `MEMORY_MAX_CHARS`, no past sessions) and
+`memory_debug` records `"fallback": "sqlite"`. The result is added to the answer's system prompt — never to the chat
 history — and is used for personalisation only; factual claims still come from the retrieved
 context. Each turn's `graph_state.memory_debug` lists the fact ids, episode ids and skills used.
 The retrieval agent separately gets a one-line `memory_hint` (≤300 chars, built only from your
