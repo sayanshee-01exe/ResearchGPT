@@ -5,11 +5,15 @@ filters on user_id — there is deliberately no helper that searches without it.
 
 Every call passes a short per-request timeout: recall runs under an overall
 deadline, and without it a stalled request would pin an executor worker for
-the client's 120s default long after the turn gave up on it.
+the client's 120s default long after the turn gave up on it. Embeddings get
+the same treatment through a dedicated recall embedder; consolidation, which
+has no deadline, gets a patient one.
 """
 
 import weakref
 
+from langchain_classic.embeddings import CacheBackedEmbeddings
+from langchain_openai import OpenAIEmbeddings
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
@@ -24,7 +28,12 @@ from qdrant_client.models import (
 )
 
 from backend import vector_store
-from backend.memory import MEMORY_QDRANT_TIMEOUT_S
+from backend.memory import (
+    MEMORY_CONSOLIDATE_EMBED_RETRIES,
+    MEMORY_CONSOLIDATE_EMBED_TIMEOUT_S,
+    MEMORY_EMBED_TIMEOUT_S,
+    MEMORY_QDRANT_TIMEOUT_S,
+)
 
 SEMANTIC_COLLECTION = "papeer_memory_semantic"
 EPISODIC_COLLECTION = "papeer_memory_episodic"
@@ -40,12 +49,35 @@ _INDEXED_FIELDS = {
 _ready: "weakref.WeakKeyDictionary[QdrantClient, set[str]]" = weakref.WeakKeyDictionary()
 
 
+def _cached_embedder(timeout: float, max_retries: int) -> CacheBackedEmbeddings:
+    """Same model, file store, namespace and key encoder as
+    vector_store.embeddings, so all of them share cache entries."""
+    base = OpenAIEmbeddings(
+        model=vector_store.base_embeddings.model, timeout=timeout, max_retries=max_retries
+    )
+    return CacheBackedEmbeddings.from_bytes_store(
+        base,
+        vector_store.embedding_file_store,
+        namespace=base.model,
+        query_embedding_cache=True,
+        key_encoder="blake2b",
+    )
+
+
+# The shared embedder retries with backoff and has no short timeout, so a
+# stalled OpenAI call would pin a recall worker long after the turn moved on.
+recall_embeddings = _cached_embedder(MEMORY_EMBED_TIMEOUT_S, max_retries=0)
+consolidation_embeddings = _cached_embedder(
+    MEMORY_CONSOLIDATE_EMBED_TIMEOUT_S, max_retries=MEMORY_CONSOLIDATE_EMBED_RETRIES
+)
+
+
 def _client(client: QdrantClient | None) -> QdrantClient:
     return client if client is not None else vector_store.qdrant_client
 
 
 def _embeddings(embeddings):
-    return embeddings if embeddings is not None else vector_store.embeddings
+    return embeddings if embeddings is not None else recall_embeddings
 
 
 def embed(text: str, embeddings=None) -> list[float]:

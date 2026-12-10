@@ -1,5 +1,6 @@
 """Read path: isolation, recency + relevance, failure handling, prompt placement."""
 
+import threading
 import time
 
 import pytest
@@ -54,7 +55,8 @@ def test_episode_recall_combines_relevant_and_recent(seed, qdrant, emb):
 
     # Query identical to s1's summary → s1 is the most relevant; s5 and s4 are
     # the most recent, but s5 is the current session.
-    episodes = retrieve.fetch_episodes(A, "s5", "Summary number 1.", client=qdrant, embeddings=emb)
+    vector = emb.embed_query("Summary number 1.")
+    episodes = retrieve.fetch_episodes(A, "s5", vector, client=qdrant)
     got = [e["id"] for e in episodes]
 
     assert ids["s5"] not in got
@@ -68,7 +70,7 @@ def test_superseded_and_stale_rows_are_not_recalled(seed, qdrant, emb):
     new = seed.fact(A, "Prefers short answers.", category="answer_preference")
     with store.transaction() as conn:
         store.supersede_fact(conn, A, old, new)
-    facts = retrieve.fetch_facts(A, "Prefers detailed answers.", client=qdrant, embeddings=emb)
+    facts = retrieve.fetch_facts(A, emb.embed_query("Prefers detailed answers."), client=qdrant)
     assert [f["id"] for f in facts] == [new]
 
 
@@ -85,12 +87,103 @@ def test_store_failure_returns_empty_memory(seed, qdrant, emb, monkeypatch):
     assert context == "" and debug == {"error": "RuntimeError"}
 
 
-def test_slow_backend_times_out_with_empty_memory(qdrant, emb, monkeypatch):
+def test_slow_backend_times_out_with_empty_memory(seed, qdrant, emb, monkeypatch):
+    seed.fact(A, "Works on robotics.")
     monkeypatch.setattr(retrieve, "fetch_facts", lambda *a, **k: time.sleep(1.5) or [])
     started = time.monotonic()
     context, debug, _ = recall(A, "s", "anything", client=qdrant, embeddings=emb, timeout=0.2)
     assert context == "" and debug == {"error": "timeout"}
     assert time.monotonic() - started < 1.0
+
+
+class CountingEmbedding:
+    def __init__(self, inner):
+        self.inner, self.calls = inner, 0
+
+    def embed_query(self, text):
+        self.calls += 1
+        return self.inner.embed_query(text)
+
+
+def test_query_is_embedded_once_for_facts_and_episodes(seed, qdrant, emb):
+    seed.fact(A, "Works on robotics.")
+    seed.episode(A, "a-1", "Explored robotics papers.")
+    counting = CountingEmbedding(emb)
+    _, debug, _ = recall(A, "a-2", "robotics", client=qdrant, embeddings=counting)
+    assert counting.calls == 1
+    assert len(debug["fact_ids"]) == 1 and len(debug["episode_ids"]) == 1
+
+
+class Untouchable:
+    """Fails the test on any use: stands in for the embedder and Qdrant."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"unexpected call: {name}")
+
+
+@pytest.mark.parametrize("own_session_only", [False, True], ids=["no_memory", "only_current_session"])
+def test_empty_memory_user_skips_embedding_and_qdrant(seed, monkeypatch, own_session_only):
+    # The current session's episode is never recalled, so it does not count.
+    if own_session_only:
+        seed.episode(A, "current", "This very session.")
+    def forbidden(*args, **kwargs):
+        raise AssertionError("no embedding or Qdrant call expected")
+
+    for name in ("embed", "search_facts", "search_episodes"):
+        monkeypatch.setattr(vectors, name, forbidden)
+
+    context, debug, hint = recall(
+        A, "current", "compare A vs B", client=Untouchable(), embeddings=Untouchable()
+    )
+    assert debug["fact_ids"] == [] and debug["episode_ids"] == []
+    assert debug["skills"] and context.startswith("<skills>")
+    assert hint == ""
+
+
+def test_hanging_embedder_times_out_and_later_recalls_work(seed, qdrant, emb, monkeypatch):
+    seed.fact(A, "Works on robotics.")
+    release = threading.Event()
+
+    class Hanging:
+        def embed_query(self, text):
+            release.wait(5)
+            raise TimeoutError("stands in for the client's own timeout")
+
+    monkeypatch.setattr(retrieve, "MEMORY_TIMEOUT_S", 0.3)
+    started = time.monotonic()
+    assert recall(A, "s", "robotics", client=qdrant, embeddings=Hanging()) == (
+        "", {"error": "timeout"}, ""
+    )
+    assert time.monotonic() - started < 0.8
+    release.set()
+
+    _, debug, hint = recall(A, "s", "robotics", client=qdrant, embeddings=emb)
+    assert len(debug["fact_ids"]) == 1 and hint == "Works on robotics."
+
+
+@pytest.mark.parametrize(
+    "name, timeout, retries",
+    [("recall_embeddings", 2, 0), ("consolidation_embeddings", 30, 2)],
+    ids=["recall", "consolidation"],
+)
+def test_memory_embedder_settings_and_shared_cache(name, timeout, retries):
+    from backend import vector_store
+
+    embedder = getattr(vectors, name)
+    base = embedder.underlying_embeddings
+    assert base.model == vector_store.base_embeddings.model
+    assert base.request_timeout == timeout and base.max_retries == retries
+    # Same namespace and store as the shared embedder, so cache entries are shared.
+    text = "attention is all you need"
+    assert (
+        embedder.query_embedding_store.key_encoder(text)
+        == vector_store.embeddings.query_embedding_store.key_encoder(text)
+    )
+    assert embedder.query_embedding_store.store is vector_store.embedding_file_store
+
+
+def test_recall_defaults_to_the_recall_embedder():
+    assert vectors._embeddings(None) is vectors.recall_embeddings
 
 
 EMPTY = {"memory_context": "", "memory_debug": {}, "memory_hint": ""}

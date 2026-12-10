@@ -30,6 +30,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
     fake = FakeGraph()
     monkeypatch.setattr(api, "graph", fake)
+    monkeypatch.setattr(api, "generate_session_name", lambda message: "Named")
 
     client = TestClient(api.app)
     response = client.post(

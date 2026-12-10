@@ -5,7 +5,8 @@ any failure degrades to "no memory" rather than failing the answer.
 """
 
 import logging
-from concurrent.futures import ThreadPoolExecutor, wait
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 
 from backend.memory import MEMORY_MAX_CHARS, MEMORY_TIMEOUT_S, store, vectors
 from backend.memory.skills import Skill, select_skills
@@ -27,9 +28,8 @@ _executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="memory")
 
 # ── Fetchers ─────────────────────────────────────────────────────────────────
 
-def fetch_facts(user_id: str, query: str, *, client=None, embeddings=None) -> list[dict]:
+def fetch_facts(user_id: str, vector: list[float], *, client=None) -> list[dict]:
     """Top facts by similarity, hydrated from SQLite so only active ones survive."""
-    vector = vectors.embed(query, embeddings)
     hits = vectors.search_facts(user_id, vector, limit=FACTS_K, client=client)
     live = store.active_facts_by_id(user_id, [fact_id for fact_id, _, _ in hits])
     return [live[fact_id] for fact_id, _, _ in hits if fact_id in live]
@@ -48,9 +48,8 @@ def merge_episodes(relevant: list[dict], recent: list[dict], current_session_id:
 
 
 def fetch_episodes(
-    user_id: str, session_id: str | None, query: str, *, client=None, embeddings=None
+    user_id: str, session_id: str | None, vector: list[float], *, client=None
 ) -> list[dict]:
-    vector = vectors.embed(query, embeddings)
     hits = vectors.search_episodes(
         user_id, vector, limit=EPISODES_RELEVANT_K, exclude_session_id=session_id, client=client
     )
@@ -123,6 +122,19 @@ def format_hint(facts: list[dict], max_chars: int = HINT_MAX_CHARS) -> str:
 
 # ── Entry point ──────────────────────────────────────────────────────────────
 
+def _stored_memory(user_id: str, session_id: str | None) -> tuple[list[dict], bool]:
+    """(active facts, most recently updated first; whether any other session
+    has an episode). Both come from SQLite, so this costs no embedding."""
+    facts = store.active_facts(user_id)
+    has_episodes = bool(store.recent_episodes(user_id, 1, exclude_session_id=session_id))
+    return facts, has_episodes
+
+
+def _result(future: Future, deadline: float):
+    """future.result() under the shared deadline; TimeoutError when it passes."""
+    return future.result(timeout=max(0.0, deadline - time.monotonic()))
+
+
 def recall(
     user_id: str,
     session_id: str | None,
@@ -135,32 +147,42 @@ def recall(
     max_chars: int | None = None,
 ) -> tuple[str, dict, str]:
     """(memory_context, memory_debug, memory_hint). Empty context and hint on
-    any error or timeout."""
+    any error or timeout.
+
+    A user with no stored facts or other-session episodes gets skills only:
+    no embedding and no Qdrant call. Otherwise the query is embedded once and
+    the vector shared by the fact and episode searches.
+    """
     timeout = MEMORY_TIMEOUT_S if timeout is None else timeout
-    futures = {
-        "skills": _executor.submit(select_skills, route, query),
-        "facts": _executor.submit(fetch_facts, user_id, query, client=client, embeddings=embeddings),
-        "episodes": _executor.submit(
-            fetch_episodes, user_id, session_id, query, client=client, embeddings=embeddings
-        ),
-        # Active facts, most recently updated first; format_hint filters them.
-        "hint": _executor.submit(store.active_facts, user_id),
-    }
-    _, not_done = wait(futures.values(), timeout=timeout)
-    if not_done:
-        for future in not_done:
+    deadline = time.monotonic() + timeout
+    futures = [
+        _executor.submit(select_skills, route, query),
+        _executor.submit(_stored_memory, user_id, session_id),
+    ]
+    skills_future, stored_future = futures
+    try:
+        hint_facts, has_episodes = _result(stored_future, deadline)
+        facts, episodes = [], []
+        if hint_facts or has_episodes:
+            futures.append(_executor.submit(vectors.embed, query, embeddings))
+            vector = _result(futures[-1], deadline)
+            futures.append(_executor.submit(fetch_facts, user_id, vector, client=client))
+            futures.append(_executor.submit(fetch_episodes, user_id, session_id, vector, client=client))
+            facts = _result(futures[-2], deadline)
+            episodes = _result(futures[-1], deadline)
+        skills = _result(skills_future, deadline)
+    except TimeoutError:
+        for future in futures:
             future.cancel()
         logger.warning("memory recall timed out after %ss", timeout)
         return "", {"error": "timeout"}, ""
-    try:
-        results = {name: future.result() for name, future in futures.items()}
     except Exception as e:
         logger.warning("memory recall failed: %s", e)
         return "", {"error": type(e).__name__}, ""
     context, debug = format_memory(
-        results["facts"],
-        results["episodes"],
-        results["skills"],
+        facts,
+        episodes,
+        skills,
         MEMORY_MAX_CHARS if max_chars is None else max_chars,
     )
-    return context, debug, format_hint(results["hint"])
+    return context, debug, format_hint(hint_facts)

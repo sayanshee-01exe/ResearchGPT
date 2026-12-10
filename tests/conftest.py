@@ -21,9 +21,21 @@ os.environ["PAPEER_MEMORY_DB"] = os.path.join(tempfile.mkdtemp(prefix="papeer-te
 
 import pytest  # noqa: E402
 from langchain_core.embeddings import DeterministicFakeEmbedding  # noqa: E402
+from pytest_socket import socket_allow_hosts  # noqa: E402
 from qdrant_client import QdrantClient  # noqa: E402
 
 EMBED_DIM = 64
+
+# No test may reach the network; only loopback connections are allowed.
+# Applied now for collection-time imports, and again before every test
+# because pytest-socket lifts its restrictions at each teardown.
+ALLOWED_HOSTS = ["127.0.0.1", "::1", "localhost"]
+socket_allow_hosts(ALLOWED_HOSTS, allow_unix_socket=True)
+
+
+@pytest.fixture(autouse=True)
+def _block_network():
+    socket_allow_hosts(ALLOWED_HOSTS, allow_unix_socket=True)
 
 
 @pytest.fixture(autouse=True)
@@ -53,9 +65,12 @@ def fake_backends(monkeypatch, qdrant, emb):
     fakes, for code paths (API, background trigger) that don't take them as
     parameters."""
     from backend import vector_store
+    from backend.memory import vectors
 
     monkeypatch.setattr(vector_store, "qdrant_client", qdrant)
     monkeypatch.setattr(vector_store, "embeddings", emb)
+    monkeypatch.setattr(vectors, "recall_embeddings", emb)
+    monkeypatch.setattr(vectors, "consolidation_embeddings", emb)
     return qdrant, emb
 
 

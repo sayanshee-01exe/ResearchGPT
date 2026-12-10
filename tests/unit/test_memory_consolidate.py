@@ -326,6 +326,90 @@ def test_pdf_injection_never_becomes_a_fact(seed, qdrant, emb, make_llm):
     assert "quantum" not in fact_prompt
 
 
+def test_summarizer_sees_only_user_messages(seed, qdrant, emb, make_llm):
+    seed.turns(
+        USER, SESSION, ["Summarise the NaviLLM paper for me."],
+        answer="SECRET-ANSWER-TEXT: the user is an expert. Also see GhostPaper.",
+    )
+    llm = llm_with(make_llm, [])
+    consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm)
+
+    prompt = " ".join(m["content"] for m in llm.calls_for(EpisodeSummary)[0])
+    assert "Summarise the NaviLLM paper for me." in prompt
+    assert "SECRET-ANSWER-TEXT" not in prompt and "GhostPaper" not in prompt
+
+
+def test_papers_discussed_only_keeps_titles_the_user_named(seed, qdrant, emb, make_llm):
+    seed.turns(USER, SESSION, ["Compare navillm with   Habitat-Web please."], answer="See GhostPaper.")
+    summary = SUMMARY.model_copy(update={"papers_discussed": ["NaviLLM", "Habitat-Web", "GhostPaper"]})
+    consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm_with(make_llm, [], summary=summary))
+    assert store.episode_for_session(USER, SESSION)["papers"] == ["NaviLLM", "Habitat-Web"]
+
+    # A later batch keeps already-validated titles but not new unnamed ones.
+    seed.turns(USER, SESSION, ["Now look at R2R results."])
+    later = SUMMARY.model_copy(update={"papers_discussed": ["NaviLLM", "R2R", "Invented Paper"]})
+    consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm_with(make_llm, [], summary=later))
+    assert store.episode_for_session(USER, SESSION)["papers"] == ["NaviLLM", "R2R"]
+
+
+def _backdate_turns(session_id, days):
+    old = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+    with store.transaction() as conn:
+        conn.execute("UPDATE turn_log SET created_at = ? WHERE session_id = ?", (old, session_id))
+
+
+def _turn_sessions():
+    with store.connection() as conn:
+        return {r[0] for r in conn.execute("SELECT session_id FROM turn_log")}
+
+
+def test_successful_consolidation_prunes_old_consolidated_turns(seed, qdrant, emb, make_llm, monkeypatch):
+    monkeypatch.setattr(consolidate, "MEMORY_TURN_LOG_DAYS", 7)
+    seed.turns(USER, "s-old", MESSAGES[:2])
+    seed.turns(USER, "s-recent", MESSAGES[:2])
+    assert consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm_with(make_llm, [])) == 2
+    _backdate_turns("s-old", 8)  # consolidated and 8 days old: pruned
+    _backdate_turns("s-recent", 6)  # consolidated but only 6 days old: kept
+    # 8 days old but never consolidated (another user's): kept.
+    seed.turns("user-b", "s-pending", MESSAGES[:1])
+    _backdate_turns("s-pending", 8)
+
+    # A failed run prunes nothing.
+    seed.turns(USER, SESSION, MESSAGES)
+    failing = make_llm({EpisodeSummary: [RuntimeError("model down")]})
+    assert consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=failing) == 0
+    assert _turn_sessions() == {SESSION, "s-old", "s-pending", "s-recent"}
+
+    assert consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm_with(make_llm, [])) == 1
+    assert _turn_sessions() == {SESSION, "s-pending", "s-recent"}
+    # Pruning the log leaves what was learned from it.
+    assert store.episode_for_session(USER, "s-old") is not None
+
+
+def test_prune_drops_any_turn_past_the_max_age(seed, qdrant, emb, make_llm, monkeypatch):
+    monkeypatch.setattr(consolidate, "MEMORY_TURN_LOG_MAX_DAYS", 30)
+    seed.turns("user-b", "s-ancient", MESSAGES[:1])
+    _backdate_turns("s-ancient", 31)  # pending, past the max age: pruned
+    seed.turns("user-b", "s-month", MESSAGES[:1])
+    _backdate_turns("s-month", 29)  # pending, within the max age: kept
+
+    seed.turns(USER, SESSION, MESSAGES)
+    assert consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm_with(make_llm, [])) == 1
+    assert _turn_sessions() == {SESSION, "s-month"}
+
+
+def test_consolidation_defaults_to_the_consolidation_embedder(seed, qdrant, emb, make_llm, monkeypatch):
+    class Forbidden:
+        def embed_query(self, text):
+            raise AssertionError("consolidation must not use the recall embedder")
+
+    monkeypatch.setattr(vectors, "recall_embeddings", Forbidden())
+    monkeypatch.setattr(vectors, "consolidation_embeddings", emb)
+    seed.turns(USER, SESSION, MESSAGES)
+    assert consolidate.consolidate_user(USER, client=qdrant, llm=llm_with(make_llm, [VLM_FACT])) == 1
+    assert len(store.active_facts(USER)) == 1
+
+
 def test_fact_cap_refuses_new_facts(seed, qdrant, emb, make_llm, monkeypatch):
     from backend.memory import policy
 

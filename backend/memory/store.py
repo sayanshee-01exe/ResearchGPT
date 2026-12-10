@@ -182,6 +182,18 @@ def claim_turns(conn: sqlite3.Connection, turn_ids: list[int]) -> int:
     return cur.rowcount
 
 
+def delete_old_turns(*, consolidated_before: str, any_before: str) -> int:
+    """Delete turns (every user): consolidated ones created before
+    consolidated_before, and all ones created before any_before. A pending
+    turn deleted mid-consolidation makes that run lose its claim and roll back."""
+    with transaction() as conn:
+        cur = conn.execute(
+            "DELETE FROM turn_log WHERE (consolidated = 1 AND created_at < ?) OR created_at < ?",
+            (consolidated_before, any_before),
+        )
+        return cur.rowcount
+
+
 # ── Semantic facts ───────────────────────────────────────────────────────────
 
 def active_facts(user_id: str) -> list[dict]:

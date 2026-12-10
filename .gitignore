@@ -253,3 +253,6 @@ tests/screenshots/.DS_Store
 .DS_Store
 tests/screenshots/
 tests/test-results/
+.DS_Store
+tests/screenshots/
+tests/test-results/
