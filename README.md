@@ -147,6 +147,8 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `MEMORY_CONSOLIDATE_AFTER_HOURS` | `24` | …or once the oldest unconsolidated turn is this old (checked when a turn is logged) |
 | `MEMORY_TIMEOUT_S` | `3` | Recall deadline per turn; on timeout the turn is answered without memory |
 | `MEMORY_MAX_CHARS` | `3200` | Upper bound on the memory block added to the answer prompt |
+| `MEMORY_QDRANT_TIMEOUT_S` | `2` | Per-request timeout (whole seconds) for memory Qdrant calls. Raise it, together with `MEMORY_TIMEOUT_S`, when Qdrant is far from the app |
+| `MEMORY_EMBED_TIMEOUT_S` | `2` | Timeout for embedding the query during recall (no retries) |
 | `MEMORY_TURN_LOG_DAYS` | `7` | Consolidated turns older than this are deleted from the turn log after each successful consolidation |
 | `MEMORY_TURN_LOG_MAX_DAYS` | `30` | In the same step, every turn older than this is deleted, even if it was never consolidated |
 
@@ -179,8 +181,9 @@ refines or contradicts an older one supersedes it. Each user keeps at most 200 a
 **Read path.** After routing, the `load_memory` node fetches the top relevant facts, the most
 relevant and most recent past sessions (never the current one), and matching skills, all
 under `MEMORY_TIMEOUT_S`. A user with nothing stored gets skills only, with no embedding or
-Qdrant call; otherwise the query is embedded once by a recall-only embedder (2s timeout, no
-retries, sharing the embedding cache) and the vector is reused for both searches. The result is added to the answer's system prompt — never to the chat
+Qdrant call; otherwise the query is embedded once by a recall-only embedder
+(`MEMORY_EMBED_TIMEOUT_S`, no retries, sharing the embedding cache) and the vector is reused
+for both searches. The result is added to the answer's system prompt — never to the chat
 history — and is used for personalisation only; factual claims still come from the retrieved
 context. Each turn's `graph_state.memory_debug` lists the fact ids, episode ids and skills used.
 The retrieval agent separately gets a one-line `memory_hint` (≤300 chars, built only from your
