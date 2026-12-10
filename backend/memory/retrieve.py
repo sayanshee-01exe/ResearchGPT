@@ -105,6 +105,10 @@ def format_memory(
         "episode_ids": [e["id"] for e in chosen["episodes"]],
         "skills": [s.name for s in chosen["skills"]],
     }
+    # Tells the answer prompt to let the preference override <skills>. Only
+    # facts that made it into the block count.
+    if any(f["category"] == "answer_preference" for f in chosen["facts"]):
+        debug["has_answer_preference"] = True
     return text, debug
 
 

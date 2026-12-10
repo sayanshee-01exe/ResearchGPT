@@ -313,6 +313,32 @@ def test_memory_goes_into_system_message_not_history(monkeypatch, route):
     assert [m.content for m in result["messages"]] == ["answer"]
 
 
+@pytest.mark.parametrize("route", ["retrieve", "direct_answer"])
+@pytest.mark.parametrize("with_preference", [True, False], ids=["preference", "no_preference"])
+def test_answer_preference_rule_only_when_preference_is_stored(
+    seed, fake_backends, monkeypatch, route, with_preference
+):
+    seed.fact(A, "Works on robotics.", category="field")
+    if with_preference:
+        seed.fact(A, "Prefers short answers.", category="answer_preference")
+
+    memory = rag_graph.load_memory_node(node_state(route=route, query="what is attention"))
+    assert memory["memory_context"]
+    llm = RecordingLLM()
+    monkeypatch.setattr(rag_graph, "llm", llm)
+    rag_graph.generate_answer_node({**answer_state(route), **memory})
+
+    system = llm.messages[0]["content"]
+    assert "Works on robotics." in system
+    if with_preference:
+        assert rag_graph.ANSWER_PREFERENCE_RULE in system
+        # An application rule, not memory data.
+        assert system.index(rag_graph.ANSWER_PREFERENCE_RULE) < system.index(memory["memory_context"])
+    else:
+        assert rag_graph.ANSWER_PREFERENCE_RULE not in system
+    assert all(rag_graph.ANSWER_PREFERENCE_RULE not in m["content"] for m in llm.messages[1:])
+
+
 def test_graph_routes_through_load_memory(tmp_path):
     graph = rag_graph.build_graph(db_path=str(tmp_path / "cp.db"))
     edges = {(e.source, e.target) for e in graph.get_graph().edges}
