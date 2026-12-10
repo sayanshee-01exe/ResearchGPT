@@ -250,3 +250,6 @@ users.json
 .e2e-data/
 tests/test-results/
 tests/screenshots/.DS_Store
+.DS_Store
+tests/screenshots/
+tests/test-results/
