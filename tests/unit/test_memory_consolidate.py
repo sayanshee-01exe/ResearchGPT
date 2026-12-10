@@ -4,7 +4,9 @@ import math
 import threading
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
 from backend.memory import consolidate, store, vectors
 from backend.models import CandidateFact, CandidateFacts, EpisodeSummary, FactRelation
@@ -427,6 +429,92 @@ def test_turn_log_is_scrubbed():
     turn = store.pending_turns(USER)[0]
     assert "ada@example.com" not in turn["user_message"]
     assert "555-0132" not in turn["assistant_answer"]
+
+
+# ── Qdrant retries ───────────────────────────────────────────────────────────
+
+def http_error(status: int):
+    return UnexpectedResponse(status, "error", b"", httpx.Headers())
+
+
+CONNECT_ERROR = ResponseHandlingException(httpx.ConnectError("connection refused"))
+
+
+class FlakyClient:
+    """A real in-memory Qdrant that raises queued errors before delegating.
+    `failures[method]` is consumed one error per call; a callable entry is
+    raised forever."""
+
+    def __init__(self, inner, failures):
+        self.inner = inner
+        self.failures = failures
+        self.calls: dict[str, int] = {}
+
+    def _wrap(self, name):
+        def call(*args, **kwargs):
+            self.calls[name] = self.calls.get(name, 0) + 1
+            queue = self.failures.get(name)
+            if callable(queue):
+                raise queue()
+            if queue:
+                raise queue.pop(0)
+            return getattr(self.inner, name)(*args, **kwargs)
+
+        return call
+
+    def __getattr__(self, name):
+        if name in ("upsert", "query_points", "delete"):
+            return self._wrap(name)
+        return getattr(self.inner, name)
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    recorded: list[float] = []
+    monkeypatch.setattr(consolidate, "_sleep", recorded.append)
+    return recorded
+
+
+def test_transient_qdrant_errors_are_retried_with_backoff(seed, qdrant, emb, make_llm, sleeps):
+    flaky = FlakyClient(qdrant, {
+        "query_points": [http_error(502)],
+        "upsert": [http_error(503), CONNECT_ERROR, http_error(500)],
+    })
+    seed.turns(USER, SESSION, MESSAGES)
+    llm = llm_with(make_llm, [VLM_FACT])
+    assert consolidate.consolidate_user(USER, client=flaky, embeddings=emb, llm=llm) == 1
+
+    assert pending() == 0
+    assert [f["fact"] for f in store.active_facts(USER)] == [VLM_FACT.fact]
+    assert point_count(qdrant, vectors.SEMANTIC_COLLECTION) == 1
+    assert point_count(qdrant, vectors.EPISODIC_COLLECTION) == 1
+    # Search: one retry. Fact upsert: three retries, backing off 0.5s, 1s, 2s.
+    assert sleeps == [0.5, 0.5, 1.0, 2.0]
+
+
+def test_turns_stay_pending_when_every_retry_fails(seed, qdrant, emb, make_llm, sleeps):
+    flaky = FlakyClient(qdrant, {"upsert": lambda: http_error(503)})
+    seed.turns(USER, SESSION, MESSAGES)
+    llm = llm_with(make_llm, [VLM_FACT])
+    assert consolidate.consolidate_user(USER, client=flaky, embeddings=emb, llm=llm) == 0
+
+    assert flaky.calls["upsert"] == 1 + consolidate.QDRANT_RETRIES
+    assert sleeps[:3] == [0.5, 1.0, 2.0]
+    assert pending() == 6
+    assert store.active_facts(USER) == [] and store.episode_for_session(USER, SESSION) is None
+    assert point_count(qdrant, vectors.SEMANTIC_COLLECTION) == 0
+
+
+@pytest.mark.parametrize("status", [400, 404, 429])
+def test_client_errors_are_not_retried(seed, qdrant, emb, make_llm, sleeps, status):
+    flaky = FlakyClient(qdrant, {"upsert": lambda: http_error(status)})
+    seed.turns(USER, SESSION, MESSAGES)
+    llm = llm_with(make_llm, [VLM_FACT])
+    assert consolidate.consolidate_user(USER, client=flaky, embeddings=emb, llm=llm) == 0
+
+    assert flaky.calls["upsert"] == 1
+    assert sleeps == []
+    assert pending() == 6
 
 
 # ── SQLite concurrency ───────────────────────────────────────────────────────

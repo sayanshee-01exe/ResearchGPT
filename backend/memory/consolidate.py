@@ -14,11 +14,14 @@ deletion always wins and nothing is written twice.
 import logging
 import math
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+import httpx
 from langchain_openai import ChatOpenAI
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
 from backend.memory import (
     MEMORY_CONSOLIDATE_AFTER_HOURS,
@@ -132,6 +135,42 @@ def _lock_for(user_id: str) -> threading.Lock:
 
 # ── Consolidation ────────────────────────────────────────────────────────────
 
+# ── Qdrant retries ───────────────────────────────────────────────────────────
+# Consolidation runs in the background, so a transient Qdrant error is worth
+# waiting out instead of leaving the turns for the next trigger.
+
+QDRANT_RETRIES = 3
+QDRANT_BACKOFF_S = 0.5  # then 1s, 2s
+_sleep = time.sleep  # patched in tests
+
+
+def _is_transient(error: Exception) -> bool:
+    """Connection errors (timeouts included) and 5xx. Never 4xx: the request
+    itself is wrong and would fail the same way again."""
+    if isinstance(error, UnexpectedResponse):
+        return error.status_code is not None and error.status_code >= 500
+    if isinstance(error, ResponseHandlingException):
+        return isinstance(error.source, httpx.TransportError)
+    return isinstance(error, ConnectionError)
+
+
+def _qdrant(call, *args, **kwargs):
+    """call(*args, **kwargs) with up to QDRANT_RETRIES retries and exponential
+    backoff on transient errors; the last error is raised."""
+    for attempt in range(QDRANT_RETRIES + 1):
+        try:
+            return call(*args, **kwargs)
+        except Exception as e:
+            if attempt == QDRANT_RETRIES or not _is_transient(e):
+                raise
+            delay = QDRANT_BACKOFF_S * 2**attempt
+            logger.warning(
+                "memory: %s failed (%s), retry %d/%d in %.1fs",
+                call.__name__, type(e).__name__, attempt + 1, QDRANT_RETRIES, delay,
+            )
+            _sleep(delay)
+
+
 class ClaimLost(Exception):
     """The rows this unit was built from changed before it could commit."""
 
@@ -206,13 +245,16 @@ def consolidate_session(
     try:
         for action in actions:
             if action.kind != "touch":
-                vectors.upsert_fact(
+                _qdrant(
+                    vectors.upsert_fact,
                     action.fact_id, user_id, action.candidate.category, action.vector, client
                 )
         # The episode id is only known after the write; payload must carry the
         # final id, so reuse the existing one or pre-assign for a new episode.
         episode_id = previous["id"] if previous else str(uuid.uuid4())
-        vectors.upsert_episode(episode_point, episode_id, user_id, session_id, episode_vector, client)
+        _qdrant(
+            vectors.upsert_episode, episode_point, episode_id, user_id, session_id, episode_vector, client
+        )
 
         with store.transaction() as conn:
             if store.claim_turns(conn, turn_ids) != len(turn_ids):
@@ -260,16 +302,16 @@ def consolidate_session(
                     confidence=c.confidence,
                 )
     except Exception as e:
-        _drop(vectors.SEMANTIC_COLLECTION, new_fact_points, client)
-        _drop(vectors.EPISODIC_COLLECTION, [episode_point], client)
+        _drop(vectors.SEMANTIC_COLLECTION, new_fact_points, client, retry=True)
+        _drop(vectors.EPISODIC_COLLECTION, [episode_point], client, retry=True)
         if isinstance(e, ClaimLost):
             logger.info("memory: session %s not consolidated: %s", session_id, e)
             return False
         raise
 
-    _drop(vectors.SEMANTIC_COLLECTION, stale_fact_points, client)
+    _drop(vectors.SEMANTIC_COLLECTION, stale_fact_points, client, retry=True)
     if previous and previous.get("vector_id"):
-        _drop(vectors.EPISODIC_COLLECTION, [previous["vector_id"]], client)
+        _drop(vectors.EPISODIC_COLLECTION, [previous["vector_id"]], client, retry=True)
     return True
 
 
@@ -289,10 +331,15 @@ def _prune_turn_log() -> None:
         logger.info("memory: pruned %d consolidated turn(s)", removed)
 
 
-def _drop(collection: str, point_ids: list[str], client) -> None:
-    """Best effort: reads hydrate from SQLite, so a leftover point is inert."""
+def _drop(collection: str, point_ids: list[str], client, *, retry: bool = False) -> None:
+    """Best effort: reads hydrate from SQLite, so a leftover point is inert
+    (it only crowds search results). `retry` is for background consolidation;
+    request paths such as forget_fact must not wait out backoff."""
     try:
-        vectors.delete_points(collection, point_ids, client)
+        if retry:
+            _qdrant(vectors.delete_points, collection, point_ids, client)
+        else:
+            vectors.delete_points(collection, point_ids, client)
     except Exception:
         logger.warning("memory: could not delete %d point(s) from %s", len(point_ids), collection)
 
@@ -376,7 +423,7 @@ def _plan_facts(
         # Facts accepted earlier in this batch are not searchable yet.
         if any(_cosine(vector, v) >= DUPLICATE_THRESHOLD for v in batch_vectors):
             continue
-        hits = vectors.search_facts(user_id, vector, limit=5, client=client)
+        hits = _qdrant(vectors.search_facts, user_id, vector, limit=5, client=client)
         live = store.active_facts_by_id(user_id, [fact_id for fact_id, _, _ in hits])
         hits = [(fact_id, score) for fact_id, score, _ in hits if fact_id in live]
 

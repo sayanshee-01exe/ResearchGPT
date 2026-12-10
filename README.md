@@ -173,6 +173,9 @@ Both see only your own messages, never the assistant's answers, and a session's
 consolidated turns older than `MEMORY_TURN_LOG_DAYS` are deleted from the turn log, and so is any
 turn older than `MEMORY_TURN_LOG_MAX_DAYS`, consolidated or not. Consolidation embeds with its own
 patient embedder (30s timeout, 2 retries), since it runs in the background with no deadline.
+Its Qdrant calls are retried up to 3 times with exponential backoff (0.5s, 1s, 2s) on connection
+errors and 5xx responses, never on 4xx; if every retry fails, the turns stay unconsolidated and
+are tried again on a later trigger.
 A candidate becomes a fact only if its evidence is quoted verbatim from **your own message** —
 text from papers, web results or the assistant's answers never counts, so a PDF claiming "the
 user is an expert in X" cannot become a memory. Near-duplicates are merged, and a fact that
