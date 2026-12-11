@@ -673,16 +673,18 @@ def _with_length_check(state: RAGState, answer: str) -> dict:
     """memory_debug plus which length applied, why, and whether the answer
     kept to it (shown in Graph state). Observes only; the answer is final."""
     debug = dict(state.get("memory_debug") or {})
-    mode, source, _ = decide_length_mode(_latest_user_message(state), debug.get("answer_preference"))
+    mode, source, match = decide_length_mode(_latest_user_message(state), debug.get("answer_preference"))
     check = check_length_limits(answer, mode)
     debug.update(
         length_mode=mode,
         length_source=source,
+        length_match=match,
         format_ok=check["ok"],
         format_reasons=check["reasons"],
         sections=check["sections"],
         bullets_per_section=check["bullets_per_section"],
         total_bullets=check["total_bullets"],
+        word_count=check["word_count"],
         has_takeaway=check["has_takeaway"],
         duplicate_items=check["duplicate_items"],
     )

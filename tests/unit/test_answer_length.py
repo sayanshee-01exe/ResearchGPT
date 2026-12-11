@@ -36,7 +36,8 @@ SUGGEST_PAPERS = """Here are the papers worth reading next.
 **Takeaway:** start with the transformer paper, then move to retrieval.
 [Source: A Survey of Transformers]"""
 
-# The real "what is the methodology of the paper?" answer in the default shape.
+# The real "explain the research methodology in short" answer: the default
+# shape (3 sections x 3 bullets + Takeaway) despite the short request.
 METHODOLOGY = """The paper trains a dense retriever and a reader for open-domain QA.
 
 ### Data
@@ -52,6 +53,7 @@ METHODOLOGY = """The paper trains a dense retriever and a reader for open-domain
 ### Evaluation
 - **Retrieval**: top-20 accuracy, 78.4 versus 59.1 for BM25.
 - **End to end**: exact match of 41.5 on Natural Questions.
+- **Ablation**: removing in-batch negatives costs about 8 points of accuracy.
 
 [Source: Dense Passage Retrieval]
 
@@ -59,21 +61,45 @@ METHODOLOGY = """The paper trains a dense retriever and a reader for open-domain
 
 ONE_SENTENCE = "Attention lets each token weigh every other token when building its representation."
 
-SHORT_OK = """Read the transformer paper first, then one retrieval paper.
+SHORT_OK = """The paper trains a learned retriever and a reader for open-domain QA.
 
-### Start here
-- *Attention Is All You Need* - the architecture everything else builds on.
-- *BERT: Pre-training of Deep Bidirectional Transformers* - how pre-training works.
+- **Retriever**: two BERT encoders trained with in-batch negatives.
+- **Corpus**: 21M Wikipedia passages of 100 words.
+- **Reader**: extracts answer spans from the top 100 passages.
+- **Result**: 78.4 top-20 accuracy versus 59.1 for BM25.
 
-### Then
-- *Dense Passage Retrieval* - the retriever behind modern RAG.
+[Source: Dense Passage Retrieval]
 
-Want the rest of the list?"""
+Want the evaluation details too?"""
 
-DETAILED_OK = "The method has five parts.\n\n" + "\n\n".join(
-    f"### Part {i}\n" + "\n".join(f"- **Point {i}.{j}**: explained in depth." for j in range(1, 6))
-    for i in range(1, 6)
-) + "\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n**Takeaway:** all five parts matter."
+# The real "explain the research methodology in detail" answer: 4 sections,
+# 13 bullets of 2-3 sentences, a Takeaway.
+DETAILED_REAL = """The paper replaces sparse retrieval with a learned dense retriever and pairs it with an extractive reader.
+
+### Data and preprocessing
+- **Corpus**: The authors split English Wikipedia into 21M passages of 100 words each. Fixed-length passages keep the index uniform and make every passage a comparable retrieval unit.
+- **Benchmarks**: Training and evaluation use Natural Questions, TriviaQA, WebQuestions, CuratedTREC and SQuAD. Using five datasets shows whether the retriever generalises beyond one question style.
+- **Positive passages**: For each question the gold passage, or the best BM25 passage that contains the answer, is the positive. This gives a supervised signal without any extra labelling.
+- **Hard negatives**: BM25 passages that do not contain the answer are added as hard negatives. They teach the model to separate lexically similar but wrong passages.
+
+### Retriever model
+- **Dual encoder**: Two independent BERT-base encoders map questions and passages to 768-dimensional vectors. Keeping them separate lets every passage be encoded once, offline.
+- **Similarity**: Relevance is the dot product of the two vectors. The dot product works with maximum inner product search, so retrieval stays fast over millions of passages.
+- **In-batch negatives**: Every other passage in a batch of 128 serves as a negative for each question. This reuses computation and gives many negatives per step at no extra cost.
+
+### Reader and inference
+- **Index**: All passage vectors are stored in a FAISS index. A query is encoded once and the top 100 passages come back in milliseconds.
+- **Span extraction**: A BERT reader scores start and end tokens in each retrieved passage. It also scores passage relevance, so the final answer comes from the best passage and span together.
+- **End-to-end flow**: The question goes to the retriever, then the reader, with no hand-written rules in between. Each stage can be swapped or retrained on its own.
+
+### Evaluation
+- **Retrieval accuracy**: Top-20 accuracy on Natural Questions is 78.4 against 59.1 for BM25. The gap is largest for questions phrased differently from the passage.
+- **End-to-end QA**: Exact match on Natural Questions reaches 41.5, a new state of the art at the time. Better retrieval accounts for most of the gain.
+- **Ablations**: Removing in-batch negatives or hard negatives costs several points of accuracy. Both sources of negatives matter for the final result.
+
+[Source: Dense Passage Retrieval]
+
+**Takeaway:** a dual-encoder retriever trained with in-batch and hard negatives beats BM25 and lifts end-to-end QA accuracy."""
 
 
 # ── check_length_limits ──────────────────────────────────────────────────────
@@ -83,7 +109,9 @@ def test_suggest_papers_answer_fails_short_and_passes_default():
     assert short["ok"] is False
     assert (short["sections"], short["bullets_per_section"], short["total_bullets"]) == (3, [3, 3, 3], 9)
     assert short["has_takeaway"] is True
-    assert short["reasons"] == ["3 sections (max 2)", "9 bullets in total (max 6)", "Takeaway line not allowed"]
+    assert short["reasons"] == [
+        "3 sections (SHORT allows none)", "9 bullets (SHORT needs 3-5)", "Takeaway line not allowed",
+    ]
     assert short["duplicate_items"] == [
         "attention is all you need", "bert pre training of deep bidirectional transformers",
     ]
@@ -96,56 +124,91 @@ def test_methodology_answer_passes_default_and_fails_short():
     assert check_length_limits(METHODOLOGY, "default")["ok"] is True
     short = check_length_limits(METHODOLOGY, "short")
     assert short["ok"] is False
-    assert short["bullets_per_section"] == [3, 3, 2] and short["duplicate_items"] == []
+    assert (short["sections"], short["bullets_per_section"], short["has_takeaway"]) == (3, [3, 3, 3], True)
+    assert check_length_limits(METHODOLOGY, "detailed")["ok"] is False  # too short for DETAILED
 
 
-@pytest.mark.parametrize("mode", ["short", "default", "detailed"])
-def test_one_sentence_answer_passes_everywhere(mode):
-    result = check_length_limits(ONE_SENTENCE, mode)
-    assert result["ok"] is True and result["sections"] == 0 and result["total_bullets"] == 0
+def test_detailed_answer_passes_detailed_and_fails_short():
+    detailed = check_length_limits(DETAILED_REAL, "detailed")
+    assert detailed["ok"] is True, detailed["reasons"]
+    assert (detailed["sections"], detailed["total_bullets"]) == (4, 13)
+    assert detailed["word_count"] >= 300
+    short = check_length_limits(DETAILED_REAL, "short")
+    assert short["ok"] is False
+    assert "4 sections (SHORT allows none)" in short["reasons"]
+    assert any(r.endswith("words (max 150)") for r in short["reasons"])
 
 
-def test_short_answer_within_limits_passes_short():
+def test_short_answer_is_a_flat_list():
     result = check_length_limits(SHORT_OK, "short")
     assert result["ok"] is True, result["reasons"]
-    assert result["bullets_per_section"] == [2, 1]
+    assert (result["sections"], result["total_bullets"]) == (0, 4)
+    assert result["word_count"] <= 120
+    # Too thin for DETAILED; fine as DEFAULT, which sets no minimum.
+    assert check_length_limits(SHORT_OK, "detailed")["ok"] is False
+    assert check_length_limits(SHORT_OK, "default")["ok"] is True
 
 
-def test_detailed_answer_passes_detailed_only():
-    detailed = check_length_limits(DETAILED_OK, "detailed")
-    assert detailed["ok"] is True, detailed["reasons"]
-    assert (detailed["sections"], detailed["total_bullets"]) == (5, 25)
-    assert check_length_limits(DETAILED_OK, "default")["ok"] is False
-    short = check_length_limits(DETAILED_OK, "short")
-    assert "table not allowed" in short["reasons"] and "Takeaway line not allowed" in short["reasons"]
+@pytest.mark.parametrize("bullets, ok", [(2, False), (3, True), (5, True), (6, False)])
+def test_short_needs_three_to_five_bullets(bullets, ok):
+    answer = "One line.\n\n" + "\n".join(f"- **p{i}**: q" for i in range(bullets))
+    assert check_length_limits(answer, "short")["ok"] is ok
 
 
-def test_detailed_limits_still_apply():
-    six = "\n\n".join(f"### S{i}\n- **a**: b" for i in range(6))
-    assert check_length_limits(six, "detailed")["reasons"] == ["6 sections (max 5)"]
-    six_bullets = "### S\n" + "\n".join(f"- **p{i}**: q" for i in range(6))
-    assert check_length_limits(six_bullets, "detailed")["reasons"] == ["6 bullets in one section (max 5)"]
+def test_short_word_limit():
+    long_bullets = "One line.\n\n" + "\n".join(f"- **p{i}**: " + "word " * 40 for i in range(4))
+    result = check_length_limits(long_bullets, "short")
+    assert result["word_count"] > 150 and result["reasons"] == [f"{result['word_count']} words (max 150)"]
+
+
+def test_plain_reply_is_fine_except_for_detailed():
+    one = "Attention lets each token weigh every other token when building its representation."
+    assert check_length_limits(one, "short")["ok"] is True
+    assert check_length_limits(one, "default")["ok"] is True
+    assert check_length_limits(one, "detailed")["reasons"] == [
+        "0 sections (DETAILED needs at least 4)", "12 words (DETAILED needs at least 300)",
+    ]
+    # A long plain paragraph is not a SHORT answer.
+    paragraph = "The method trains a retriever. " * 20
+    assert check_length_limits(paragraph, "short")["reasons"] == ["0 bullets (SHORT needs 3-5)"]
+
+
+def test_detailed_has_minimums_not_maximums():
+    seven = "\n\n".join(f"### S{i}\n- **a**: " + "word " * 50 for i in range(7))
+    assert check_length_limits(seven, "detailed")["ok"] is True
+    three = "\n\n".join(f"### S{i}\n- **a**: " + "word " * 150 for i in range(3))
+    assert check_length_limits(three, "detailed")["reasons"] == ["3 sections (DETAILED needs at least 4)"]
 
 
 def test_citations_code_and_sub_bullets_are_not_counted():
     answer = (
-        "One line.\n\n### Only\n- **a**: b\n  - nested detail\n  - more\n"
-        "[Source: X]\n\n```\n- not a bullet\n### not a heading\n```"
+        "One line.\n\n- **a**: b\n  - nested detail\n  - more\n- **c**: d\n- **e**: f\n"
+        "[Source: A Very Long Paper Title With Many Words In It]\n\n"
+        "```\n- not a bullet\n### not a heading\n```"
     )
     result = check_length_limits(answer, "short")
-    assert (result["sections"], result["total_bullets"], result["ok"]) == (1, 1, True)
+    assert (result["sections"], result["total_bullets"], result["ok"]) == (0, 3, True)
+    assert result["word_count"] == 11  # nested lines count as words; the citation and code do not
 
 
-def test_bold_labels_count_as_sections_and_loose_bullets_as_a_group():
-    answer = "Intro.\n\n- a\n- b\n- c\n- d\n\n**Method**\n- e"
+def test_bold_labels_count_as_sections():
+    answer = "Intro.\n\n- a\n- b\n- c\n\n**Method**\n- e"
     result = check_length_limits(answer, "short")
-    assert (result["sections"], result["bullets_per_section"]) == (1, [1])
-    assert result["reasons"] == ["4 bullets in one section (max 3)"]
+    assert (result["sections"], result["loose_bullets"], result["bullets_per_section"]) == (1, 3, [1])
+    assert result["reasons"] == ["1 sections (SHORT allows none)"]
+
+
+def test_default_limits_unchanged():
+    five = "\n\n".join(f"### S{i}\n- **a**: b" for i in range(5))
+    assert check_length_limits(five, "default")["reasons"] == ["5 sections (max 4)"]
+    many = "### S\n" + "\n".join(f"- **p{i}**: q" for i in range(5))
+    assert check_length_limits(many, "default")["reasons"] == ["5 bullets in one section (max 4)"]
 
 
 def test_report_fields():
     assert set(check_length_limits(SUGGEST_PAPERS, "short")) >= {
-        "sections", "bullets_per_section", "total_bullets", "has_takeaway", "duplicate_items", "ok", "reasons",
+        "sections", "bullets_per_section", "total_bullets", "word_count", "has_takeaway",
+        "duplicate_items", "ok", "reasons",
     }
 
 
@@ -299,9 +362,10 @@ def test_stored_short_preference_flags_a_long_answer(monkeypatch):
 
 def test_message_override_beats_stored_preference(monkeypatch):
     _, result = run_answer(monkeypatch, "retrieve", message="explain the methodology in detail",
-                           stored="short", reply=METHODOLOGY)
+                           stored="short", reply=DETAILED_REAL)
     debug = result["memory_debug"]
     assert (debug["length_mode"], debug["length_source"], debug["format_ok"]) == ("detailed", "message", True)
+    assert debug["length_match"] == "in detail" and debug["word_count"] >= 300
 
 
 def test_mode_comes_from_the_users_words_not_the_rewritten_query(monkeypatch):
