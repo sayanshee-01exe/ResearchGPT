@@ -19,6 +19,7 @@ from backend import guardrails, memory, users
 from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
 from backend.btw_handler import handle_btw
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
+from backend.guardrails import ratelimit
 from backend.guardrails.output import StreamRedactor, redact
 from backend.guardrails.untrusted import scan_chunks
 from backend.guardrails.uploads import (
@@ -239,6 +240,79 @@ def get_current_user(authorization: str | None = Header(default=None)) -> dict:
     return users.public_view(user)
 
 
+# ── Rate limits ──────────────────────────────────────────────────────────────
+# Per process: see backend/guardrails/ratelimit.py before adding workers.
+
+def _too_many(wait_s: float, detail: str) -> HTTPException:
+    retry = ratelimit.retry_after_header(wait_s)
+    return HTTPException(
+        status_code=429,
+        detail=f"{detail} Try again in {retry} s.",
+        headers={"Retry-After": retry},
+    )
+
+
+class ChatSlot:
+    """One of the user's concurrent chat streams; release() is idempotent."""
+
+    def __init__(self, user_id: str, lease: str):
+        self.user_id, self.lease, self.released = user_id, lease, False
+
+    def release(self) -> None:
+        if not self.released:
+            self.released = True
+            ratelimit.chat_slots.release(self.user_id, self.lease)
+
+
+def chat_rate_limit(user: dict = Depends(get_current_user)) -> ChatSlot:
+    """Chat and /btw: a concurrent-stream slot, then the per-minute window.
+    A refused request does not count against the window."""
+    user_id = user["id"]
+    lease, wait = ratelimit.chat_slots.acquire(
+        user_id, guardrails.RATE_CHAT_CONCURRENT, guardrails.RATE_CHAT_LEASE_S
+    )
+    if lease is None:
+        raise _too_many(
+            wait, f"At most {guardrails.RATE_CHAT_CONCURRENT} answers can stream at once."
+        )
+    wait = ratelimit.chat_window.hit(user_id, guardrails.RATE_CHAT_PER_MIN, 60)
+    if wait is not None:
+        ratelimit.chat_slots.release(user_id, lease)
+        raise _too_many(wait, f"At most {guardrails.RATE_CHAT_PER_MIN} messages per minute.")
+    return ChatSlot(user_id, lease)
+
+
+def ingest_rate_limit(user: dict = Depends(get_current_user)) -> None:
+    """Files, URLs and arXiv share one hourly window."""
+    wait = ratelimit.ingest_window.hit(user["id"], guardrails.RATE_INGEST_PER_HOUR, 3600)
+    if wait is not None:
+        raise _too_many(
+            wait, f"At most {guardrails.RATE_INGEST_PER_HOUR} document loads per hour."
+        )
+
+
+def _holding_slot(slot: ChatSlot, make_response) -> StreamingResponse:
+    """Build a streaming response that gives the slot back when its stream
+    ends, fails or the client disconnects, or at once if building it fails.
+    A stream that never starts is covered by the slot's lease expiry."""
+    try:
+        response = make_response()
+    except BaseException:
+        slot.release()
+        raise
+    body = response.body_iterator
+
+    async def released_at_end():
+        try:
+            async for chunk in body:
+                yield chunk
+        finally:
+            slot.release()
+
+    response.body_iterator = released_at_end()
+    return response
+
+
 @app.post("/api/auth/signup", status_code=201)
 def signup(req: SignupRequest):
     try:
@@ -389,7 +463,16 @@ STAGE_LABELS = {
 }
 
 @app.post("/api/sessions/{session_id}/chat")
-def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_user)):
+def chat(
+    session_id: str,
+    req: ChatRequest,
+    user: dict = Depends(get_current_user),
+    slot: ChatSlot = Depends(chat_rate_limit),
+):
+    return _holding_slot(slot, lambda: _chat_response(session_id, req, user))
+
+
+def _chat_response(session_id: str, req: ChatRequest, user: dict) -> StreamingResponse:
     is_first_message = not _require_owned_session(session_id, user).get("is_named")
     decision = check_input(req.message)
     guard_debug = _guard(decision, user["id"], "chat")
@@ -513,7 +596,15 @@ def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_use
 # ── /btw side channel (streaming) ───────────────────────────────────────────
 
 @app.post("/api/btw")
-def btw(req: BtwRequest, user: dict = Depends(get_current_user)):
+def btw(
+    req: BtwRequest,
+    user: dict = Depends(get_current_user),
+    slot: ChatSlot = Depends(chat_rate_limit),
+):
+    return _holding_slot(slot, lambda: _btw_response(req, user))
+
+
+def _btw_response(req: BtwRequest, user: dict) -> StreamingResponse:
     decision = check_input(req.message)
     guard_debug = _guard(decision, user["id"], "btw")
     if decision.blocked:
@@ -562,6 +653,7 @@ def upload_files(
     session_id: str,
     files: list[UploadFile] = File(...),
     user: dict = Depends(get_current_user),
+    _rate: None = Depends(ingest_rate_limit),
 ):
     # A plain def, so FastAPI runs it in its threadpool: parsing, embedding
     # and Qdrant writes block, and on the event loop they froze every user.
@@ -596,7 +688,12 @@ def upload_files(
 
 
 @app.post("/api/sessions/{session_id}/documents/urls")
-def load_urls(session_id: str, req: UrlRequest, user: dict = Depends(get_current_user)):
+def load_urls(
+    session_id: str,
+    req: UrlRequest,
+    user: dict = Depends(get_current_user),
+    _rate: None = Depends(ingest_rate_limit),
+):
     _require_owned_session(session_id, user)
     results = []
     for url in req.urls:
@@ -613,7 +710,10 @@ def load_urls(session_id: str, req: UrlRequest, user: dict = Depends(get_current
 
 @app.post("/api/sessions/{session_id}/documents/arxiv")
 def load_arxiv_paper(
-    session_id: str, req: ArxivRequest, user: dict = Depends(get_current_user)
+    session_id: str,
+    req: ArxivRequest,
+    user: dict = Depends(get_current_user),
+    _rate: None = Depends(ingest_rate_limit),
 ):
     _require_owned_session(session_id, user)
     try:

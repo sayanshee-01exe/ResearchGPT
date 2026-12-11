@@ -34,3 +34,12 @@ UPLOAD_MAX_MB = float(os.environ.get("UPLOAD_MAX_MB", "25"))  # per file
 UPLOAD_MAX_FILES = int(os.environ.get("UPLOAD_MAX_FILES", "5"))  # per request
 # Indexed chunks per session, across files, URLs and arXiv papers.
 UPLOAD_MAX_CHUNKS_PER_SESSION = int(os.environ.get("UPLOAD_MAX_CHUNKS_PER_SESSION", "5000"))
+
+
+# ── Rate limits (per process; see ratelimit.py) ─────────────────────────────
+
+RATE_CHAT_PER_MIN = int(os.environ.get("RATE_CHAT_PER_MIN", "20"))  # chat + /btw
+RATE_INGEST_PER_HOUR = int(os.environ.get("RATE_INGEST_PER_HOUR", "10"))  # files, URLs, arXiv
+RATE_CHAT_CONCURRENT = int(os.environ.get("RATE_CHAT_CONCURRENT", "2"))  # streams at once
+# A chat slot frees itself after this long even if its stream never cleaned up.
+RATE_CHAT_LEASE_S = float(os.environ.get("RATE_CHAT_LEASE_S", "120"))

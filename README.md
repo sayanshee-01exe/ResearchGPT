@@ -163,6 +163,10 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `UPLOAD_MAX_MB` | `25` | Largest accepted file, per file (413 otherwise) |
 | `UPLOAD_MAX_FILES` | `5` | Files per upload request; extra files get a per-file 422 |
 | `UPLOAD_MAX_CHUNKS_PER_SESSION` | `5000` | Indexed chunks per thread, across files, URLs and arXiv papers (413 once exceeded) |
+| `RATE_CHAT_PER_MIN` | `20` | Chat and `/btw` messages per user per minute (sliding window, 429 after) |
+| `RATE_CHAT_CONCURRENT` | `2` | Answers one user can stream at once (429 after) |
+| `RATE_CHAT_LEASE_S` | `120` | A stream's slot is freed after this many seconds even if its connection never closes |
+| `RATE_INGEST_PER_HOUR` | `10` | File uploads, URL loads and arXiv loads per user per hour, combined (429 after) |
 
 ---
 
@@ -263,6 +267,15 @@ per file in the usual results list, with a `code` (413/415/422), and the other f
 A request whose `Content-Length` exceeds every file at its limit is refused with 413 before the
 body is parsed; set a matching body-size limit in your reverse proxy as well. The paper's title
 is the file name's stem, never a path.
+
+**Rate limits.** Each user gets `RATE_CHAT_PER_MIN` chat and `/btw` messages per minute,
+`RATE_CHAT_CONCURRENT` answers streaming at once, and `RATE_INGEST_PER_HOUR` document loads per
+hour (each upload request, URL request or arXiv load counts once). Over a limit the API returns
+429 with a `Retry-After` header and the app shows how long to wait. Blocked messages still count,
+so the input guard cannot be probed at full speed. The counters live in the API process's memory:
+they reset on restart, and with several workers or replicas each keeps its own, so the real limit
+is multiplied. **Move them to Redis (or another shared store) before running more than one
+worker.** Login and signup are not rate limited yet.
 
 ---
 

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  RateLimitError,
   createSession,
   deleteSession,
   getSessionMessages,
@@ -207,7 +208,11 @@ export default function AppShell() {
     } catch (e) {
       updateLastMessage(sessionId, (m) => ({
         ...m,
-        content: m.content || `Something went wrong: ${(e as Error).message}`,
+        content:
+          m.content ||
+          (e instanceof RateLimitError
+            ? (e as Error).message
+            : `Something went wrong: ${(e as Error).message}`),
         pending: false,
       }));
     } finally {

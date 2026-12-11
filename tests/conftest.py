@@ -22,7 +22,7 @@ os.environ["PAPEER_MEMORY_DB"] = os.path.join(tempfile.mkdtemp(prefix="papeer-te
 # the documented defaults. Being set, they also stop load_dotenv() in the
 # backend from bringing back a developer's .env values, so every run sees one
 # config.
-_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_")
+_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_", "RATE_")
 for _name in [name for name in os.environ if name.startswith(_PINNED_PREFIXES)]:
     del os.environ[_name]
 os.environ.update({
@@ -33,6 +33,10 @@ os.environ.update({
     "UPLOAD_MAX_MB": "25",
     "UPLOAD_MAX_FILES": "5",
     "UPLOAD_MAX_CHUNKS_PER_SESSION": "5000",
+    "RATE_CHAT_PER_MIN": "20",
+    "RATE_INGEST_PER_HOUR": "10",
+    "RATE_CHAT_CONCURRENT": "2",
+    "RATE_CHAT_LEASE_S": "120",
     "MEMORY_ENABLED": "true",
     "MEMORY_MODEL": "gpt-5-mini",
     "MEMORY_CONSOLIDATE_EVERY": "6",
@@ -57,6 +61,16 @@ EMBED_DIM = 64
 # because pytest-socket lifts its restrictions at each teardown.
 ALLOWED_HOSTS = ["127.0.0.1", "::1", "localhost"]
 socket_allow_hosts(ALLOWED_HOSTS, allow_unix_socket=True)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rate_limits():
+    """Rate-limit state is process-wide; no test may inherit another's."""
+    from backend.guardrails import ratelimit
+
+    ratelimit.reset_all()
+    yield
+    ratelimit.reset_all()
 
 
 @pytest.fixture(autouse=True)
