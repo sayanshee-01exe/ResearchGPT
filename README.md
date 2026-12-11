@@ -210,11 +210,21 @@ context. Each turn's `graph_state.memory_debug` lists the fact ids, episode ids 
 The retrieval agent separately gets a one-line `memory_hint` (≤300 chars, built only from your
 research interest, field and current project facts) to phrase better search queries.
 
-**Answer length.** Priority: (1) a length asked for in the current message ("short", "TL;DR",
-"in detail", "step by step"…) applies to that answer only; (2) otherwise a stored short/detailed
-`answer_preference`; (3) otherwise the default shape. SHORT is 1 sentence plus at most 2 sections
-of at most 3 bullets; DETAILED is up to 5 sections of 5. Each turn's `graph_state.memory_debug`
-shows `length_mode`, `length_source` (`message`/`stored`/`default`), `format_ok` and the counts.
+**Answer length.** Priority: (1) a length asked for in the current message ("in short", "TL;DR",
+"briefly", "in detail", "step by step"…; whole phrases, so "a brief history of" or "short-term
+memory" don't count) applies to that answer only; (2) otherwise a stored short/detailed
+`answer_preference`; (3) otherwise DEFAULT. The three lengths have different shapes:
+
+| Length | Shape | Checked as `format_ok` when |
+| --- | --- | --- |
+| SHORT | 1 sentence, then one flat list of 3-5 bullets; no headings, Takeaway or table; under 120 words | no sections, 3-5 bullets, no Takeaway, ≤150 words (or a plain reply of ≤60 words) |
+| DEFAULT | 1 sentence, 2-4 headed sections of 2-4 bullets, optional Takeaway; about 150-300 words | ≤4 sections, ≤4 bullets each |
+| DETAILED | 1 sentence, 4-6 headed sections of 3-5 bullets of 2-3 sentences, a Takeaway; about 400-700 words | ≥4 sections, ≥300 words |
+
+Each turn's `graph_state.memory_debug` shows `length_mode`, `length_source`
+(`message`/`stored`/`default`), `length_match` (the phrase that decided, or `null`), `format_ok`
+with `format_reasons`, the section and bullet counts, `word_count` and any `duplicate_items`. The
+check only observes: an answer is never cut or rewritten.
 
 **Deleting.** The **Memory** view lists everything remembered, with a delete button per fact and
 a **Forget everything** button. Deleting a thread also deletes its session summary, its logged
