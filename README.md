@@ -210,6 +210,12 @@ context. Each turn's `graph_state.memory_debug` lists the fact ids, episode ids 
 The retrieval agent separately gets a one-line `memory_hint` (≤300 chars, built only from your
 research interest, field and current project facts) to phrase better search queries.
 
+**Answer length.** Priority: (1) a length asked for in the current message ("short", "TL;DR",
+"in detail", "step by step"…) applies to that answer only; (2) otherwise a stored short/detailed
+`answer_preference`; (3) otherwise the default shape. SHORT is 1 sentence plus at most 2 sections
+of at most 3 bullets; DETAILED is up to 5 sections of 5. Each turn's `graph_state.memory_debug`
+shows `length_mode`, `length_source` (`message`/`stored`/`default`), `format_ok` and the counts.
+
 **Deleting.** The **Memory** view lists everything remembered, with a delete button per fact and
 a **Forget everything** button. Deleting a thread also deletes its session summary, its logged
 turns and the facts learned in it. API: `GET /api/memory`, `DELETE /api/memory/facts/{id}`,
