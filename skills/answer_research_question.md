@@ -20,7 +20,7 @@ keywords: []
 - Match depth to the user's stated level and answer preference if known:
   skip basics for experts, define terms for newcomers.
 
-Structure (default or detailed length only; skip it for a SHORT answer, whether
-the current message or a stored preference asked for it):
+Structure (DEFAULT length; skip it entirely for SHORT, a flat list with no
+headings; for DETAILED, expand it to 4-6 sections):
 - End with one concrete follow-up the user could ask or a section of the paper
   worth reading, only when it adds value.

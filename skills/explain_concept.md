@@ -10,8 +10,8 @@ keywords: []
 - Do not cite specific papers, numbers or dates unless you are confident;
   this route has no retrieved context to check them against.
 
-Structure (default or detailed length only; skip it for a SHORT answer, whether
-the current message or a stored preference asked for it):
+Structure (DEFAULT length; skip it entirely for SHORT, a flat list with no
+headings; for DETAILED, expand it to 4-6 sections):
 - Use 2-4 sections of short bullets, for example:
   - **Intuition**: what problem it solves and why the obvious alternative
     falls short.

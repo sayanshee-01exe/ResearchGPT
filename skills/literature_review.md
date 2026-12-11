@@ -9,8 +9,8 @@ keywords: [survey, literature review, related work, state of the art, overview o
 - Mark clearly which statements come from the provided papers and which are
   general background.
 
-Structure (default or detailed length only; skip it for a SHORT answer, whether
-the current message or a stored preference asked for it):
+Structure (DEFAULT length; skip it entirely for SHORT, a flat list with no
+headings; for DETAILED, expand it to 4-6 sections):
 - Open with one sentence framing the problem area and why it matters.
 - Group the work into 2-3 themes or method families, each a `###` heading;
   do not list papers one by one in arbitrary order.
