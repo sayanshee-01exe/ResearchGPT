@@ -10,6 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 import httpx
 
+from backend.guardrails.format_check import detect_length
 from backend.memory import MEMORY_MAX_CHARS, MEMORY_TIMEOUT_S, store, vectors
 from backend.memory.skills import Skill, select_skills
 
@@ -109,8 +110,14 @@ def format_memory(
     }
     # Tells the answer prompt to let the preference override <skills>. Only
     # facts that made it into the block count.
-    if any(f["category"] == "answer_preference" for f in chosen["facts"]):
+    preferences = [f for f in chosen["facts"] if f["category"] == "answer_preference"]
+    if preferences:
         debug["has_answer_preference"] = True
+        # "short" or "detailed", read with the same phrases as a one-off
+        # request in a message (guardrails.format_check.decide_length_mode).
+        length = next((m for m in (detect_length(f["fact"]) for f in preferences) if m), None)
+        if length:
+            debug["answer_preference"] = length
     return text, debug
 
 

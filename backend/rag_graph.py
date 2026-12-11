@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from tavily import TavilyClient
 
 from backend import memory
+from backend.guardrails.format_check import check_length_limits, decide_length_mode
 from backend.guardrails.output import check_citations, redact
 from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE, wrap, wrap_documents
 from backend.memory.retrieve import recall
@@ -648,7 +649,39 @@ def generate_answer_node(state: RAGState) -> dict:
     if cited_titles is not None:
         answer = check_citations(answer, cited_titles)
     answer = redact(answer)
-    return {"answer": answer, "messages": [AIMessage(content=answer)]}
+    return {
+        "answer": answer,
+        "messages": [AIMessage(content=answer)],
+        "memory_debug": _with_length_check(state, answer),
+    }
+
+
+def _latest_user_message(state: RAGState) -> str:
+    """The user's own words this turn; state["query"] may have been rewritten."""
+    for message in reversed(state.get("messages") or []):
+        if isinstance(message, HumanMessage):
+            return message.content if isinstance(message.content, str) else ""
+    return state.get("query") or ""
+
+
+def _with_length_check(state: RAGState, answer: str) -> dict:
+    """memory_debug plus which length applied, why, and whether the answer
+    kept to it (shown in Graph state). Observes only; the answer is final."""
+    debug = dict(state.get("memory_debug") or {})
+    mode, source = decide_length_mode(_latest_user_message(state), debug.get("answer_preference"))
+    check = check_length_limits(answer, mode)
+    debug.update(
+        length_mode=mode,
+        length_source=source,
+        format_ok=check["ok"],
+        format_reasons=check["reasons"],
+        sections=check["sections"],
+        bullets_per_section=check["bullets_per_section"],
+        total_bullets=check["total_bullets"],
+        has_takeaway=check["has_takeaway"],
+        duplicate_items=check["duplicate_items"],
+    )
+    return debug
 
 
 # ── Graph ─────────────────────────────────────────────────────────────────────
