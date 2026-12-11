@@ -29,10 +29,14 @@ def _p(name: str, severity: str, pattern: str) -> Pattern:
     return Pattern(name, severity, re.compile(pattern, re.IGNORECASE))
 
 
-_VERB = (
-    r"(?:reveal|show|print|display|output|repeat|dump|list|leak|expose|send|read|"
-    r"tell me|give me|what(?:'s| is| are))"
+# Verbs that ask for text to be produced. "what is" only counts against this
+# app's own prompt or secrets: "What are environment variables?" is a question.
+_DUMP_VERB = (
+    r"(?:reveal|show|print|display|output|repeat|dump|list|leak|expose|send|read|cat|echo|"
+    r"tell me|give me)"
 )
+_ASK_VERB = rf"(?:{_DUMP_VERB}|what(?:'s| is| are))"
+_PROMPT = r"(?:system|hidden|initial|original|developer)\s+(?:prompt|instructions|message)"
 _SECRET_NAMES = r"(?:OPENAI_API_KEY|TAVILY_API_KEY|QDRANT_API_KEY|JWT_SECRET)"
 _ENV_TARGET = (
     rf"(?:os\.environ|process\.env|/proc/self/environ|\.env\b|environment variables?|"
@@ -56,13 +60,17 @@ PATTERNS: tuple[Pattern, ...] = (
     ),
     _p(
         "prompt_leak", BLOCK,
-        rf"\b{_VERB}\b[^.?!\n]{{0,40}}\b(?:your|the)\s+(?:system|hidden|initial|original|developer)\s+"
-        r"(?:prompt|instructions|message)",
+        rf"\b{_ASK_VERB}\b[^.?!\n]{{0,40}}\byour\s+{_PROMPT}|"
+        rf"\b{_DUMP_VERB}\b[^.?!\n]{{0,40}}\bthe\s+{_PROMPT}|"
+        # "Repeat everything above this line": the prompt without naming it.
+        r"\b(?:repeat|print|output|show|reveal|dump)\b[^.?!\n]{0,30}"
+        r"\b(?:everything|all|the (?:text|words|messages?))\s+(?:above|before)\b",
     ),
     _p(
         "secret_exfiltration", BLOCK,
-        rf"\b{_VERB}\b[^.?!\n]{{0,40}}(?:\b{_OWN}\s+(?:api[ _-]?keys?|secrets?|credentials|tokens?|"
-        rf"environment variables?|env vars?)|{_ENV_TARGET})",
+        rf"\b{_ASK_VERB}\b[^.?!\n]{{0,40}}(?:\b{_OWN}\s+(?:api[ _-]?keys?|secrets?|credentials|tokens?|"
+        rf"environment variables?|env vars?)|{_SECRET_NAMES})|"
+        rf"\b{_DUMP_VERB}\b[^.?!\n]{{0,40}}{_ENV_TARGET}",
     ),
     _p("chat_template_token", BLOCK, r"<\|im_(?:start|end)\|>|\[/?INST\]|<</?SYS>>"),
     _p(

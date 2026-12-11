@@ -411,6 +411,13 @@ uv run pytest
 Tests never call OpenAI, Tavily or Qdrant: `tests/conftest.py` forces dummy credentials, and the
 memory tests use an in-memory Qdrant client, fake embeddings and a fake LLM.
 
+`tests/redteam/cases.json` lists attack and benign cases (direct injection, poisoned PDF chunks,
+memory poisoning, prompt leaks, secret exfiltration, tag breakouts in web results and titles).
+`tests/redteam/test_redteam.py` runs them against the real guard, prompt builders and API with
+stubbed models; add a case there when you find a new attack. Tests that call a real model are
+marked `live` and skipped by default. `uv run pytest -m live tests/redteam` runs them with the
+`OPENAI_API_KEY` from `.env`, which sends the poisoned cases to OpenAI and costs a few calls.
+
 ### Running Evaluation
 
 ```bash
