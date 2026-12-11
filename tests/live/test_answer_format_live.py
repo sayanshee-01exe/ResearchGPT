@@ -11,6 +11,7 @@ from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage
 
 from backend import rag_graph
+from backend.guardrails.format_check import check_length_limits
 from tests.format_lint import format_lint
 
 DPR = Document(
@@ -47,3 +48,33 @@ def test_real_answers_pass_format_lint(real_llm, name, route, query, docs, trivi
     })
     titles = tuple(d.metadata["title"] for d in docs)
     assert format_lint(result["answer"], trivial=trivial, titles=titles) == [], result["answer"]
+
+
+# ── Length obeys the user (memory_debug from the real answer) ────────────────
+
+SHORT_MEMORY = "<user_memory>\n<facts>\n- [answer_preference] Prefers short answers.\n</facts>\n</user_memory>"
+SHORT_DEBUG = {"has_answer_preference": True, "answer_preference": "short"}
+
+
+def answer_with_short_preference(query: str, docs: list[Document]) -> dict:
+    return rag_graph.generate_answer_node({
+        "messages": [HumanMessage(content=query)], "query": query, "route": "retrieve",
+        "retrieved_docs": docs, "corpus": [], "memory_context": SHORT_MEMORY,
+        "memory_debug": dict(SHORT_DEBUG),
+    })
+
+
+@pytest.mark.live
+def test_short_preference_is_obeyed(real_llm):
+    result = answer_with_short_preference("suggest papers I should read", [SURVEY])
+    debug = result["memory_debug"]
+    assert (debug["length_mode"], debug["length_source"]) == ("short", "stored")
+    assert debug["format_ok"] is True, (debug["format_reasons"], result["answer"])
+
+
+@pytest.mark.live
+def test_detail_request_beats_short_preference(real_llm):
+    result = answer_with_short_preference("explain the methodology in detail", [DPR])
+    debug = result["memory_debug"]
+    assert (debug["length_mode"], debug["length_source"]) == ("detailed", "message")
+    assert check_length_limits(result["answer"], "short")["ok"] is False, result["answer"]
