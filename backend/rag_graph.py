@@ -182,15 +182,12 @@ def _has_answer_preference(state: RAGState) -> bool:
     )
 
 
-def _memory_block(state: RAGState, *, preference_rule: bool = True) -> str:
+def _memory_block(state: RAGState) -> str:
     """Memory text for a system message, or "" so prompts stay unchanged.
-    preference_rule=False leaves ANSWER_PREFERENCE_RULE out for a caller that
-    places it itself."""
+    ANSWER_PREFERENCE_RULE is not part of it: callers put it last."""
     context = state.get("memory_context") or ""
     if not context:
         return ""
-    if preference_rule and _has_answer_preference(state):
-        return f"{MEMORY_INSTRUCTION}\n\n{ANSWER_PREFERENCE_RULE}\n\n{context}"
     return f"{MEMORY_INSTRUCTION}\n\n{context}"
 
 
@@ -540,7 +537,7 @@ def generate_answer_node(state: RAGState) -> dict:
                     f"{scope}Answer the question using this context:\n\n{context}\n\n"
                     f"Question: {query}"
                 )
-                memory_block = _memory_block(state, preference_rule=False)
+                memory_block = _memory_block(state)
                 system = f"{ANSWER_STYLE}\n\n{UNTRUSTED_CONTENT_RULE}"
                 if memory_block:
                     system = f"{system}\n\n{memory_block}"
@@ -587,6 +584,9 @@ def generate_answer_node(state: RAGState) -> dict:
         messages = [{"role": "user", "content": prompt}]
         memory_block = _memory_block(state)
         if memory_block:
+            # The preference rule last, as on the retrieve route.
+            if _has_answer_preference(state):
+                memory_block = f"{memory_block}\n\n{ANSWER_PREFERENCE_RULE}"
             messages.insert(0, {"role": "system", "content": memory_block})
         answer = llm.invoke(messages).content
 

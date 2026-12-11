@@ -405,13 +405,11 @@ def test_answer_preference_rule_only_when_preference_is_stored(
             "no headings, no tables. If the user asked for more items than that, "
             "give the best 4 and offer the rest."
         ) in system
-        # An application rule, not memory data: outside the memory block. On
-        # retrieve it is the last instruction, after the memory block.
-        if route == "retrieve":
-            assert system.endswith(rag_graph.ANSWER_PREFERENCE_RULE)
-            assert system.index(memory["memory_context"]) < system.index(rag_graph.ANSWER_PREFERENCE_RULE)
-        else:
-            assert system.index(rag_graph.ANSWER_PREFERENCE_RULE) < system.index(memory["memory_context"])
+        # An application rule, not memory data: outside the memory block, and
+        # the last instruction on every route.
+        assert system.endswith(rag_graph.ANSWER_PREFERENCE_RULE)
+        assert system.count(rag_graph.ANSWER_PREFERENCE_RULE) == 1
+        assert system.index(memory["memory_context"]) < system.index(rag_graph.ANSWER_PREFERENCE_RULE)
     else:
         assert rag_graph.ANSWER_PREFERENCE_RULE not in system
     assert all(rag_graph.ANSWER_PREFERENCE_RULE not in m["content"] for m in llm.messages[1:])
