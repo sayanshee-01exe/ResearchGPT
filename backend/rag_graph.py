@@ -43,6 +43,8 @@ llm = ChatOpenAI(model="gpt-5.4-mini")
 class RAGState(MessagesState):
     session_id: str
     query: str
+    # The user's message as typed this turn (set by router_node); query may be rewritten.
+    original_query: str
     route: str | None
     retrieved_docs: list[Document]
     retrieval_attempts: int
@@ -113,23 +115,30 @@ _COLLECTION_QUESTION_RE = re.compile(
 
 def router_node(state: RAGState) -> dict:
     query = state["messages"][-1].content
+    # The user's own words for this turn, captured once at the entry node:
+    # query_rewrite later appends a rewritten "user" message and replaces
+    # state["query"], but anything that reads what the user typed (the
+    # length request) must read this.
+    return {"route": _route(state, query), "original_query": query}
 
+
+def _route(state: RAGState, query: str) -> str:
     # "Which papers do I have?" cannot be answered by similarity search — it
     # returns chunks from whichever paper matches, so other papers go unnamed.
     # The collection is known exactly, so answer it directly. Checked before
     # the corpus rule so the question works with a selection active too.
     if _COLLECTION_QUESTION_RE.search(query or ""):
-        return {"route": "list_papers"}
+        return "list_papers"
 
     # An explicit Corpus selection is an instruction to answer from those
     # papers. Letting the LLM router pick `direct_answer` here would bypass
     # retrieval entirely and answer from general knowledge instead — which is
     # how deselected papers used to leak back into answers.
     if [c for c in (state.get("corpus") or []) if c and c.strip()]:
-        return {"route": "retrieve"}
+        return "retrieve"
 
     decision: RouterDecision = router_chain.invoke({"query": query})
-    return {"route": decision.route}
+    return decision.route
 
 
 # ── Long-term memory ──────────────────────────────────────────────────────────
@@ -669,7 +678,11 @@ def generate_answer_node(state: RAGState) -> dict:
 
 
 def _latest_user_message(state: RAGState) -> str:
-    """The user's own words this turn; state["query"] may have been rewritten."""
+    """The user's own words this turn: original_query, set by the router at
+    the start of every turn. state["query"] and the last HumanMessage may be
+    a rewritten query. The fallback is only for nodes run outside the graph."""
+    if state.get("original_query") is not None:
+        return state["original_query"]
     for message in reversed(state.get("messages") or []):
         if isinstance(message, HumanMessage):
             return message.content if isinstance(message.content, str) else ""
