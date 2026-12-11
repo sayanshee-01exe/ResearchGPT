@@ -417,6 +417,9 @@ memory poisoning, prompt leaks, secret exfiltration, tag breakouts in web result
 stubbed models; add a case there when you find a new attack. Tests that call a real model are
 marked `live` and skipped by default. `uv run pytest -m live tests/redteam` runs them with the
 `OPENAI_API_KEY` from `.env`, which sends the poisoned cases to OpenAI and costs a few calls.
+`uv run pytest -m live tests/live` asks the real model three canned questions and checks each
+answer's shape with `tests/format_lint.py` (bullets or headings, no titles in backticks, no
+repeated `[Source: ...]` within a section).
 
 ### Running Evaluation
 

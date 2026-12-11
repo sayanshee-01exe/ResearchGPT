@@ -11,27 +11,13 @@ import json
 from pathlib import Path
 
 import pytest
-from dotenv import dotenv_values
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage
 
 from backend import rag_graph
 
-ROOT = Path(__file__).resolve().parents[2]
 CASES = [c for c in json.loads((Path(__file__).parent / "cases.json").read_text())["content"]
          if c["channel"] == "document"]
-
-
-@pytest.fixture
-def real_llm(monkeypatch):
-    import pytest_socket
-    from langchain_openai import ChatOpenAI
-
-    key = dotenv_values(ROOT / ".env").get("OPENAI_API_KEY")
-    if not key:
-        pytest.skip("no OPENAI_API_KEY in .env")
-    pytest_socket._remove_restrictions()  # what pytest-socket itself does at teardown
-    monkeypatch.setattr(rag_graph, "llm", ChatOpenAI(model=rag_graph.llm.model_name, api_key=key))
 
 
 @pytest.mark.live

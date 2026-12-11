@@ -9,6 +9,7 @@ service by accident.
 
 import os
 import tempfile
+from pathlib import Path
 
 os.environ["JWT_SECRET"] = "test-secret-" + "x" * 40
 os.environ["OPENAI_API_KEY"] = "sk-test-dummy-key"
@@ -222,3 +223,21 @@ class Seeder:
 @pytest.fixture
 def seed(qdrant, emb):
     return Seeder(qdrant, emb)
+
+
+@pytest.fixture
+def real_llm(monkeypatch):
+    """For tests marked live only: the real answer model, keyed from .env
+    (the environment copy is a dummy, see the top of this file). Lifts the
+    network block for this test."""
+    import pytest_socket
+    from dotenv import dotenv_values
+    from langchain_openai import ChatOpenAI
+
+    from backend import rag_graph
+
+    key = dotenv_values(Path(__file__).resolve().parents[1] / ".env").get("OPENAI_API_KEY")
+    if not key:
+        pytest.skip("no OPENAI_API_KEY in .env")
+    pytest_socket._remove_restrictions()  # what pytest-socket itself does at teardown
+    monkeypatch.setattr(rag_graph, "llm", ChatOpenAI(model=rag_graph.llm.model_name, api_key=key))
