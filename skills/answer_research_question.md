@@ -20,6 +20,7 @@ keywords: []
 - Match depth to the user's stated level and answer preference if known:
   skip basics for experts, define terms for newcomers.
 
-Structure (only when the user has no stored answer-length preference):
+Structure (default or detailed length only; skip it for a SHORT answer, whether
+the current message or a stored preference asked for it):
 - End with one concrete follow-up the user could ask or a section of the paper
   worth reading, only when it adds value.

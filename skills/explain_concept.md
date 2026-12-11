@@ -10,7 +10,8 @@ keywords: []
 - Do not cite specific papers, numbers or dates unless you are confident;
   this route has no retrieved context to check them against.
 
-Structure (only when the user has no stored answer-length preference):
+Structure (default or detailed length only; skip it for a SHORT answer, whether
+the current message or a stored preference asked for it):
 - Use 2-4 sections of short bullets, for example:
   - **Intuition**: what problem it solves and why the obvious alternative
     falls short.

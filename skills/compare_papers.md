@@ -11,7 +11,8 @@ keywords: [compare, comparison, vs, versus, difference]
 - If only one of the items is in the context, say which one is missing and
   compare only what is available.
 
-Structure (only when the user has no stored answer-length preference):
+Structure (default or detailed length only; skip it for a SHORT answer, whether
+the current message or a stored preference asked for it):
 - Build a small Markdown table with one column per paper or method and 3-5
   rows for the dimensions that matter most here (e.g. approach, data, metric,
   headline result, limitations).
