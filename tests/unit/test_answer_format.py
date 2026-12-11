@@ -23,8 +23,8 @@ def test_answer_format_asks_for_a_point_wise_shape():
     assert "numbered list when order matters" in fmt
     assert "small Markdown table" in fmt
     assert "plain 1-3 sentences, with no headings or bullets" in fmt
-    # The preference, not the defaults, has the last word.
-    assert "A stored answer preference (given at the end of this message) overrides" in fmt
+    # The length rules and the stored preference, not the defaults, decide counts.
+    assert "The length rules below and a stored answer preference" in fmt
 
 
 def test_citation_style_is_one_per_section_in_the_checked_format():
@@ -39,8 +39,8 @@ def test_citation_style_is_one_per_section_in_the_checked_format():
 def test_short_preference_means_fewer_sections_not_prose():
     rule = rag_graph.ANSWER_PREFERENCE_RULE
     assert "never whether there is structure" in rule
-    assert "at most 2 sections of at most 3 bullets each, and no table" in rule
-    assert "'detailed' answers: up to 5 sections" in rule
+    assert "AT MOST 2 sections with ### headings, AT MOST 3 bullets per section" in rule
+    assert "up to 5 sections and up to 5 bullets per section" in rule
     assert "no headings" not in rule
 
 

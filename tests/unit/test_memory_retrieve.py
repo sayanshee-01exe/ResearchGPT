@@ -404,8 +404,8 @@ def test_answer_preference_rule_only_when_preference_is_stored(
         assert rag_graph.ANSWER_PREFERENCE_RULE in system
         # Short means fewer sections and bullets, not prose.
         assert (
-            "For 'short' answers: the one-line answer plus at most 2 sections of at most "
-            "3 bullets each, and no table. For 'detailed' answers: up to 5 sections."
+            "SHORT: 1 opening sentence, then AT MOST 2 sections with ### headings, "
+            "AT MOST 3 bullets per section (6 bullets total). No Takeaway line, no table."
         ) in system
         # An application rule, not memory data: outside the memory block, and
         # the last instruction on every route.

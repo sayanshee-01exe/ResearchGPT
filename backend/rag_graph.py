@@ -165,17 +165,38 @@ MEMORY_INSTRUCTION = (
 )
 
 
+# Answer length. One wording, used in ANSWER_FORMAT (so a one-off "keep it
+# short" works without a stored preference) and again in
+# ANSWER_PREFERENCE_RULE, which is the last thing in the system message.
+# guardrails.format_check.check_length_limits checks the same numbers.
+LENGTH_PRIORITY = (
+    "Answer length, in priority order: (1) If the user's current message asks for a "
+    "length or depth (for example 'short', 'brief', 'TL;DR', 'in one line', "
+    "'detailed', 'explain in depth', 'step by step'), follow it for this answer only; "
+    "it does not change the stored preference. (2) Otherwise follow the user's stored "
+    "answer_preference (short or detailed). (3) Otherwise use the default shape."
+)
+SHORT_LIMITS = (
+    "SHORT: 1 opening sentence, then AT MOST 2 sections with ### headings, AT MOST 3 "
+    "bullets per section (6 bullets total). No Takeaway line, no table. If there are "
+    "more items than fit, give the best ones and add ONE closing line offering the "
+    "rest. Before you reply, count the sections and bullets and cut to fit."
+)
+DETAILED_LIMITS = (
+    "DETAILED: up to 5 sections and up to 5 bullets per section, plus the Takeaway "
+    "line. A table is allowed for comparisons. Depth means more explanation per "
+    "bullet and more coverage, never repeated content."
+)
+
 # A hard rule from the application, so it sits outside <user_memory> (which
 # the model is told is data, not instructions). Without it the skills'
 # prescribed structure wins over a stored "Prefers short answers".
 ANSWER_PREFERENCE_RULE = (
-    "If the user has a stored answer_preference about length or style, it "
-    "overrides the default section and bullet counts above and any structure in "
-    "<skills>. It changes how much structure there is, never whether there is "
-    "structure: keep the one-line answer, headings or bold labels, and bullets. "
-    "For 'short' answers: the one-line answer plus at most 2 sections of at most "
-    "3 bullets each, and no table. For 'detailed' answers: up to 5 sections. If the "
-    "user asked for more items than fit, give the best ones and offer the rest."
+    f"{LENGTH_PRIORITY} A stored answer_preference overrides the default section and "
+    "bullet counts and any structure in <skills>; it changes how much structure there "
+    "is, never whether there is structure.\n"
+    f"{SHORT_LIMITS}\n"
+    f"{DETAILED_LIMITS}"
 )
 
 
@@ -479,14 +500,15 @@ ANSWER_FORMAT = (
     "You are a research assistant. Write answers in clean Markdown that reads well "
     "in a chat window.\n\n"
     "Formatting:\n"
-    "These are defaults. A stored answer preference (given at the end of this "
-    "message) overrides all of them.\n"
+    "These are defaults. The length rules below and a stored answer preference "
+    "(given at the end of this message) override their counts.\n"
     "- Line 1: answer the question directly in one sentence.\n"
     "- Then 2-4 sections. Give each a short `###` heading or **bold** label, then "
     "2-4 bullets.\n"
     "- One idea per bullet, no bullet longer than two lines. Bold the key term at "
     "the start of the bullet, then explain it after a colon.\n"
-    "- Optionally end with one line: **Takeaway:** followed by one sentence.\n"
+    "- Optionally end with one line: **Takeaway:** followed by one sentence (never "
+    "in a SHORT answer).\n"
     "- Lists of papers or other items: one bullet each, written as "
     "*Title* - one line on why it matters. Put titles in italics, never in "
     "backticks or inline code. Use a numbered list when order matters (steps, "
@@ -495,10 +517,16 @@ ANSWER_FORMAT = (
     "- Use backticks only for code, identifiers and metric names.\n"
     "- Simple or conversational messages (greetings, thanks, one-fact questions): "
     "answer in plain 1-3 sentences, with no headings or bullets.\n\n"
+    "Length:\n"
+    f"{LENGTH_PRIORITY}\n"
+    f"- {SHORT_LIMITS}\n"
+    f"- {DETAILED_LIMITS}\n"
+    "- When SHORT applies it wins over the default 2-4 sections, the Takeaway line "
+    "and tables above.\n\n"
     "Substance:\n"
-    "- Never state the same point twice. Retrieved context often contains "
-    "overlapping passages — merge them into a single statement instead of "
-    "repeating them.\n"
+    "- Never list the same item, paper or point twice in one answer. Retrieved "
+    "context often contains overlapping passages — merge them into a single "
+    "statement instead of repeating them.\n"
     "- Do not restate the question or pad with filler.\n"
     "- If the context does not answer the question, say so in one sentence."
 )
