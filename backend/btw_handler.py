@@ -6,6 +6,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
 from tavily import TavilyClient
 
+from backend.guardrails.titles import clean_web_title
 from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE, wrap
 from backend.models import BtwRouteDecision
 
@@ -31,7 +32,8 @@ def handle_btw(query: str) -> Generator[str, None, None]:
         # Passed as a template variable, not formatted into the template, so
         # braces in web text cannot break it.
         variables["results"] = "\n\n".join(
-            wrap(r["content"], title=r.get("title", ""), source=r["url"]) for r in results["results"]
+            wrap(r["content"], title=clean_web_title(r.get("title")), source=r["url"])
+            for r in results["results"]
         )
         variables["rule"] = UNTRUSTED_CONTENT_RULE
 

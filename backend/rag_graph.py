@@ -23,6 +23,7 @@ from tavily import TavilyClient
 from backend import memory
 from backend.guardrails.format_check import check_length_limits, decide_length_mode
 from backend.guardrails.output import check_citations, redact
+from backend.guardrails.titles import clean_web_title
 from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE, wrap, wrap_documents
 from backend.memory.retrieve import recall
 from backend.models import ClaimVerificationResult, RelevancyDecision, RouterDecision
@@ -312,6 +313,18 @@ def retrieve_from_vectorstore(
     ]
 
 
+def web_documents(results: list[dict]) -> list[Document]:
+    """Tavily results as Documents. The title loses its site decoration, so
+    the model sees, and cites, the paper's own title."""
+    return [
+        Document(
+            page_content=r["content"],
+            metadata={"url": r["url"], "title": clean_web_title(r.get("title")) or "Web Result"},
+        )
+        for r in results
+    ]
+
+
 @tool(args_schema=WebSearchInput)
 def web_search(
     optimized_query: str,
@@ -324,13 +337,7 @@ def web_search(
     results = client.search(optimized_query, max_results=max_results)
     if not results.get("results"):
         return [ToolMessage(content="No web results found.", tool_call_id=tool_call_id)]
-    web_docs = [
-        Document(
-            page_content=r["content"],
-            metadata={"url": r["url"], "title": r.get("title", "Web Result")},
-        )
-        for r in results["results"]
-    ]
+    web_docs = web_documents(results["results"])
     summary = f"Found {len(web_docs)} web result(s) for: {optimized_query}"
     return [
         ToolMessage(content=summary, tool_call_id=tool_call_id),
@@ -478,7 +485,7 @@ def verify_claim_node(state: RAGState) -> dict:
     # Build context block. Titles, URLs and snippets all come from the web.
     def results_block(results: list[dict]) -> str:
         return "\n\n".join(
-            wrap(r.get("content", "")[:300], title=r.get("title", ""), source=r.get("url", ""))
+            wrap(r.get("content", "")[:300], title=clean_web_title(r.get("title")), source=r.get("url", ""))
             for r in results
         )
 
