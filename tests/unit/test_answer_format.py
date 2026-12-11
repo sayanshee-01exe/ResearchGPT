@@ -13,18 +13,18 @@ from tests.format_lint import format_lint
 
 def test_answer_format_asks_for_a_point_wise_shape():
     fmt = rag_graph.ANSWER_FORMAT
-    assert "answer the question directly in one sentence" in fmt
-    assert "2-4 sections" in fmt and "`###` heading or **bold** label" in fmt
+    assert "1 opening sentence that answers the question" in fmt
+    assert "2-4 sections" in fmt and "### heading or **bold** label" in fmt
     assert "2-4 bullets" in fmt and "Bold the key term" in fmt
-    assert "no bullet longer than two lines" in fmt
+    assert "In SHORT and DEFAULT, no bullet is longer than two lines" in fmt
     assert "**Takeaway:**" in fmt
     assert "*Title* - one line on why it matters" in fmt
     assert "Put titles in italics, never in backticks or inline code" in fmt
     assert "numbered list when order matters" in fmt
     assert "small Markdown table" in fmt
     assert "plain 1-3 sentences, with no headings or bullets" in fmt
-    # The length rules and the stored preference, not the defaults, decide counts.
-    assert "The length rules below and a stored answer preference" in fmt
+    # Length is chosen first and decides which shape applies.
+    assert fmt.index("Length decides the shape") < fmt.index("Formatting (every shape)")
 
 
 def test_citation_style_is_one_per_section_in_the_checked_format():
@@ -38,10 +38,9 @@ def test_citation_style_is_one_per_section_in_the_checked_format():
 
 def test_short_preference_means_fewer_sections_not_prose():
     rule = rag_graph.ANSWER_PREFERENCE_RULE
-    assert "never whether there is structure" in rule
-    assert "AT MOST 2 sections with ### headings, AT MOST 3 bullets per section" in rule
-    assert "up to 5 sections and up to 5 bullets per section" in rule
-    assert "no headings" not in rule
+    assert "uses bullets, never plain paragraphs" in rule
+    assert "ONE flat list of 3-5 bullets. NO headings, NO sections" in rule
+    assert "4-6 headed sections of 3-5 bullets" in rule
 
 
 @pytest.mark.parametrize("route", ["retrieve", "direct_answer"])

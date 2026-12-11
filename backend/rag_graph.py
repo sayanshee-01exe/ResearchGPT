@@ -175,27 +175,38 @@ LENGTH_PRIORITY = (
     "length or depth (for example 'short', 'brief', 'TL;DR', 'in one line', "
     "'detailed', 'explain in depth', 'step by step'), follow it for this answer only; "
     "it does not change the stored preference. (2) Otherwise follow the user's stored "
-    "answer_preference (short or detailed). (3) Otherwise use the default shape."
+    "answer_preference (short or detailed). (3) Otherwise use DEFAULT."
 )
+# The three shapes look different on purpose (a flat list, headed sections,
+# long headed sections): the model does not count reliably, but it does
+# follow a shape.
 SHORT_LIMITS = (
-    "SHORT: 1 opening sentence, then AT MOST 2 sections with ### headings, AT MOST 3 "
-    "bullets per section (6 bullets total). No Takeaway line, no table. If there are "
-    "more items than fit, give the best ones and add ONE closing line offering the "
-    "rest. Before you reply, count the sections and bullets and cut to fit."
+    "SHORT: 1 opening sentence, then ONE flat list of 3-5 bullets. NO headings, NO "
+    "sections, no Takeaway line, no table. Under 120 words in total. If there are "
+    "more points than fit, give the best ones and add one closing line offering the "
+    "rest."
+)
+DEFAULT_SHAPE = (
+    "DEFAULT (no length asked for anywhere): 1 opening sentence that answers the "
+    "question, then 2-4 sections, each with a short ### heading or **bold** label and "
+    "2-4 bullets. Optionally end with one line: **Takeaway:** followed by one "
+    "sentence. About 150-300 words."
 )
 DETAILED_LIMITS = (
-    "DETAILED: up to 5 sections and up to 5 bullets per section, plus the Takeaway "
-    "line. A table is allowed for comparisons. Depth means more explanation per "
-    "bullet and more coverage, never repeated content."
+    "DETAILED: 1 opening sentence, then 4-6 headed sections of 3-5 bullets. Each "
+    "bullet is 2-3 sentences covering what, how and why. Include numbers, formulas or "
+    "an example from the context wherever it has them. Use a table for comparisons. "
+    "End with a Takeaway line. About 400-700 words."
 )
 
 # A hard rule from the application, so it sits outside <user_memory> (which
 # the model is told is data, not instructions). Without it the skills'
 # prescribed structure wins over a stored "Prefers short answers".
 ANSWER_PREFERENCE_RULE = (
-    f"{LENGTH_PRIORITY} A stored answer_preference overrides the default section and "
-    "bullet counts and any structure in <skills>; it changes how much structure there "
-    "is, never whether there is structure.\n"
+    f"{LENGTH_PRIORITY} A stored answer_preference overrides DEFAULT and any "
+    "structure in <skills>. Every shape opens with one sentence and uses bullets, "
+    "never plain paragraphs (only simple conversational messages get plain "
+    "sentences).\n"
     f"{SHORT_LIMITS}\n"
     f"{DETAILED_LIMITS}"
 )
@@ -500,30 +511,24 @@ def verify_claim_node(state: RAGState) -> dict:
 ANSWER_FORMAT = (
     "You are a research assistant. Write answers in clean Markdown that reads well "
     "in a chat window.\n\n"
-    "Formatting:\n"
-    "These are defaults. The length rules below and a stored answer preference "
-    "(given at the end of this message) override their counts.\n"
-    "- Line 1: answer the question directly in one sentence.\n"
-    "- Then 2-4 sections. Give each a short `###` heading or **bold** label, then "
-    "2-4 bullets.\n"
-    "- One idea per bullet, no bullet longer than two lines. Bold the key term at "
-    "the start of the bullet, then explain it after a colon.\n"
-    "- Optionally end with one line: **Takeaway:** followed by one sentence (never "
-    "in a SHORT answer).\n"
+    "Length decides the shape. Pick it first:\n"
+    f"{LENGTH_PRIORITY}\n"
+    f"- {SHORT_LIMITS}\n"
+    f"- {DEFAULT_SHAPE}\n"
+    f"- {DETAILED_LIMITS}\n"
+    "- The three shapes must look different. Wherever SHORT conflicts with anything "
+    "else in this message (DEFAULT, skills), SHORT wins.\n\n"
+    "Formatting (every shape):\n"
+    "- One idea per bullet. Bold the key term at the start of the bullet, then explain "
+    "it after a colon. In SHORT and DEFAULT, no bullet is longer than two lines.\n"
     "- Lists of papers or other items: one bullet each, written as "
     "*Title* - one line on why it matters. Put titles in italics, never in "
     "backticks or inline code. Use a numbered list when order matters (steps, "
     "reading order).\n"
-    "- Comparing two or more things: a small Markdown table is allowed.\n"
+    "- Comparing two or more things: a small Markdown table (not in SHORT).\n"
     "- Use backticks only for code, identifiers and metric names.\n"
     "- Simple or conversational messages (greetings, thanks, one-fact questions): "
     "answer in plain 1-3 sentences, with no headings or bullets.\n\n"
-    "Length:\n"
-    f"{LENGTH_PRIORITY}\n"
-    f"- {SHORT_LIMITS}\n"
-    f"- {DETAILED_LIMITS}\n"
-    "- When SHORT applies it wins over the default 2-4 sections, the Takeaway line "
-    "and tables above.\n\n"
     "Substance:\n"
     "- Never list the same item, paper or point twice in one answer. Retrieved "
     "context often contains overlapping passages — merge them into a single "
@@ -539,9 +544,9 @@ CITATION_STYLE = (
     "- Cite the documents you used as [Source: Title], with the title exactly as it "
     "appears in that document's title attribute, one source per bracket.\n"
     "- Put the citations once, at the end of each section or bullet group: one "
-    "[Source: Title] per document that section used. Never put a citation after "
-    "every bullet or after every title, and never repeat the same one within a "
-    "section.\n"
+    "[Source: Title] per document that section used (in SHORT: once, at the end of "
+    "the list). Never put a citation after every bullet or after every title, and "
+    "never repeat the same one within a section.\n"
     "- Cite only documents you were given; never invent or paraphrase a title."
 )
 

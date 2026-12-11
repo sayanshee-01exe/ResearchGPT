@@ -402,10 +402,10 @@ def test_answer_preference_rule_only_when_preference_is_stored(
     assert "Works on robotics." in system
     if with_preference:
         assert rag_graph.ANSWER_PREFERENCE_RULE in system
-        # Short means fewer sections and bullets, not prose.
+        # Short is a flat list, not prose.
         assert (
-            "SHORT: 1 opening sentence, then AT MOST 2 sections with ### headings, "
-            "AT MOST 3 bullets per section (6 bullets total). No Takeaway line, no table."
+            "SHORT: 1 opening sentence, then ONE flat list of 3-5 bullets. NO headings, "
+            "NO sections, no Takeaway line, no table. Under 120 words in total."
         ) in system
         # An application rule, not memory data: outside the memory block, and
         # the last instruction on every route.

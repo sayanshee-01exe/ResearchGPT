@@ -232,21 +232,22 @@ def run_answer(monkeypatch, route, *, message="q", query=None, stored=None, repl
 
 def test_prompt_wording():
     priority = rag_graph.LENGTH_PRIORITY
-    assert priority.index("current message") < priority.index("stored") < priority.index("default shape")
+    assert priority.index("current message") < priority.index("stored") < priority.index("use DEFAULT")
     assert "for this answer only; it does not change the stored preference" in priority
     for phrase in ("'short'", "'brief'", "'TL;DR'", "'in one line'", "'detailed'",
                    "'explain in depth'", "'step by step'"):
         assert phrase in priority
     assert rag_graph.SHORT_LIMITS == (
-        "SHORT: 1 opening sentence, then AT MOST 2 sections with ### headings, AT MOST 3 "
-        "bullets per section (6 bullets total). No Takeaway line, no table. If there are "
-        "more items than fit, give the best ones and add ONE closing line offering the "
-        "rest. Before you reply, count the sections and bullets and cut to fit."
+        "SHORT: 1 opening sentence, then ONE flat list of 3-5 bullets. NO headings, NO "
+        "sections, no Takeaway line, no table. Under 120 words in total. If there are "
+        "more points than fit, give the best ones and add one closing line offering the "
+        "rest."
     )
     assert rag_graph.DETAILED_LIMITS == (
-        "DETAILED: up to 5 sections and up to 5 bullets per section, plus the Takeaway "
-        "line. A table is allowed for comparisons. Depth means more explanation per "
-        "bullet and more coverage, never repeated content."
+        "DETAILED: 1 opening sentence, then 4-6 headed sections of 3-5 bullets. Each "
+        "bullet is 2-3 sentences covering what, how and why. Include numbers, formulas or "
+        "an example from the context wherever it has them. Use a table for comparisons. "
+        "End with a Takeaway line. About 400-700 words."
     )
     rule = rag_graph.ANSWER_PREFERENCE_RULE
     assert rule.startswith(priority)  # the priority paragraph opens the rule
@@ -261,7 +262,7 @@ def test_every_route_has_priority_limits_and_no_duplicates_line(monkeypatch, rou
     assert rag_graph.LENGTH_PRIORITY in system
     assert rag_graph.SHORT_LIMITS in system and rag_graph.DETAILED_LIMITS in system
     assert "Never list the same item, paper or point twice in one answer." in system
-    assert "When SHORT applies it wins over the default 2-4 sections, the Takeaway line" in system
+    assert "Wherever SHORT conflicts with anything else in this message (DEFAULT, skills), SHORT wins." in system
 
 
 @pytest.mark.parametrize("route", ["retrieve", "direct_answer"])
