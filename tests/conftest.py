@@ -18,12 +18,18 @@ os.environ["TAVILY_API_KEY"] = "tvly-test-dummy"
 # Default memory DB outside the repo. Each test still gets its own (see the
 # memory_db fixture); this only catches a background thread that outlives it.
 os.environ["PAPEER_MEMORY_DB"] = os.path.join(tempfile.mkdtemp(prefix="papeer-test-"), "memory.db")
-# Memory settings: drop whatever the shell provides, then pin the documented
-# defaults. Being set, they also stop load_dotenv() in backend/memory from
-# bringing back a developer's .env values, so every run sees one config.
-for _name in [name for name in os.environ if name.startswith("MEMORY_")]:
+# Memory and guardrail settings: drop whatever the shell provides, then pin
+# the documented defaults. Being set, they also stop load_dotenv() in the
+# backend from bringing back a developer's .env values, so every run sees one
+# config.
+_PINNED_PREFIXES = ("MEMORY_", "GUARD_")
+for _name in [name for name in os.environ if name.startswith(_PINNED_PREFIXES)]:
     del os.environ[_name]
 os.environ.update({
+    "GUARD_MAX_MESSAGE_CHARS": "4000",
+    "GUARD_LLM_CHECK": "false",
+    "GUARD_LLM_MODEL": "gpt-5-mini",
+    "GUARD_LLM_TIMEOUT_S": "3",
     "MEMORY_ENABLED": "true",
     "MEMORY_MODEL": "gpt-5-mini",
     "MEMORY_CONSOLIDATE_EVERY": "6",

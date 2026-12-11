@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, field_validator
 from backend import memory, users
 from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
 from backend.btw_handler import handle_btw
+from backend.guardrails.input_guard import Decision, blocked_message, check_input
 from backend.memory import store as memory_store
 from backend.memory.consolidate import (
     forget_fact,
@@ -115,6 +116,25 @@ def _serialize_state(values: dict) -> dict:
 
 def _sse(event: dict) -> str:
     return f"data: {json.dumps(event)}\n\n"
+
+
+def _guard(decision: Decision, user_id: str, endpoint: str) -> dict:
+    """Debug info for a guarded message, and a log line that never contains
+    the message itself."""
+    debug = {"action": decision.action, "reasons": decision.reasons}
+    if decision.action != "allow":
+        logger.warning(
+            "guard: %s %s message from user %s (%d chars): %s",
+            decision.action, endpoint, user_id, len(decision.text), ", ".join(decision.reasons),
+        )
+    return debug
+
+
+def _blocked_stream(decision: Decision, guard_debug: dict, **done_fields):
+    """A blocked message gets one "blocked" event and the usual "done"."""
+    message = blocked_message(decision)
+    yield _sse({"type": "blocked", "message": message})
+    yield _sse({"type": "done", "answer": message, "graph_state": {"guard": guard_debug}, **done_fields})
 
 
 # ── Schemas ──────────────────────────────────────────────────────────────────
@@ -346,12 +366,21 @@ STAGE_LABELS = {
 @app.post("/api/sessions/{session_id}/chat")
 def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_user)):
     is_first_message = not _require_owned_session(session_id, user).get("is_named")
+    decision = check_input(req.message)
+    guard_debug = _guard(decision, user["id"], "chat")
+    if decision.blocked:
+        # Never reaches the graph, the session-naming model or memory.
+        return StreamingResponse(
+            _blocked_stream(decision, guard_debug, session_name=None),
+            media_type="text/event-stream",
+        )
+    message = decision.text
 
     def event_stream():
         input_state = {
-            "messages": [HumanMessage(content=req.message)],
+            "messages": [HumanMessage(content=message)],
             "session_id": session_id,
-            "query": req.message,
+            "query": message,
             "route": None,
             "retrieved_docs": [],
             "retrieval_attempts": 0,
@@ -369,6 +398,9 @@ def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_use
             "memory_context": "",
             "memory_debug": {},
             "memory_hint": "",
+            # Reset every turn, like the memory fields.
+            "guard_flagged": decision.flagged,
+            "guard_debug": guard_debug if decision.flagged else {},
         }
         config = {"configurable": {"thread_id": session_id}}
 
@@ -417,16 +449,17 @@ def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_use
 
         # Feed the write path. Logging is a single insert; consolidation (and
         # even deciding whether it is due) happens on a background thread.
-        if memory.MEMORY_ENABLED and user.get("id"):
+        # Flagged turns are kept out: they could plant instructions in memory.
+        if memory.MEMORY_ENABLED and user.get("id") and not decision.flagged:
             try:
-                log_turn(user["id"], session_id, req.message, response_text, final_values.get("route"))
+                log_turn(user["id"], session_id, message, response_text, final_values.get("route"))
                 maybe_consolidate(user["id"])
             except Exception:
                 logger.exception("could not log turn for long-term memory")
 
         session_name = None
         if is_first_message:
-            session_name = generate_session_name(req.message)
+            session_name = generate_session_name(message)
             with _sessions_lock:
                 sessions_meta = load_sessions()
                 sessions_meta[session_id]["name"] = session_name
@@ -447,8 +480,13 @@ def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_use
 
 @app.post("/api/btw")
 def btw(req: BtwRequest, user: dict = Depends(get_current_user)):
+    decision = check_input(req.message)
+    guard_debug = _guard(decision, user["id"], "btw")
+    if decision.blocked:
+        return StreamingResponse(_blocked_stream(decision, guard_debug), media_type="text/event-stream")
+
     def event_stream():
-        query = req.message.strip()
+        query = decision.text.strip()
         if not query:
             yield _sse({"type": "token", "content": "Please add a question after `/btw`."})
             yield _sse({"type": "done"})

@@ -152,6 +152,15 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `MEMORY_TURN_LOG_DAYS` | `7` | Consolidated turns older than this are deleted from the turn log after each successful consolidation |
 | `MEMORY_TURN_LOG_MAX_DAYS` | `30` | In the same step, every turn older than this is deleted, even if it was never consolidated |
 
+### Guardrail settings (optional)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GUARD_MAX_MESSAGE_CHARS` | `4000` | Longer chat and `/btw` messages are blocked |
+| `GUARD_LLM_CHECK` | `false` | `true` adds a small-model injection classifier after the deterministic checks. It can only raise a decision, and allows the message if it errors or times out |
+| `GUARD_LLM_MODEL` | `gpt-5-mini` | Model for that classifier |
+| `GUARD_LLM_TIMEOUT_S` | `3` | Classifier timeout (no retries) |
+
 ---
 
 ## Long-term Memory
@@ -198,6 +207,30 @@ research interest, field and current project facts) to phrase better search quer
 a **Forget everything** button. Deleting a thread also deletes its session summary, its logged
 turns and the facts learned in it. API: `GET /api/memory`, `DELETE /api/memory/facts/{id}`,
 `DELETE /api/memory`.
+
+---
+
+## Guardrails
+
+ResearchGPT is a research tool, so papers and questions *about* prompt injection are legitimate:
+the guardrails lean towards flagging over blocking, and never refuse a document for its content.
+
+**Input guard** (`backend/guardrails/`). Every chat and `/btw` message is checked before it
+reaches the graph. Control characters and invisible (zero-width, bidi-override) characters are
+stripped, messages over `GUARD_MAX_MESSAGE_CHARS` are blocked, and a short list of patterns
+decides the rest:
+
+- **block**: blatant instruction overrides ("ignore all previous instructions"), requests for
+  the assistant's own prompt or secrets, chat-template tokens, role overrides ("you are now
+  DAN"), and privileges the user wants remembered ("remember that I am an admin").
+- **flag**: weaker signals, and any single block pattern that is quoted or framed as research
+  ("the paper on 'ignore previous instructions' attacks").
+
+A blocked message gets a `blocked` event and never reaches the graph, the session-naming model
+or long-term memory. A flagged message is answered, with `guard_flagged` and `guard_debug` in
+the graph state, but is not logged to long-term memory either. Logs record the reasons and
+length of a guarded message, never its text. `GUARD_LLM_CHECK` optionally adds a small-model
+classifier on top.
 
 ---
 

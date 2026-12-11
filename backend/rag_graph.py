@@ -58,6 +58,9 @@ class RAGState(MessagesState):
     memory_debug: dict
     # One line of user background for the retrieval agent's search queries.
     memory_hint: str
+    # Input guard result for this turn (reset every turn by the caller).
+    guard_flagged: bool
+    guard_debug: dict
 
 
 # ── Router ────────────────────────────────────────────────────────────────────
