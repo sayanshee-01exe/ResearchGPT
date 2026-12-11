@@ -405,11 +405,34 @@ def test_answer_preference_rule_only_when_preference_is_stored(
             "no headings, no tables. If the user asked for more items than that, "
             "give the best 4 and offer the rest."
         ) in system
-        # An application rule, not memory data.
-        assert system.index(rag_graph.ANSWER_PREFERENCE_RULE) < system.index(memory["memory_context"])
+        # An application rule, not memory data: outside the memory block. On
+        # retrieve it is the last instruction, after the memory block.
+        if route == "retrieve":
+            assert system.endswith(rag_graph.ANSWER_PREFERENCE_RULE)
+            assert system.index(memory["memory_context"]) < system.index(rag_graph.ANSWER_PREFERENCE_RULE)
+        else:
+            assert system.index(rag_graph.ANSWER_PREFERENCE_RULE) < system.index(memory["memory_context"])
     else:
         assert rag_graph.ANSWER_PREFERENCE_RULE not in system
     assert all(rag_graph.ANSWER_PREFERENCE_RULE not in m["content"] for m in llm.messages[1:])
+
+
+@pytest.mark.parametrize("has_preference", [True, False], ids=["preference", "no_preference"])
+def test_retrieve_system_message_ends_with_preference_rule(monkeypatch, has_preference):
+    llm = RecordingLLM()
+    monkeypatch.setattr(rag_graph, "llm", llm)
+    block = "<user_memory>\n<facts>\n- [answer_preference] Prefers short answers.\n</facts>\n</user_memory>"
+    state = {**answer_state("retrieve", block), "memory_debug": {"has_answer_preference": has_preference}}
+    rag_graph.generate_answer_node(state)
+
+    system = llm.messages[0]["content"]
+    assert block in system
+    if has_preference:
+        assert system.endswith(rag_graph.ANSWER_PREFERENCE_RULE)
+        assert system.count(rag_graph.ANSWER_PREFERENCE_RULE) == 1
+    else:
+        assert rag_graph.ANSWER_PREFERENCE_RULE not in system
+        assert system.endswith(block)
 
 
 def test_graph_routes_through_load_memory(tmp_path):

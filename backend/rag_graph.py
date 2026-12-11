@@ -176,12 +176,20 @@ ANSWER_PREFERENCE_RULE = (
 )
 
 
-def _memory_block(state: RAGState) -> str:
-    """Memory text for a system message, or "" so prompts stay unchanged."""
+def _has_answer_preference(state: RAGState) -> bool:
+    return bool(state.get("memory_context")) and bool(
+        (state.get("memory_debug") or {}).get("has_answer_preference")
+    )
+
+
+def _memory_block(state: RAGState, *, preference_rule: bool = True) -> str:
+    """Memory text for a system message, or "" so prompts stay unchanged.
+    preference_rule=False leaves ANSWER_PREFERENCE_RULE out for a caller that
+    places it itself."""
     context = state.get("memory_context") or ""
     if not context:
         return ""
-    if (state.get("memory_debug") or {}).get("has_answer_preference"):
+    if preference_rule and _has_answer_preference(state):
         return f"{MEMORY_INSTRUCTION}\n\n{ANSWER_PREFERENCE_RULE}\n\n{context}"
     return f"{MEMORY_INSTRUCTION}\n\n{context}"
 
@@ -467,6 +475,8 @@ ANSWER_STYLE = (
     "You are a research assistant. Write answers in clean Markdown that reads well "
     "in a chat window.\n\n"
     "Formatting:\n"
+    "These are defaults. A stored answer preference (given at the end of this "
+    "message) overrides all of them.\n"
     "- Open with one or two sentences that answer the question directly.\n"
     "- Use `##` or `###` headings only when the answer has genuinely distinct sections.\n"
     "- Use bullet lists for parallel points and numbered lists for ordered steps.\n"
@@ -483,6 +493,8 @@ ANSWER_STYLE = (
     "Citations:\n"
     "- Cite the document each claim comes from as [Source: Title], with the title exactly "
     "as it appears in that document's title attribute, one source per bracket.\n"
+    "- When all provided documents have the same title, cite it once at the end of "
+    "each paragraph or section, not after every bullet.\n"
     "- Cite only documents you were given; never invent or paraphrase a title."
 )
 
@@ -528,10 +540,14 @@ def generate_answer_node(state: RAGState) -> dict:
                     f"{scope}Answer the question using this context:\n\n{context}\n\n"
                     f"Question: {query}"
                 )
-                memory_block = _memory_block(state)
+                memory_block = _memory_block(state, preference_rule=False)
                 system = f"{ANSWER_STYLE}\n\n{UNTRUSTED_CONTENT_RULE}"
                 if memory_block:
                     system = f"{system}\n\n{memory_block}"
+                # Last, so it is the final instruction and beats the
+                # formatting defaults and any <skills> structure above it.
+                if _has_answer_preference(state):
+                    system = f"{system}\n\n{ANSWER_PREFERENCE_RULE}"
                 answer = llm.invoke(
                     [
                         {"role": "system", "content": system},
