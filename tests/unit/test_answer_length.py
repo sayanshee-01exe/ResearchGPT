@@ -162,9 +162,9 @@ def test_report_fields():
     ("walk me through it step by step", "detailed"),
 ])
 def test_message_override(message, mode):
-    assert decide_length_mode(message, None) == (mode, "message")
+    assert decide_length_mode(message, None)[:2] == (mode, "message")
     other = "detailed" if mode == "short" else "short"
-    assert decide_length_mode(message, other) == (mode, "message")
+    assert decide_length_mode(message, other)[:2] == (mode, "message")
 
 
 @pytest.mark.parametrize("message", [
@@ -175,13 +175,13 @@ def test_message_override(message, mode):
 ])
 def test_no_length_words_fall_back_to_stored_then_default(message):
     assert detect_length(message) is None
-    assert decide_length_mode(message, "short") == ("short", "stored")
-    assert decide_length_mode(message, "detailed") == ("detailed", "stored")
-    assert decide_length_mode(message, None) == ("default", "default")
+    assert decide_length_mode(message, "short") == ("short", "stored", None)
+    assert decide_length_mode(message, "detailed") == ("detailed", "stored", None)
+    assert decide_length_mode(message, None) == ("default", "default", None)
 
 
 def test_stored_detailed_with_keep_it_short_is_short():
-    assert decide_length_mode("keep it short", "detailed") == ("short", "message")
+    assert decide_length_mode("keep it short", "detailed") == ("short", "message", "keep it short")
 
 
 def test_last_mentioned_length_wins():

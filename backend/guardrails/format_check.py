@@ -10,20 +10,25 @@ import re
 
 SHORT, DETAILED, DEFAULT = "short", "detailed", "default"
 
-# Whole phrases only, so "short-term memory", "a brief history of" and
-# "shortest path" are not length requests.
+# Whole phrases only. Bare "short" and "brief" are never enough, so
+# "short-term memory", "a brief history of" and "shortest path" are not
+# length requests; "in short supply" and "one line of code" are guarded.
 _SHORT_RE = re.compile(
     r"\b(?:short|brief|concise|quick)\s+(?:answers?|repl(?:y|ies)|responses?|summary|"
     r"version|overview|explanations?)\b"
     r"|\b(?:keep\s+it|make\s+it|be)\s+(?:short|brief|concise)\b"
-    r"|\bbriefly\b|\bconcisely\b|\btl;?\s?dr\b"
-    r"|\bin\s+(?:one|a\s+single|1)\s+(?:line|sentence)\b|\bone[- ]liner\b",
+    r"|\bin\s+short\b(?!\s+supply)|\bin\s+brief\b|\bin\s+a\s+nutshell\b"
+    r"|\bjust\s+the\s+gist\b"
+    r"|\bbriefly\b|\bconcise(?:ly)?\b|\btl;?\s?dr\b"
+    r"|\bin\s+(?:one|a\s+single|1)\s+(?:line|sentence)\b|\bone[- ]liner\b"
+    r"|\bone[- ]line\b(?!\s+of\b)",
     re.IGNORECASE,
 )
 _DETAILED_RE = re.compile(
     r"\b(?:detailed|in[- ]depth|thorough(?:ly)?|comprehensive|step[- ]by[- ]step|"
     r"deep[- ]dive|elaborate)\b"
     r"|\bin\s+(?:more\s+|great\s+|full\s+)?detail\b"
+    r"|\bexplain\s+(?:it\s+|this\s+|that\s+)?fully\b"
     r"|\b(?:long|longer|full|complete)\s+(?:answers?|explanations?|version)\b",
     re.IGNORECASE,
 )
@@ -50,25 +55,35 @@ _TABLE_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$", r
 _DASH_RE = re.compile(r"\s[-–—]\s")
 
 
-def detect_length(text: str | None) -> str | None:
-    """"short", "detailed" or None. If both kinds appear, the one mentioned
-    last wins ("not too detailed, keep it short")."""
+def match_length(text: str | None) -> tuple[str, str] | None:
+    """(mode, matched phrase) or None. If both kinds appear, the one
+    mentioned last wins ("not too detailed, keep it short")."""
     if not text:
         return None
-    found = [(m.start(), SHORT) for m in _SHORT_RE.finditer(text)]
-    found += [(m.start(), DETAILED) for m in _DETAILED_RE.finditer(text)]
-    return max(found)[1] if found else None
+    found = [(m.start(), SHORT, m.group(0)) for m in _SHORT_RE.finditer(text)]
+    found += [(m.start(), DETAILED, m.group(0)) for m in _DETAILED_RE.finditer(text)]
+    if not found:
+        return None
+    _, mode, phrase = max(found)
+    return mode, " ".join(phrase.lower().split())
 
 
-def decide_length_mode(message: str | None, stored: str | None) -> tuple[str, str]:
-    """(mode, source): the current message first, then the stored
-    preference, then the default. The single place the mode is decided."""
-    from_message = detect_length(message)
-    if from_message:
-        return from_message, "message"
+def detect_length(text: str | None) -> str | None:
+    """"short", "detailed" or None (see match_length)."""
+    found = match_length(text)
+    return found[0] if found else None
+
+
+def decide_length_mode(message: str | None, stored: str | None) -> tuple[str, str, str | None]:
+    """(mode, source, matched phrase): the current message first, then the
+    stored preference, then the default. The single place the mode is
+    decided; the phrase is None unless the message decided it."""
+    found = match_length(message)
+    if found:
+        return found[0], "message", found[1]
     if stored in (SHORT, DETAILED):
-        return stored, "stored"
-    return DEFAULT, "default"
+        return stored, "stored", None
+    return DEFAULT, "default", None
 
 
 def _item_title(bullet: str) -> str:
