@@ -243,6 +243,61 @@ def test_no_length_words_fall_back_to_stored_then_default(message):
     assert decide_length_mode(message, None) == ("default", "default", None)
 
 
+SHORT_PHRASES = ["in short", "in brief", "briefly", "short answer", "tl;dr", "tldr",
+                 "in a nutshell", "quick summary", "just the gist", "concise", "one line",
+                 "keep it short"]
+DETAILED_PHRASES = ["in detail", "in depth", "detailed", "elaborate", "thoroughly", "deep dive",
+                    "comprehensive", "step by step", "explain fully"]
+
+
+@pytest.mark.parametrize("phrase", SHORT_PHRASES + DETAILED_PHRASES)
+def test_every_phrase_is_detected_with_its_match(phrase):
+    mode = "short" if phrase in SHORT_PHRASES else "detailed"
+    other = "detailed" if mode == "short" else "short"
+    for message in (f"Explain the method, {phrase}.", f"{phrase.upper()}: what does the paper do?"):
+        assert decide_length_mode(message, other) == (mode, "message", phrase), message
+
+
+@pytest.mark.parametrize("message", [
+    "GPUs are in short supply, so how does the paper reduce compute?",
+    "Give me a brief history of attention mechanisms.",
+    "How does short-term memory work in LSTMs?",
+    "What does this one line of code do?",
+])
+def test_false_positive_guards(message):
+    assert decide_length_mode(message, "detailed") == ("detailed", "stored", None)
+    assert decide_length_mode(message, None) == ("default", "default", None)
+
+
+@pytest.mark.parametrize("message, mode, match", [
+    ("in short, but explain step by step", "detailed", "step by step"),
+    ("explain in depth... actually, in a nutshell", "short", "in a nutshell"),
+    ("a detailed paper, tl;dr please", "short", "tl;dr"),
+])
+def test_mixed_phrases_last_wins(message, mode, match):
+    assert decide_length_mode(message, None) == (mode, "message", match)
+
+
+@pytest.mark.parametrize("stored", ["short", "detailed"])
+def test_real_in_short_message_beats_any_stored_preference(monkeypatch, stored):
+    """Real failure: "in short" was not detected, so the stored preference decided."""
+    _, result = run_answer(monkeypatch, "retrieve", message="explain the research methodology in short",
+                           stored=stored, reply=SHORT_OK)
+    debug = result["memory_debug"]
+    assert (debug["length_mode"], debug["length_source"], debug["length_match"]) == ("short", "message", "in short")
+    assert debug["format_ok"] is True
+
+
+def test_real_short_request_answered_in_default_shape_is_flagged(monkeypatch):
+    _, result = run_answer(monkeypatch, "retrieve", message="explain the research methodology in short",
+                           stored="short", reply=METHODOLOGY)
+    debug = result["memory_debug"]
+    assert debug["format_ok"] is False
+    assert debug["format_reasons"][:3] == [
+        "3 sections (SHORT allows none)", "9 bullets (SHORT needs 3-5)", "Takeaway line not allowed",
+    ]
+
+
 def test_stored_detailed_with_keep_it_short_is_short():
     assert decide_length_mode("keep it short", "detailed") == ("short", "message", "keep it short")
 
@@ -326,6 +381,31 @@ def test_every_route_has_priority_limits_and_no_duplicates_line(monkeypatch, rou
     assert rag_graph.SHORT_LIMITS in system and rag_graph.DETAILED_LIMITS in system
     assert "Never list the same item, paper or point twice in one answer." in system
     assert "Wherever SHORT conflicts with anything else in this message (DEFAULT, skills), SHORT wins." in system
+    assert rag_graph.DEFAULT_SHAPE in system
+
+
+@pytest.mark.parametrize("route", ["retrieve", "direct_answer"])
+@pytest.mark.parametrize("stored", [None, "short", "detailed"])
+def test_three_shapes_are_spelled_out_on_both_routes(monkeypatch, route, stored):
+    llm, _ = run_answer(monkeypatch, route, stored=stored)
+    system = llm.messages[0]["content"]
+    for phrase in ("ONE flat list of 3-5 bullets", "NO headings, NO sections", "Under 120 words",
+                   "2-4 sections", "About 150-300 words",
+                   "4-6 headed sections of 3-5 bullets", "Each bullet is 2-3 sentences",
+                   "End with a Takeaway line", "About 400-700 words",
+                   "Never list the same item, paper or point twice in one answer."):
+        assert phrase in system, phrase
+    priority = system.index(rag_graph.LENGTH_PRIORITY)
+    assert priority < system.index(rag_graph.SHORT_LIMITS) < system.index("Formatting (every shape)")
+    if stored:
+        assert system.endswith(rag_graph.ANSWER_PREFERENCE_RULE)
+    else:
+        assert rag_graph.ANSWER_PREFERENCE_RULE not in system
+
+
+def test_short_citation_goes_once_at_the_end_of_the_list():
+    assert "(in SHORT: once, at the end of the list)" in rag_graph.CITATION_STYLE
+    assert "[Source: Title]" in rag_graph.CITATION_STYLE
 
 
 @pytest.mark.parametrize("route", ["retrieve", "direct_answer"])
@@ -345,9 +425,13 @@ def test_memory_debug_reports_length_every_turn(monkeypatch, route):
     _, result = run_answer(monkeypatch, route)
     debug = result["memory_debug"]
     assert debug["fact_ids"] == ["f1"]  # recall's own entries are kept
-    assert {"length_mode", "length_source", "format_ok", "format_reasons", "sections",
-            "bullets_per_section", "total_bullets", "has_takeaway", "duplicate_items"} <= set(debug)
-    assert (debug["length_mode"], debug["length_source"]) == ("default", "default")
+    assert {"length_mode", "length_source", "length_match", "format_ok", "format_reasons", "sections",
+            "bullets_per_section", "total_bullets", "word_count", "has_takeaway",
+            "duplicate_items"} <= set(debug)
+    assert (debug["length_mode"], debug["length_source"], debug["length_match"]) == ("default", "default", None)
+    # Counted on the final answer: on retrieve that includes the checker's
+    # uncited note, on verify_claim the templated verdict.
+    assert isinstance(debug["word_count"], int) and debug["word_count"] >= 1
 
 
 def test_stored_short_preference_flags_a_long_answer(monkeypatch):

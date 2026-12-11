@@ -72,9 +72,37 @@ def test_short_preference_is_obeyed(real_llm):
     assert debug["format_ok"] is True, (debug["format_reasons"], result["answer"])
 
 
+# Enough methodology for a DETAILED answer to draw on.
+DPR_METHOD = Document(
+    page_content=(
+        "Data. English Wikipedia is split into 21M passages of 100 words. Training and "
+        "evaluation use Natural Questions, TriviaQA, WebQuestions, CuratedTREC and SQuAD. "
+        "For each question the gold passage, or the best BM25 passage containing the answer, "
+        "is the positive; BM25 passages without the answer are hard negatives. "
+        "Retriever. Two independent BERT-base encoders map questions and passages to "
+        "768-dimensional vectors; relevance is their dot product. Training uses in-batch "
+        "negatives with batch size 128, so every other passage in the batch is a negative, "
+        "plus one BM25 hard negative per question. "
+        "Inference. Passage vectors are indexed with FAISS; a question is encoded once and "
+        "the top 100 passages are retrieved. A BERT reader scores answer start and end "
+        "tokens and passage relevance and picks the best span. "
+        "Results. Top-20 retrieval accuracy on Natural Questions is 78.4 versus 59.1 for "
+        "BM25; end-to-end exact match is 41.5. Removing in-batch or hard negatives costs "
+        "several points."
+    ),
+    metadata={"title": "Dense Passage Retrieval for Open-Domain Question Answering"},
+)
+
+
 @pytest.mark.live
-def test_detail_request_beats_short_preference(real_llm):
-    result = answer_with_short_preference("explain the methodology in detail", [DPR])
+@pytest.mark.parametrize("message, mode, match", [
+    ("explain the research methodology in short", "short", "in short"),
+    ("explain the research methodology in detail", "detailed", "in detail"),
+], ids=["in_short", "in_detail"])
+def test_message_length_beats_stored_short_preference(real_llm, message, mode, match):
+    result = answer_with_short_preference(message, [DPR_METHOD])
     debug = result["memory_debug"]
-    assert (debug["length_mode"], debug["length_source"]) == ("detailed", "message")
-    assert check_length_limits(result["answer"], "short")["ok"] is False, result["answer"]
+    assert (debug["length_mode"], debug["length_source"], debug["length_match"]) == (mode, "message", match)
+    assert debug["format_ok"] is True, (debug["format_reasons"], result["answer"])
+    if mode == "detailed":  # visibly different from SHORT, not just longer
+        assert check_length_limits(result["answer"], "short")["ok"] is False
