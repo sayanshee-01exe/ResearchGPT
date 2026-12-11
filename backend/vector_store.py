@@ -123,6 +123,14 @@ def list_papers(session_id: str) -> list[str]:
     return titles
 
 
+def count_chunks(session_id: str) -> int:
+    """Chunks indexed for a session; 0 before its first upload."""
+    collection_name = get_collection_name(session_id)
+    if not qdrant_client.collection_exists(collection_name):
+        return 0
+    return qdrant_client.count(collection_name, exact=True).count
+
+
 def delete_session_vectors(session_id: str) -> bool:
     """Drop a session's whole collection — every chunk and embedding in it.
 

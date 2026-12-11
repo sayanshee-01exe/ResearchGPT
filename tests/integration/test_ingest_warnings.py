@@ -17,6 +17,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
     indexed = []
     monkeypatch.setattr(api, "add_paper", lambda docs, session_id: indexed.extend(docs))
+    monkeypatch.setattr(api, "count_chunks", lambda session_id: len(indexed))
     monkeypatch.setattr(api, "load_webpage", lambda url: [Document(page_content=INJECTED, metadata={})])
     monkeypatch.setattr(
         api, "load_arxiv", lambda q: [Document(page_content="Clean text.", metadata={"title": "Arx"})]

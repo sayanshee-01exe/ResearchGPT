@@ -22,7 +22,7 @@ os.environ["PAPEER_MEMORY_DB"] = os.path.join(tempfile.mkdtemp(prefix="papeer-te
 # the documented defaults. Being set, they also stop load_dotenv() in the
 # backend from bringing back a developer's .env values, so every run sees one
 # config.
-_PINNED_PREFIXES = ("MEMORY_", "GUARD_")
+_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_")
 for _name in [name for name in os.environ if name.startswith(_PINNED_PREFIXES)]:
     del os.environ[_name]
 os.environ.update({
@@ -30,6 +30,9 @@ os.environ.update({
     "GUARD_LLM_CHECK": "false",
     "GUARD_LLM_MODEL": "gpt-5-mini",
     "GUARD_LLM_TIMEOUT_S": "3",
+    "UPLOAD_MAX_MB": "25",
+    "UPLOAD_MAX_FILES": "5",
+    "UPLOAD_MAX_CHUNKS_PER_SESSION": "5000",
     "MEMORY_ENABLED": "true",
     "MEMORY_MODEL": "gpt-5-mini",
     "MEMORY_CONSOLIDATE_EVERY": "6",

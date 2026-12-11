@@ -7,20 +7,27 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, field_validator
 
-from backend import memory, users
+from backend import guardrails, memory, users
 from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
 from backend.btw_handler import handle_btw
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
 from backend.guardrails.output import StreamRedactor, redact
 from backend.guardrails.untrusted import scan_chunks
+from backend.guardrails.uploads import (
+    UploadRejected,
+    check_chunk_budget,
+    max_file_bytes,
+    max_request_bytes,
+    validate,
+)
 from backend.memory import store as memory_store
 from backend.memory.consolidate import (
     forget_fact,
@@ -31,7 +38,7 @@ from backend.memory.consolidate import (
 )
 from backend.paper_loader import load_arxiv, load_document, load_webpage
 from backend.rag_graph import build_graph
-from backend.vector_store import add_paper, delete_session_vectors, list_papers
+from backend.vector_store import add_paper, count_chunks, delete_session_vectors, list_papers
 
 app = FastAPI(title="ResearchGPT API")
 logger = logging.getLogger(__name__)
@@ -43,6 +50,22 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def limit_upload_size(request: Request, call_next):
+    """Refuse an oversized upload before its body is parsed and spooled to
+    disk. Only works when the client sends Content-Length; a reverse proxy
+    limit is the real backstop."""
+    if request.method == "POST" and request.url.path.endswith("/documents/files"):
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > max_request_bytes():
+            return JSONResponse(
+                status_code=413,
+                content={"detail": f"Upload too large: at most {guardrails.UPLOAD_MAX_FILES} files "
+                                   f"of {guardrails.UPLOAD_MAX_MB:g} MB each"},
+            )
+    return await call_next(request)
+
 
 SESSIONS_FILE = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
 _sessions_lock = threading.Lock()
@@ -512,11 +535,17 @@ def btw(req: BtwRequest, user: dict = Depends(get_current_user)):
 # ── Documents ────────────────────────────────────────────────────────────────
 
 def _ingest(docs: list, session_id: str, name: str) -> list[str]:
-    """Index a loaded document. Chunks that look like instructions to an AI
-    are marked suspicious and reported, never dropped."""
+    """Index a loaded document, within the session's chunk budget. Chunks
+    that look like instructions to an AI are marked suspicious and reported,
+    never dropped."""
+    check_chunk_budget(count_chunks(session_id), len(docs))
     warnings = scan_chunks(docs, name)
     add_paper(docs, session_id)
     return warnings
+
+
+def _rejected(name: str, e: UploadRejected) -> dict:
+    return {"name": name, "status": "error", "error": str(e), "code": e.code}
 
 
 @app.get("/api/sessions/{session_id}/documents")
@@ -529,26 +558,35 @@ def get_documents(session_id: str, user: dict = Depends(get_current_user)):
 
 
 @app.post("/api/sessions/{session_id}/documents/files")
-async def upload_files(
+def upload_files(
     session_id: str,
     files: list[UploadFile] = File(...),
     user: dict = Depends(get_current_user),
 ):
+    # A plain def, so FastAPI runs it in its threadpool: parsing, embedding
+    # and Qdrant writes block, and on the event loop they froze every user.
     _require_owned_session(session_id, user)
     results = []
-    for f in files:
+    for index, f in enumerate(files):
         tmp_path = None
         try:
-            suffix = Path(f.filename).suffix
-            content = await f.read()
+            if index >= guardrails.UPLOAD_MAX_FILES:
+                raise UploadRejected(
+                    422, f"Too many files in one upload (at most {guardrails.UPLOAD_MAX_FILES})"
+                )
+            # One byte over the limit is enough to know it is too large.
+            content = f.file.read(max_file_bytes() + 1)
+            title, suffix = validate(f.filename, content)
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(content)
                 tmp_path = tmp.name
             docs = load_document(tmp_path)
             for doc in docs:
-                doc.metadata["title"] = Path(f.filename).stem
+                doc.metadata["title"] = title
             warnings = _ingest(docs, session_id, f.filename)
             results.append({"name": f.filename, "status": "ok", "warnings": warnings})
+        except UploadRejected as e:
+            results.append(_rejected(f.filename, e))
         except Exception as e:
             results.append({"name": f.filename, "status": "error", "error": str(e)})
         finally:
@@ -566,6 +604,8 @@ def load_urls(session_id: str, req: UrlRequest, user: dict = Depends(get_current
             docs = load_webpage(url)
             warnings = _ingest(docs, session_id, url)
             results.append({"name": url, "status": "ok", "warnings": warnings})
+        except UploadRejected as e:
+            results.append(_rejected(url, e))
         except Exception as e:
             results.append({"name": url, "status": "error", "error": str(e)})
     return results
@@ -581,6 +621,8 @@ def load_arxiv_paper(
         loaded_title = docs[0].metadata.get("title") if docs else req.query.strip()
         warnings = _ingest(docs, session_id, loaded_title)
         return {"name": loaded_title, "status": "ok", "warnings": warnings}
+    except UploadRejected as e:
+        raise HTTPException(status_code=e.code, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

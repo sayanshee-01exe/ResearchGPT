@@ -160,6 +160,9 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `GUARD_LLM_CHECK` | `false` | `true` adds a small-model injection classifier after the deterministic checks. It can only raise a decision, and allows the message if it errors or times out |
 | `GUARD_LLM_MODEL` | `gpt-5-mini` | Model for that classifier |
 | `GUARD_LLM_TIMEOUT_S` | `3` | Classifier timeout (no retries) |
+| `UPLOAD_MAX_MB` | `25` | Largest accepted file, per file (413 otherwise) |
+| `UPLOAD_MAX_FILES` | `5` | Files per upload request; extra files get a per-file 422 |
+| `UPLOAD_MAX_CHUNKS_PER_SESSION` | `5000` | Indexed chunks per thread, across files, URLs and arXiv papers (413 once exceeded) |
 
 ---
 
@@ -250,6 +253,16 @@ Every answer, streamed or final, is also filtered: API-key and token patterns (`
 `<user_memory>`/`<skills>` markers are replaced with `[redacted]`. Streamed tokens are held
 back up to the next whitespace (at most 256 characters) so a secret split across chunks is
 still caught; the `done` event carries the checked final answer.
+
+**Uploads.** The upload endpoint runs in FastAPI's threadpool, so parsing and embedding a paper
+no longer freezes the server for other users. Only `.pdf`, `.txt` and `.md` files are accepted
+(415 otherwise); a PDF must start with `%PDF-` and a text file must be UTF-8 without NUL bytes.
+Files over `UPLOAD_MAX_MB`, files beyond `UPLOAD_MAX_FILES` in one request, and documents that
+would take a thread past `UPLOAD_MAX_CHUNKS_PER_SESSION` are refused. Each refusal is reported
+per file in the usual results list, with a `code` (413/415/422), and the other files still load.
+A request whose `Content-Length` exceeds every file at its limit is refused with 413 before the
+body is parsed; set a matching body-size limit in your reverse proxy as well. The paper's title
+is the file name's stem, never a path.
 
 ---
 
