@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  RateLimitError,
   createSession,
   deleteSession,
   getSessionMessages,
@@ -166,6 +167,8 @@ export default function AppShell() {
           for await (const event of streamBtw(query)) {
             if (event.type === "token") {
               updateLastMessage(sessionId, (m) => ({ ...m, content: m.content + event.content }));
+            } else if (event.type === "blocked") {
+              updateLastMessage(sessionId, (m) => ({ ...m, content: event.message }));
             } else {
               updateLastMessage(sessionId, (m) => ({ ...m, pending: false }));
             }
@@ -181,6 +184,8 @@ export default function AppShell() {
               content: m.content + event.content,
               stage: undefined,
             }));
+          } else if (event.type === "blocked") {
+            updateLastMessage(sessionId, (m) => ({ ...m, content: event.message, stage: undefined }));
           } else {
             updateLastMessage(sessionId, (m, list) => ({
               ...m,
@@ -203,7 +208,11 @@ export default function AppShell() {
     } catch (e) {
       updateLastMessage(sessionId, (m) => ({
         ...m,
-        content: m.content || `Something went wrong: ${(e as Error).message}`,
+        content:
+          m.content ||
+          (e instanceof RateLimitError
+            ? (e as Error).message
+            : `Something went wrong: ${(e as Error).message}`),
         pending: false,
       }));
     } finally {

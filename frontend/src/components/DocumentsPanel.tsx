@@ -18,9 +18,16 @@ function StatusList({ results }: { results: DocResult[] }) {
           ) : (
             <AlertIcon className="mt-0.5 h-3 w-3 shrink-0" />
           )}
-          <span className="truncate">
-            {r.name}
-            {r.error ? ` — ${r.error}` : ""}
+          <span className="min-w-0">
+            <span className="block truncate">
+              {r.name}
+              {r.error ? ` — ${r.error}` : ""}
+            </span>
+            {r.warnings?.map((w, j) => (
+              <span key={j} className="mt-0.5 block" style={{ color: "var(--warning, #b45309)" }}>
+                ⚠ {w}
+              </span>
+            ))}
           </span>
         </li>
       ))}

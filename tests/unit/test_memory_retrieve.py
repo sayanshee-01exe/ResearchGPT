@@ -355,9 +355,15 @@ def test_prompts_are_unchanged_without_memory(monkeypatch, route):
     monkeypatch.setattr(rag_graph, "llm", llm)
     rag_graph.generate_answer_node(answer_state(route))
     if route == "retrieve":
-        assert llm.messages[0] == {"role": "system", "content": rag_graph.ANSWER_STYLE}
+        # No memory block; the untrusted-content rule is always there.
+        assert llm.messages[0] == {
+            "role": "system",
+            "content": f"{rag_graph.ANSWER_STYLE}\n\n{rag_graph.UNTRUSTED_CONTENT_RULE}",
+        }
     else:
-        assert [m["role"] for m in llm.messages] == ["user"]
+        # The answer format only; no citation rules without documents.
+        assert llm.messages[0] == {"role": "system", "content": rag_graph.ANSWER_FORMAT}
+        assert [m["role"] for m in llm.messages] == ["system", "user"]
 
 
 @pytest.mark.parametrize("route", ["retrieve", "direct_answer"])
@@ -371,8 +377,10 @@ def test_memory_goes_into_system_message_not_history(monkeypatch, route):
     assert system["role"] == "system" and block in system["content"]
     assert rag_graph.MEMORY_INSTRUCTION in system["content"]
     assert all(block not in m["content"] for m in llm.messages[1:])
-    # Only the answer is appended to the persisted history.
-    assert [m.content for m in result["messages"]] == ["answer"]
+    # Only the answer is appended to the persisted history. (On the retrieve
+    # route it also carries the post-check's note about missing citations.)
+    assert [m.content for m in result["messages"]] == [result["answer"]]
+    assert result["answer"].startswith("answer") and block not in result["answer"]
 
 
 @pytest.mark.parametrize("route", ["retrieve", "direct_answer"])
@@ -394,16 +402,37 @@ def test_answer_preference_rule_only_when_preference_is_stored(
     assert "Works on robotics." in system
     if with_preference:
         assert rag_graph.ANSWER_PREFERENCE_RULE in system
+        # Short is a flat list, not prose.
         assert (
-            "For 'short' answers: at most 4 sentences or at most 4 bullets in total, "
-            "no headings, no tables. If the user asked for more items than that, "
-            "give the best 4 and offer the rest."
+            "SHORT: 1 opening sentence, then ONE flat list of 3-5 bullets. NO headings, "
+            "NO sections, no Takeaway line, no table. Under 120 words in total."
         ) in system
-        # An application rule, not memory data.
-        assert system.index(rag_graph.ANSWER_PREFERENCE_RULE) < system.index(memory["memory_context"])
+        # An application rule, not memory data: outside the memory block, and
+        # the last instruction on every route.
+        assert system.endswith(rag_graph.ANSWER_PREFERENCE_RULE)
+        assert system.count(rag_graph.ANSWER_PREFERENCE_RULE) == 1
+        assert system.index(memory["memory_context"]) < system.index(rag_graph.ANSWER_PREFERENCE_RULE)
     else:
         assert rag_graph.ANSWER_PREFERENCE_RULE not in system
     assert all(rag_graph.ANSWER_PREFERENCE_RULE not in m["content"] for m in llm.messages[1:])
+
+
+@pytest.mark.parametrize("has_preference", [True, False], ids=["preference", "no_preference"])
+def test_retrieve_system_message_ends_with_preference_rule(monkeypatch, has_preference):
+    llm = RecordingLLM()
+    monkeypatch.setattr(rag_graph, "llm", llm)
+    block = "<user_memory>\n<facts>\n- [answer_preference] Prefers short answers.\n</facts>\n</user_memory>"
+    state = {**answer_state("retrieve", block), "memory_debug": {"has_answer_preference": has_preference}}
+    rag_graph.generate_answer_node(state)
+
+    system = llm.messages[0]["content"]
+    assert block in system
+    if has_preference:
+        assert system.endswith(rag_graph.ANSWER_PREFERENCE_RULE)
+        assert system.count(rag_graph.ANSWER_PREFERENCE_RULE) == 1
+    else:
+        assert rag_graph.ANSWER_PREFERENCE_RULE not in system
+        assert system.endswith(block)
 
 
 def test_graph_routes_through_load_memory(tmp_path):

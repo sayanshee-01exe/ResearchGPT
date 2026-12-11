@@ -6,6 +6,8 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
 from tavily import TavilyClient
 
+from backend.guardrails.titles import clean_web_title
+from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE, wrap
 from backend.models import BtwRouteDecision
 
 load_dotenv()
@@ -23,16 +25,22 @@ def handle_btw(query: str) -> Generator[str, None, None]:
     ])
     decision = (route_prompt | llm.with_structured_output(BtwRouteDecision)).invoke({"query": query})
 
+    variables = {"query": query}
     if decision.needs_web_search:
         client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
         results = client.search(query, max_results=3)
-        context = "\n\n".join(r["content"] for r in results["results"])
-        sources = "\n".join(f"- {r['url']}" for r in results["results"])
+        # Passed as a template variable, not formatted into the template, so
+        # braces in web text cannot break it.
+        variables["results"] = "\n\n".join(
+            wrap(r["content"], title=clean_web_title(r.get("title")), source=r["url"])
+            for r in results["results"]
+        )
+        variables["rule"] = UNTRUSTED_CONTENT_RULE
 
         answer_prompt = ChatPromptTemplate.from_messages([
             ("system",
-             "Answer the question using the web search results below. Be concise.\n\n"
-             f"Results:\n{context}\n\nSources:\n{sources}"),
+             "Answer the question using the web search results below. Be concise, and "
+             "list the source URLs you used.\n\n{rule}\n\nResults:\n{results}"),
             ("human", "{query}"),
         ])
     else:
@@ -41,6 +49,6 @@ def handle_btw(query: str) -> Generator[str, None, None]:
             ("human", "{query}"),
         ])
 
-    for chunk in (answer_prompt | llm).stream({"query": query}):
+    for chunk in (answer_prompt | llm).stream(variables):
         if chunk.content:
             yield chunk.content

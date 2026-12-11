@@ -9,6 +9,7 @@ service by accident.
 
 import os
 import tempfile
+from pathlib import Path
 
 os.environ["JWT_SECRET"] = "test-secret-" + "x" * 40
 os.environ["OPENAI_API_KEY"] = "sk-test-dummy-key"
@@ -18,12 +19,25 @@ os.environ["TAVILY_API_KEY"] = "tvly-test-dummy"
 # Default memory DB outside the repo. Each test still gets its own (see the
 # memory_db fixture); this only catches a background thread that outlives it.
 os.environ["PAPEER_MEMORY_DB"] = os.path.join(tempfile.mkdtemp(prefix="papeer-test-"), "memory.db")
-# Memory settings: drop whatever the shell provides, then pin the documented
-# defaults. Being set, they also stop load_dotenv() in backend/memory from
-# bringing back a developer's .env values, so every run sees one config.
-for _name in [name for name in os.environ if name.startswith("MEMORY_")]:
+# Memory and guardrail settings: drop whatever the shell provides, then pin
+# the documented defaults. Being set, they also stop load_dotenv() in the
+# backend from bringing back a developer's .env values, so every run sees one
+# config.
+_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_", "RATE_")
+for _name in [name for name in os.environ if name.startswith(_PINNED_PREFIXES)]:
     del os.environ[_name]
 os.environ.update({
+    "GUARD_MAX_MESSAGE_CHARS": "4000",
+    "GUARD_LLM_CHECK": "false",
+    "GUARD_LLM_MODEL": "gpt-5-mini",
+    "GUARD_LLM_TIMEOUT_S": "3",
+    "UPLOAD_MAX_MB": "25",
+    "UPLOAD_MAX_FILES": "5",
+    "UPLOAD_MAX_CHUNKS_PER_SESSION": "5000",
+    "RATE_CHAT_PER_MIN": "20",
+    "RATE_INGEST_PER_HOUR": "10",
+    "RATE_CHAT_CONCURRENT": "2",
+    "RATE_CHAT_LEASE_S": "120",
     "MEMORY_ENABLED": "true",
     "MEMORY_MODEL": "gpt-5-mini",
     "MEMORY_CONSOLIDATE_EVERY": "6",
@@ -48,6 +62,16 @@ EMBED_DIM = 64
 # because pytest-socket lifts its restrictions at each teardown.
 ALLOWED_HOSTS = ["127.0.0.1", "::1", "localhost"]
 socket_allow_hosts(ALLOWED_HOSTS, allow_unix_socket=True)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rate_limits():
+    """Rate-limit state is process-wide; no test may inherit another's."""
+    from backend.guardrails import ratelimit
+
+    ratelimit.reset_all()
+    yield
+    ratelimit.reset_all()
 
 
 @pytest.fixture(autouse=True)
@@ -199,3 +223,21 @@ class Seeder:
 @pytest.fixture
 def seed(qdrant, emb):
     return Seeder(qdrant, emb)
+
+
+@pytest.fixture
+def real_llm(monkeypatch):
+    """For tests marked live only: the real answer model, keyed from .env
+    (the environment copy is a dummy, see the top of this file). Lifts the
+    network block for this test."""
+    import pytest_socket
+    from dotenv import dotenv_values
+    from langchain_openai import ChatOpenAI
+
+    from backend import rag_graph
+
+    key = dotenv_values(Path(__file__).resolve().parents[1] / ".env").get("OPENAI_API_KEY")
+    if not key:
+        pytest.skip("no OPENAI_API_KEY in .env")
+    pytest_socket._remove_restrictions()  # what pytest-socket itself does at teardown
+    monkeypatch.setattr(rag_graph, "llm", ChatOpenAI(model=rag_graph.llm.model_name, api_key=key))

@@ -21,6 +21,10 @@ from pydantic import BaseModel, Field
 from tavily import TavilyClient
 
 from backend import memory
+from backend.guardrails.format_check import check_length_limits, decide_length_mode
+from backend.guardrails.output import check_citations, redact
+from backend.guardrails.titles import clean_web_title
+from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE, wrap, wrap_documents
 from backend.memory.retrieve import recall
 from backend.models import ClaimVerificationResult, RelevancyDecision, RouterDecision
 from backend.vector_store import list_papers as vs_list_papers
@@ -39,6 +43,8 @@ llm = ChatOpenAI(model="gpt-5.4-mini")
 class RAGState(MessagesState):
     session_id: str
     query: str
+    # The user's message as typed this turn (set by router_node); query may be rewritten.
+    original_query: str
     route: str | None
     retrieved_docs: list[Document]
     retrieval_attempts: int
@@ -58,6 +64,9 @@ class RAGState(MessagesState):
     memory_debug: dict
     # One line of user background for the retrieval agent's search queries.
     memory_hint: str
+    # Input guard result for this turn (reset every turn by the caller).
+    guard_flagged: bool
+    guard_debug: dict
 
 
 # ── Router ────────────────────────────────────────────────────────────────────
@@ -106,23 +115,30 @@ _COLLECTION_QUESTION_RE = re.compile(
 
 def router_node(state: RAGState) -> dict:
     query = state["messages"][-1].content
+    # The user's own words for this turn, captured once at the entry node:
+    # query_rewrite later appends a rewritten "user" message and replaces
+    # state["query"], but anything that reads what the user typed (the
+    # length request) must read this.
+    return {"route": _route(state, query), "original_query": query}
 
+
+def _route(state: RAGState, query: str) -> str:
     # "Which papers do I have?" cannot be answered by similarity search — it
     # returns chunks from whichever paper matches, so other papers go unnamed.
     # The collection is known exactly, so answer it directly. Checked before
     # the corpus rule so the question works with a selection active too.
     if _COLLECTION_QUESTION_RE.search(query or ""):
-        return {"route": "list_papers"}
+        return "list_papers"
 
     # An explicit Corpus selection is an instruction to answer from those
     # papers. Letting the LLM router pick `direct_answer` here would bypass
     # retrieval entirely and answer from general knowledge instead — which is
     # how deselected papers used to leak back into answers.
     if [c for c in (state.get("corpus") or []) if c and c.strip()]:
-        return {"route": "retrieve"}
+        return "retrieve"
 
     decision: RouterDecision = router_chain.invoke({"query": query})
-    return {"route": decision.route}
+    return decision.route
 
 
 # ── Long-term memory ──────────────────────────────────────────────────────────
@@ -160,24 +176,64 @@ MEMORY_INSTRUCTION = (
 )
 
 
+# Answer length. One wording, used in ANSWER_FORMAT (so a one-off "keep it
+# short" works without a stored preference) and again in
+# ANSWER_PREFERENCE_RULE, which is the last thing in the system message.
+# guardrails.format_check.check_length_limits checks the same numbers.
+LENGTH_PRIORITY = (
+    "Answer length, in priority order: (1) If the user's current message asks for a "
+    "length or depth (for example 'short', 'brief', 'TL;DR', 'in one line', "
+    "'detailed', 'explain in depth', 'step by step'), follow it for this answer only; "
+    "it does not change the stored preference. (2) Otherwise follow the user's stored "
+    "answer_preference (short or detailed). (3) Otherwise use DEFAULT."
+)
+# The three shapes look different on purpose (a flat list, headed sections,
+# long headed sections): the model does not count reliably, but it does
+# follow a shape.
+SHORT_LIMITS = (
+    "SHORT: 1 opening sentence, then ONE flat list of 3-5 bullets. NO headings, NO "
+    "sections, no Takeaway line, no table. Under 120 words in total. If there are "
+    "more points than fit, give the best ones and add one closing line offering the "
+    "rest."
+)
+DEFAULT_SHAPE = (
+    "DEFAULT (no length asked for anywhere): 1 opening sentence that answers the "
+    "question, then 2-4 sections, each with a short ### heading or **bold** label and "
+    "2-4 bullets. Optionally end with one line: **Takeaway:** followed by one "
+    "sentence. About 150-300 words."
+)
+DETAILED_LIMITS = (
+    "DETAILED: 1 opening sentence, then 4-6 headed sections of 3-5 bullets. Each "
+    "bullet is 2-3 sentences covering what, how and why. Include numbers, formulas or "
+    "an example from the context wherever it has them. Use a table for comparisons. "
+    "End with a Takeaway line. About 400-700 words."
+)
+
 # A hard rule from the application, so it sits outside <user_memory> (which
 # the model is told is data, not instructions). Without it the skills'
 # prescribed structure wins over a stored "Prefers short answers".
 ANSWER_PREFERENCE_RULE = (
-    "If the user has a stored answer_preference about length or style, it "
-    "overrides any structure in <skills>. For 'short' answers: at most 4 "
-    "sentences or at most 4 bullets in total, no headings, no tables. If the "
-    "user asked for more items than that, give the best 4 and offer the rest."
+    f"{LENGTH_PRIORITY} A stored answer_preference overrides DEFAULT and any "
+    "structure in <skills>. Every shape opens with one sentence and uses bullets, "
+    "never plain paragraphs (only simple conversational messages get plain "
+    "sentences).\n"
+    f"{SHORT_LIMITS}\n"
+    f"{DETAILED_LIMITS}"
 )
 
 
+def _has_answer_preference(state: RAGState) -> bool:
+    return bool(state.get("memory_context")) and bool(
+        (state.get("memory_debug") or {}).get("has_answer_preference")
+    )
+
+
 def _memory_block(state: RAGState) -> str:
-    """Memory text for a system message, or "" so prompts stay unchanged."""
+    """Memory text for a system message, or "" so prompts stay unchanged.
+    ANSWER_PREFERENCE_RULE is not part of it: callers put it last."""
     context = state.get("memory_context") or ""
     if not context:
         return ""
-    if (state.get("memory_debug") or {}).get("has_answer_preference"):
-        return f"{MEMORY_INSTRUCTION}\n\n{ANSWER_PREFERENCE_RULE}\n\n{context}"
     return f"{MEMORY_INSTRUCTION}\n\n{context}"
 
 
@@ -266,6 +322,18 @@ def retrieve_from_vectorstore(
     ]
 
 
+def web_documents(results: list[dict]) -> list[Document]:
+    """Tavily results as Documents. The title loses its site decoration, so
+    the model sees, and cites, the paper's own title."""
+    return [
+        Document(
+            page_content=r["content"],
+            metadata={"url": r["url"], "title": clean_web_title(r.get("title")) or "Web Result"},
+        )
+        for r in results
+    ]
+
+
 @tool(args_schema=WebSearchInput)
 def web_search(
     optimized_query: str,
@@ -278,13 +346,7 @@ def web_search(
     results = client.search(optimized_query, max_results=max_results)
     if not results.get("results"):
         return [ToolMessage(content="No web results found.", tool_call_id=tool_call_id)]
-    web_docs = [
-        Document(
-            page_content=r["content"],
-            metadata={"url": r["url"], "title": r.get("title", "Web Result")},
-        )
-        for r in results["results"]
-    ]
+    web_docs = web_documents(results["results"])
     summary = f"Found {len(web_docs)} web result(s) for: {optimized_query}"
     return [
         ToolMessage(content=summary, tool_call_id=tool_call_id),
@@ -365,15 +427,15 @@ def agent_node(state: RAGState) -> dict:
 def relevancy_check_node(state: RAGState) -> dict:
     query = state["query"]
     docs = state.get("retrieved_docs") or []
-    doc_snippets = "\n\n---\n\n".join(doc.page_content[:300] for doc in docs[:3])
-    if not doc_snippets:
+    if not docs:
         return {"is_relevant": False}
+    doc_snippets = wrap_documents(docs[:3], max_chars=300)
     prompt = (
         f"Question: {query}\n\nRetrieved chunks:\n{doc_snippets}\n\n"
         "Are these chunks relevant to answering the question?"
     )
     decision: RelevancyDecision = relevancy_llm.invoke([
-        {"role": "system", "content": RELEVANCY_CHECK_SYSTEM},
+        {"role": "system", "content": f"{RELEVANCY_CHECK_SYSTEM}\n\n{UNTRUSTED_CONTENT_RULE}"},
         {"role": "user", "content": prompt},
     ])
     return {"is_relevant": decision.is_relevant}
@@ -429,32 +491,25 @@ def verify_claim_node(state: RAGState) -> dict:
         max_results=5,
     ).get("results", [])
 
-    # Build context block
-    lines = ["=== General Web Search Results ==="]
-    for r in general_results:
-        lines.append(
-            f"Title: {r.get('title', '')}\n"
-            f"URL: {r['url']}\n"
-            f"Snippet: {r.get('content', '')[:300]}\n"
+    # Build context block. Titles, URLs and snippets all come from the web.
+    def results_block(results: list[dict]) -> str:
+        return "\n\n".join(
+            wrap(r.get("content", "")[:300], title=clean_web_title(r.get("title")), source=r.get("url", ""))
+            for r in results
         )
 
-    lines.append("=== arXiv Paper Search Results ===")
-    for r in arxiv_results:
-        lines.append(
-            f"Title: {r.get('title', '')}\n"
-            f"URL: {r['url']}\n"
-            f"Snippet: {r.get('content', '')[:300]}\n"
-        )
-
-    context = "\n".join(lines)
+    context = (
+        f"=== General Web Search Results ===\n{results_block(general_results)}\n\n"
+        f"=== arXiv Paper Search Results ===\n{results_block(arxiv_results)}"
+    )
 
     prompt = (
-        f"{CLAIM_ANALYSIS_PROMPT}\n\n"
         f"Claim to verify:\n{claim}\n\n"
         f"Search Results:\n{context}"
     )
     result: ClaimVerificationResult = verification_llm.invoke([
-        {"role": "user", "content": prompt}
+        {"role": "system", "content": f"{CLAIM_ANALYSIS_PROMPT}\n\n{UNTRUSTED_CONTENT_RULE}"},
+        {"role": "user", "content": prompt},
     ])
 
     papers_dicts = [p.model_dump() for p in result.superseding_papers[:3]]
@@ -465,29 +520,60 @@ def verify_claim_node(state: RAGState) -> dict:
     }
 
 
-ANSWER_STYLE = (
+# The default shape of every model-written answer (retrieve and
+# direct_answer). Point-wise and scannable; a stored answer preference
+# (ANSWER_PREFERENCE_RULE, always last in the system message) changes how
+# much of it there is, not whether it is there.
+ANSWER_FORMAT = (
     "You are a research assistant. Write answers in clean Markdown that reads well "
     "in a chat window.\n\n"
-    "Formatting:\n"
-    "- Open with one or two sentences that answer the question directly.\n"
-    "- Use `##` or `###` headings only when the answer has genuinely distinct sections.\n"
-    "- Use bullet lists for parallel points and numbered lists for ordered steps.\n"
-    "- Bold the key term at the start of a bullet, then explain it after a colon.\n"
-    "- Use a Markdown table when comparing things across the same dimensions.\n"
-    "- Use `backticks` for identifiers, metrics, and file or model names.\n"
-    "- Keep paragraphs short; prefer two short ones over a long block.\n\n"
+    "Length decides the shape. Pick it first:\n"
+    f"{LENGTH_PRIORITY}\n"
+    f"- {SHORT_LIMITS}\n"
+    f"- {DEFAULT_SHAPE}\n"
+    f"- {DETAILED_LIMITS}\n"
+    "- The three shapes must look different. Wherever SHORT conflicts with anything "
+    "else in this message (DEFAULT, skills), SHORT wins.\n\n"
+    "Formatting (every shape):\n"
+    "- One idea per bullet. Bold the key term at the start of the bullet, then explain "
+    "it after a colon. In SHORT and DEFAULT, no bullet is longer than two lines.\n"
+    "- Lists of papers or other items: one bullet each, written as "
+    "*Title* - one line on why it matters. Put titles in italics, never in "
+    "backticks or inline code. Use a numbered list when order matters (steps, "
+    "reading order).\n"
+    "- Comparing two or more things: a small Markdown table (not in SHORT).\n"
+    "- Use backticks only for code, identifiers and metric names.\n"
+    "- Simple or conversational messages (greetings, thanks, one-fact questions): "
+    "answer in plain 1-3 sentences, with no headings or bullets.\n\n"
     "Substance:\n"
-    "- Never state the same point twice. Retrieved context often contains "
-    "overlapping passages — merge them into a single statement instead of "
-    "repeating them.\n"
+    "- Never list the same item, paper or point twice in one answer. Retrieved "
+    "context often contains overlapping passages — merge them into a single "
+    "statement instead of repeating them.\n"
     "- Do not restate the question or pad with filler.\n"
     "- If the context does not answer the question, say so in one sentence."
 )
+
+# Only for answers written from retrieved documents. The output checker
+# (guardrails.output.check_citations) parses exactly this [Source: Title] form.
+CITATION_STYLE = (
+    "Citations:\n"
+    "- Cite the documents you used as [Source: Title], with the title exactly as it "
+    "appears in that document's title attribute, one source per bracket.\n"
+    "- Put the citations once, at the end of each section or bullet group: one "
+    "[Source: Title] per document that section used (in SHORT: once, at the end of "
+    "the list). Never put a citation after every bullet or after every title, and "
+    "never repeat the same one within a section.\n"
+    "- Cite only documents you were given; never invent or paraphrase a title."
+)
+
+ANSWER_STYLE = f"{ANSWER_FORMAT}\n\n{CITATION_STYLE}"
 
 
 def generate_answer_node(state: RAGState) -> dict:
     route = state.get("route")
     query = state["query"]
+    # Titles the answer may cite; set only when the model answered from docs.
+    cited_titles: list[str] | None = None
 
     if route == "retrieve":
         if state.get("is_relevant") is False and state.get("rewrite_count", 0) >= 1:
@@ -508,7 +594,7 @@ def generate_answer_node(state: RAGState) -> dict:
                     else "I don't know the answer."
                 )
             else:
-                context = "\n\n---\n\n".join(doc.page_content for doc in docs)
+                context = wrap_documents(docs)
                 scope = ""
                 if selected:
                     # Without this the model happily answers from prior turns or
@@ -525,13 +611,20 @@ def generate_answer_node(state: RAGState) -> dict:
                     f"Question: {query}"
                 )
                 memory_block = _memory_block(state)
-                system = f"{ANSWER_STYLE}\n\n{memory_block}" if memory_block else ANSWER_STYLE
+                system = f"{ANSWER_STYLE}\n\n{UNTRUSTED_CONTENT_RULE}"
+                if memory_block:
+                    system = f"{system}\n\n{memory_block}"
+                # Last, so it is the final instruction and beats the
+                # formatting defaults and any <skills> structure above it.
+                if _has_answer_preference(state):
+                    system = f"{system}\n\n{ANSWER_PREFERENCE_RULE}"
                 answer = llm.invoke(
                     [
                         {"role": "system", "content": system},
                         {"role": "user", "content": prompt},
                     ]
                 ).content
+                cited_titles = [d.metadata.get("title") or "Untitled" for d in docs]
 
     elif route == "verify_claim":
         verdict = state.get("claim_verdict", "")
@@ -561,13 +654,61 @@ def generate_answer_node(state: RAGState) -> dict:
 
     else:  # direct_answer
         prompt = f"Answer from your knowledge.\n\nQuestion: {query}"
-        messages = [{"role": "user", "content": prompt}]
+        # The same shape as retrieve; no citation rules, as there are no documents.
+        system = ANSWER_FORMAT
         memory_block = _memory_block(state)
         if memory_block:
-            messages.insert(0, {"role": "system", "content": memory_block})
-        answer = llm.invoke(messages).content
+            system = f"{system}\n\n{memory_block}"
+            # The preference rule last, as on the retrieve route.
+            if _has_answer_preference(state):
+                system = f"{system}\n\n{ANSWER_PREFERENCE_RULE}"
+        answer = llm.invoke([
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]).content
 
-    return {"answer": answer, "messages": [AIMessage(content=answer)]}
+    if cited_titles is not None:
+        answer = check_citations(answer, cited_titles)
+    answer = redact(answer)
+    return {
+        "answer": answer,
+        "messages": [AIMessage(content=answer)],
+        "memory_debug": _with_length_check(state, answer),
+    }
+
+
+def _latest_user_message(state: RAGState) -> str:
+    """The user's own words this turn: original_query, set by the router at
+    the start of every turn. state["query"] and the last HumanMessage may be
+    a rewritten query. The fallback is only for nodes run outside the graph."""
+    if state.get("original_query") is not None:
+        return state["original_query"]
+    for message in reversed(state.get("messages") or []):
+        if isinstance(message, HumanMessage):
+            return message.content if isinstance(message.content, str) else ""
+    return state.get("query") or ""
+
+
+def _with_length_check(state: RAGState, answer: str) -> dict:
+    """memory_debug plus which length applied, why, and whether the answer
+    kept to it (shown in Graph state). Observes only; the answer is final."""
+    debug = dict(state.get("memory_debug") or {})
+    mode, source, match = decide_length_mode(_latest_user_message(state), debug.get("answer_preference"))
+    check = check_length_limits(answer, mode)
+    debug.update(
+        length_mode=mode,
+        length_source=source,
+        length_match=match,
+        format_ok=check["ok"],
+        format_reasons=check["reasons"],
+        sections=check["sections"],
+        bullets_per_section=check["bullets_per_section"],
+        total_bullets=check["total_bullets"],
+        word_count=check["word_count"],
+        has_takeaway=check["has_takeaway"],
+        duplicate_items=check["duplicate_items"],
+    )
+    return debug
 
 
 # ── Graph ─────────────────────────────────────────────────────────────────────

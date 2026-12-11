@@ -9,15 +9,14 @@ keywords: [survey, literature review, related work, state of the art, overview o
 - Mark clearly which statements come from the provided papers and which are
   general background.
 
-Structure (only when the user has no stored answer-length preference):
-- Open with a two-sentence framing: the problem area and why it matters.
-- Group the work into three to five themes or method families with `###`
-  headings; do not list papers one by one in arbitrary order.
-- Within each theme, order work chronologically or from foundational to
-  recent, and say in one line what each contribution added.
-- Note open problems and disagreements at the end of each theme or in a final
-  "Open questions" section.
-- If the user has stated research interests or a current project, add a short
-  "Relevance to your work" section connecting the themes to it.
-- Finish with a reading order: two to five items, most foundational first.
-- Keep it scannable: short paragraphs, bullets over long prose.
+Structure (DEFAULT length; skip it entirely for SHORT, a flat list with no
+headings; for DETAILED, expand it to 4-6 sections):
+- Open with one sentence framing the problem area and why it matters.
+- Group the work into 2-3 themes or method families, each a `###` heading;
+  do not list papers one by one in arbitrary order.
+- Within a theme, at most 4 bullets, foundational to recent: one per paper as
+  *Title* - one line on what it added. List each paper in one theme only.
+- Open problems, or how a theme relates to the user's known interests, take
+  one of those 4 bullets, not an extra section.
+- Finish with one line giving the reading order by title ("Start with *A*,
+  then *B*"), not a second list of the same papers.

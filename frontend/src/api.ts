@@ -52,6 +52,17 @@ async function errorMessage(res: Response): Promise<string> {
   return raw || `Request failed: ${res.status}`;
 }
 
+/** A 429 from the rate limiter; its message is already friendly and says when to retry. */
+export class RateLimitError extends Error {}
+
+async function requestError(res: Response): Promise<Error> {
+  const message = await errorMessage(res);
+  if (res.status !== 429) return new Error(message);
+  const retry = res.headers.get("Retry-After");
+  const hint = retry && !/try again/i.test(message) ? ` Try again in ${retry} s.` : "";
+  return new RateLimitError(`You're sending requests too quickly. ${message}${hint}`);
+}
+
 async function handleUnauthorized(res: Response): Promise<void> {
   if (res.status !== 401) return;
   setToken(null);
@@ -61,7 +72,7 @@ async function handleUnauthorized(res: Response): Promise<void> {
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
     await handleUnauthorized(res);
-    throw new Error(await errorMessage(res));
+    throw await requestError(res);
   }
   return res.json() as Promise<T>;
 }
@@ -182,7 +193,7 @@ async function* streamSSE(resPromise: Promise<Response>): AsyncGenerator<ChatStr
   const res = await resPromise;
   if (!res.ok || !res.body) {
     await handleUnauthorized(res);
-    throw new Error(await errorMessage(res));
+    throw await requestError(res);
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();

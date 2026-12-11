@@ -58,11 +58,14 @@ export interface DocResult {
   name: string;
   status: "ok" | "error";
   error?: string;
+  /** e.g. "contains text that looks like instructions to an AI"; the document was still added. */
+  warnings?: string[];
 }
 
 export type ChatStreamEvent =
   | { type: "token"; content: string }
   | { type: "stage"; node: string; label: string }
+  | { type: "blocked"; message: string }
   | {
       type: "done";
       answer?: string;

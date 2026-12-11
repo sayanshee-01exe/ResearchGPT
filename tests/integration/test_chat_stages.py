@@ -97,4 +97,6 @@ def test_tokens_still_stream_and_only_from_generate_answer(env):
 def test_done_event_still_closes_the_stream(env):
     done = [e for e in events(env) if e["type"] == "done"]
     assert len(done) == 1
-    assert done[0]["answer"] == "Because "
+    # The final answer comes from the graph state, which has been through the
+    # citation check and redaction, not from the raw streamed tokens.
+    assert done[0]["answer"] == "Because reasons."

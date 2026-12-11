@@ -1,5 +1,6 @@
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { remarkCitations, safeUrl } from "../markdown";
 import type { ChatMessage } from "../types";
 import GraphStateViewer from "./GraphStateViewer";
 import { TerminalIcon } from "./icons";
@@ -38,7 +39,12 @@ export default function MessageBubble({ message }: { message: ChatMessage }) {
           {message.content ? (
             <span className={message.pending ? "cursor-blink" : ""}>
               <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
+                remarkPlugins={[remarkGfm, remarkCitations]}
+                // LLM05: model output is untrusted. No raw HTML, no images
+                // (nothing remote is fetched), only http/https/mailto links.
+                skipHtml
+                disallowedElements={["img"]}
+                urlTransform={safeUrl}
                 components={{
                   // Wide tables scroll inside the bubble rather than stretching it.
                   table: ({ children, ...props }) => (
@@ -46,11 +52,14 @@ export default function MessageBubble({ message }: { message: ChatMessage }) {
                       <table {...props}>{children}</table>
                     </div>
                   ),
-                  a: ({ children, ...props }) => (
-                    <a {...props} target="_blank" rel="noreferrer noopener">
-                      {children}
-                    </a>
-                  ),
+                  a: ({ children, href, title }) =>
+                    href ? (
+                      <a href={href} title={title} target="_blank" rel="noopener noreferrer">
+                        {children}
+                      </a>
+                    ) : (
+                      <span>{children}</span>
+                    ),
                 }}
               >
                 {message.content}

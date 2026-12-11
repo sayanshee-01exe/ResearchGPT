@@ -7,17 +7,28 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, field_validator
 
-from backend import memory, users
+from backend import guardrails, memory, users
 from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
 from backend.btw_handler import handle_btw
+from backend.guardrails.input_guard import Decision, blocked_message, check_input
+from backend.guardrails import ratelimit
+from backend.guardrails.output import StreamRedactor, redact
+from backend.guardrails.untrusted import scan_chunks
+from backend.guardrails.uploads import (
+    UploadRejected,
+    check_chunk_budget,
+    max_file_bytes,
+    max_request_bytes,
+    validate,
+)
 from backend.memory import store as memory_store
 from backend.memory.consolidate import (
     forget_fact,
@@ -28,7 +39,7 @@ from backend.memory.consolidate import (
 )
 from backend.paper_loader import load_arxiv, load_document, load_webpage
 from backend.rag_graph import build_graph
-from backend.vector_store import add_paper, delete_session_vectors, list_papers
+from backend.vector_store import add_paper, count_chunks, delete_session_vectors, list_papers
 
 app = FastAPI(title="ResearchGPT API")
 logger = logging.getLogger(__name__)
@@ -40,6 +51,22 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def limit_upload_size(request: Request, call_next):
+    """Refuse an oversized upload before its body is parsed and spooled to
+    disk. Only works when the client sends Content-Length; a reverse proxy
+    limit is the real backstop."""
+    if request.method == "POST" and request.url.path.endswith("/documents/files"):
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > max_request_bytes():
+            return JSONResponse(
+                status_code=413,
+                content={"detail": f"Upload too large: at most {guardrails.UPLOAD_MAX_FILES} files "
+                                   f"of {guardrails.UPLOAD_MAX_MB:g} MB each"},
+            )
+    return await call_next(request)
+
 
 SESSIONS_FILE = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
 _sessions_lock = threading.Lock()
@@ -117,6 +144,25 @@ def _sse(event: dict) -> str:
     return f"data: {json.dumps(event)}\n\n"
 
 
+def _guard(decision: Decision, user_id: str, endpoint: str) -> dict:
+    """Debug info for a guarded message, and a log line that never contains
+    the message itself."""
+    debug = {"action": decision.action, "reasons": decision.reasons}
+    if decision.action != "allow":
+        logger.warning(
+            "guard: %s %s message from user %s (%d chars): %s",
+            decision.action, endpoint, user_id, len(decision.text), ", ".join(decision.reasons),
+        )
+    return debug
+
+
+def _blocked_stream(decision: Decision, guard_debug: dict, **done_fields):
+    """A blocked message gets one "blocked" event and the usual "done"."""
+    message = blocked_message(decision)
+    yield _sse({"type": "blocked", "message": message})
+    yield _sse({"type": "done", "answer": message, "graph_state": {"guard": guard_debug}, **done_fields})
+
+
 # ── Schemas ──────────────────────────────────────────────────────────────────
 
 class ChatRequest(BaseModel):
@@ -192,6 +238,79 @@ def get_current_user(authorization: str | None = Header(default=None)) -> dict:
         # Validly signed token for a user that no longer exists.
         raise _unauthorized("Invalid or expired token")
     return users.public_view(user)
+
+
+# ── Rate limits ──────────────────────────────────────────────────────────────
+# Per process: see backend/guardrails/ratelimit.py before adding workers.
+
+def _too_many(wait_s: float, detail: str) -> HTTPException:
+    retry = ratelimit.retry_after_header(wait_s)
+    return HTTPException(
+        status_code=429,
+        detail=f"{detail} Try again in {retry} s.",
+        headers={"Retry-After": retry},
+    )
+
+
+class ChatSlot:
+    """One of the user's concurrent chat streams; release() is idempotent."""
+
+    def __init__(self, user_id: str, lease: str):
+        self.user_id, self.lease, self.released = user_id, lease, False
+
+    def release(self) -> None:
+        if not self.released:
+            self.released = True
+            ratelimit.chat_slots.release(self.user_id, self.lease)
+
+
+def chat_rate_limit(user: dict = Depends(get_current_user)) -> ChatSlot:
+    """Chat and /btw: a concurrent-stream slot, then the per-minute window.
+    A refused request does not count against the window."""
+    user_id = user["id"]
+    lease, wait = ratelimit.chat_slots.acquire(
+        user_id, guardrails.RATE_CHAT_CONCURRENT, guardrails.RATE_CHAT_LEASE_S
+    )
+    if lease is None:
+        raise _too_many(
+            wait, f"At most {guardrails.RATE_CHAT_CONCURRENT} answers can stream at once."
+        )
+    wait = ratelimit.chat_window.hit(user_id, guardrails.RATE_CHAT_PER_MIN, 60)
+    if wait is not None:
+        ratelimit.chat_slots.release(user_id, lease)
+        raise _too_many(wait, f"At most {guardrails.RATE_CHAT_PER_MIN} messages per minute.")
+    return ChatSlot(user_id, lease)
+
+
+def ingest_rate_limit(user: dict = Depends(get_current_user)) -> None:
+    """Files, URLs and arXiv share one hourly window."""
+    wait = ratelimit.ingest_window.hit(user["id"], guardrails.RATE_INGEST_PER_HOUR, 3600)
+    if wait is not None:
+        raise _too_many(
+            wait, f"At most {guardrails.RATE_INGEST_PER_HOUR} document loads per hour."
+        )
+
+
+def _holding_slot(slot: ChatSlot, make_response) -> StreamingResponse:
+    """Build a streaming response that gives the slot back when its stream
+    ends, fails or the client disconnects, or at once if building it fails.
+    A stream that never starts is covered by the slot's lease expiry."""
+    try:
+        response = make_response()
+    except BaseException:
+        slot.release()
+        raise
+    body = response.body_iterator
+
+    async def released_at_end():
+        try:
+            async for chunk in body:
+                yield chunk
+        finally:
+            slot.release()
+
+    response.body_iterator = released_at_end()
+    return response
 
 
 @app.post("/api/auth/signup", status_code=201)
@@ -344,14 +463,32 @@ STAGE_LABELS = {
 }
 
 @app.post("/api/sessions/{session_id}/chat")
-def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_user)):
+def chat(
+    session_id: str,
+    req: ChatRequest,
+    user: dict = Depends(get_current_user),
+    slot: ChatSlot = Depends(chat_rate_limit),
+):
+    return _holding_slot(slot, lambda: _chat_response(session_id, req, user))
+
+
+def _chat_response(session_id: str, req: ChatRequest, user: dict) -> StreamingResponse:
     is_first_message = not _require_owned_session(session_id, user).get("is_named")
+    decision = check_input(req.message)
+    guard_debug = _guard(decision, user["id"], "chat")
+    if decision.blocked:
+        # Never reaches the graph, the session-naming model or memory.
+        return StreamingResponse(
+            _blocked_stream(decision, guard_debug, session_name=None),
+            media_type="text/event-stream",
+        )
+    message = decision.text
 
     def event_stream():
         input_state = {
-            "messages": [HumanMessage(content=req.message)],
+            "messages": [HumanMessage(content=message)],
             "session_id": session_id,
-            "query": req.message,
+            "query": message,
             "route": None,
             "retrieved_docs": [],
             "retrieval_attempts": 0,
@@ -369,10 +506,14 @@ def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_use
             "memory_context": "",
             "memory_debug": {},
             "memory_hint": "",
+            # Reset every turn, like the memory fields.
+            "guard_flagged": decision.flagged,
+            "guard_debug": guard_debug if decision.flagged else {},
         }
         config = {"configurable": {"thread_id": session_id}}
 
-        response_text = ""
+        response_text = ""  # raw model text, for de-duplicating the stream
+        redactor = StreamRedactor()
         # A retrieve-and-verify turn runs several nodes back to back, each its
         # own LLM call, so nothing streams for 10s or more. "debug" reports a
         # task *before* it runs, which is what lets the UI show live progress
@@ -407,26 +548,35 @@ def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_use
             if not new_text:
                 continue
             response_text += new_text
-            yield _sse({"type": "token", "content": new_text})
+            safe = redactor.feed(new_text)
+            if safe:
+                yield _sse({"type": "token", "content": safe})
+        tail = redactor.flush()
+        if tail:
+            yield _sse({"type": "token", "content": tail})
 
         final_values = graph.get_state(config).values
-        if not response_text:
-            response_text = final_values.get("answer") or "No response generated."
+        # The node's answer has been through the citation check and redaction;
+        # the streamed text has not had the citation check. Prefer the former.
+        response_text = redact(final_values.get("answer") or response_text or "No response generated.")
 
         state_snapshot = _serialize_state(final_values)
+        if "answer" in state_snapshot:
+            state_snapshot["answer"] = response_text  # the filtered answer, as sent
 
         # Feed the write path. Logging is a single insert; consolidation (and
         # even deciding whether it is due) happens on a background thread.
-        if memory.MEMORY_ENABLED and user.get("id"):
+        # Flagged turns are kept out: they could plant instructions in memory.
+        if memory.MEMORY_ENABLED and user.get("id") and not decision.flagged:
             try:
-                log_turn(user["id"], session_id, req.message, response_text, final_values.get("route"))
+                log_turn(user["id"], session_id, message, response_text, final_values.get("route"))
                 maybe_consolidate(user["id"])
             except Exception:
                 logger.exception("could not log turn for long-term memory")
 
         session_name = None
         if is_first_message:
-            session_name = generate_session_name(req.message)
+            session_name = generate_session_name(message)
             with _sessions_lock:
                 sessions_meta = load_sessions()
                 sessions_meta[session_id]["name"] = session_name
@@ -446,9 +596,22 @@ def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_use
 # ── /btw side channel (streaming) ───────────────────────────────────────────
 
 @app.post("/api/btw")
-def btw(req: BtwRequest, user: dict = Depends(get_current_user)):
+def btw(
+    req: BtwRequest,
+    user: dict = Depends(get_current_user),
+    slot: ChatSlot = Depends(chat_rate_limit),
+):
+    return _holding_slot(slot, lambda: _btw_response(req, user))
+
+
+def _btw_response(req: BtwRequest, user: dict) -> StreamingResponse:
+    decision = check_input(req.message)
+    guard_debug = _guard(decision, user["id"], "btw")
+    if decision.blocked:
+        return StreamingResponse(_blocked_stream(decision, guard_debug), media_type="text/event-stream")
+
     def event_stream():
-        query = req.message.strip()
+        query = decision.text.strip()
         if not query:
             yield _sse({"type": "token", "content": "Please add a question after `/btw`."})
             yield _sse({"type": "done"})
@@ -462,6 +625,20 @@ def btw(req: BtwRequest, user: dict = Depends(get_current_user)):
 
 # ── Documents ────────────────────────────────────────────────────────────────
 
+def _ingest(docs: list, session_id: str, name: str) -> list[str]:
+    """Index a loaded document, within the session's chunk budget. Chunks
+    that look like instructions to an AI are marked suspicious and reported,
+    never dropped."""
+    check_chunk_budget(count_chunks(session_id), len(docs))
+    warnings = scan_chunks(docs, name)
+    add_paper(docs, session_id)
+    return warnings
+
+
+def _rejected(name: str, e: UploadRejected) -> dict:
+    return {"name": name, "status": "error", "error": str(e), "code": e.code}
+
+
 @app.get("/api/sessions/{session_id}/documents")
 def get_documents(session_id: str, user: dict = Depends(get_current_user)):
     _require_owned_session(session_id, user)
@@ -472,26 +649,36 @@ def get_documents(session_id: str, user: dict = Depends(get_current_user)):
 
 
 @app.post("/api/sessions/{session_id}/documents/files")
-async def upload_files(
+def upload_files(
     session_id: str,
     files: list[UploadFile] = File(...),
     user: dict = Depends(get_current_user),
+    _rate: None = Depends(ingest_rate_limit),
 ):
+    # A plain def, so FastAPI runs it in its threadpool: parsing, embedding
+    # and Qdrant writes block, and on the event loop they froze every user.
     _require_owned_session(session_id, user)
     results = []
-    for f in files:
+    for index, f in enumerate(files):
         tmp_path = None
         try:
-            suffix = Path(f.filename).suffix
-            content = await f.read()
+            if index >= guardrails.UPLOAD_MAX_FILES:
+                raise UploadRejected(
+                    422, f"Too many files in one upload (at most {guardrails.UPLOAD_MAX_FILES})"
+                )
+            # One byte over the limit is enough to know it is too large.
+            content = f.file.read(max_file_bytes() + 1)
+            title, suffix = validate(f.filename, content)
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(content)
                 tmp_path = tmp.name
             docs = load_document(tmp_path)
             for doc in docs:
-                doc.metadata["title"] = Path(f.filename).stem
-            add_paper(docs, session_id)
-            results.append({"name": f.filename, "status": "ok"})
+                doc.metadata["title"] = title
+            warnings = _ingest(docs, session_id, f.filename)
+            results.append({"name": f.filename, "status": "ok", "warnings": warnings})
+        except UploadRejected as e:
+            results.append(_rejected(f.filename, e))
         except Exception as e:
             results.append({"name": f.filename, "status": "error", "error": str(e)})
         finally:
@@ -501,14 +688,21 @@ async def upload_files(
 
 
 @app.post("/api/sessions/{session_id}/documents/urls")
-def load_urls(session_id: str, req: UrlRequest, user: dict = Depends(get_current_user)):
+def load_urls(
+    session_id: str,
+    req: UrlRequest,
+    user: dict = Depends(get_current_user),
+    _rate: None = Depends(ingest_rate_limit),
+):
     _require_owned_session(session_id, user)
     results = []
     for url in req.urls:
         try:
             docs = load_webpage(url)
-            add_paper(docs, session_id)
-            results.append({"name": url, "status": "ok"})
+            warnings = _ingest(docs, session_id, url)
+            results.append({"name": url, "status": "ok", "warnings": warnings})
+        except UploadRejected as e:
+            results.append(_rejected(url, e))
         except Exception as e:
             results.append({"name": url, "status": "error", "error": str(e)})
     return results
@@ -516,14 +710,19 @@ def load_urls(session_id: str, req: UrlRequest, user: dict = Depends(get_current
 
 @app.post("/api/sessions/{session_id}/documents/arxiv")
 def load_arxiv_paper(
-    session_id: str, req: ArxivRequest, user: dict = Depends(get_current_user)
+    session_id: str,
+    req: ArxivRequest,
+    user: dict = Depends(get_current_user),
+    _rate: None = Depends(ingest_rate_limit),
 ):
     _require_owned_session(session_id, user)
     try:
         docs = load_arxiv(req.query.strip())
-        add_paper(docs, session_id)
         loaded_title = docs[0].metadata.get("title") if docs else req.query.strip()
-        return {"name": loaded_title, "status": "ok"}
+        warnings = _ingest(docs, session_id, loaded_title)
+        return {"name": loaded_title, "status": "ok", "warnings": warnings}
+    except UploadRejected as e:
+        raise HTTPException(status_code=e.code, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

@@ -4,7 +4,7 @@ description: Answer a question from the retrieved paper or web context.
 routes: [retrieve]
 keywords: []
 ---
-- Answer the question in the first one or two sentences, then support it.
+- Answer the question in the first sentence, then support it in bullets.
 - Ground every factual claim in the provided context. If the context does not
   cover a point, say so instead of filling the gap from general knowledge.
 - Name the paper a claim comes from (by title) when the context contains more
@@ -20,6 +20,7 @@ keywords: []
 - Match depth to the user's stated level and answer preference if known:
   skip basics for experts, define terms for newcomers.
 
-Structure (only when the user has no stored answer-length preference):
+Structure (DEFAULT length; skip it entirely for SHORT, a flat list with no
+headings; for DETAILED, expand it to 4-6 sections):
 - End with one concrete follow-up the user could ask or a section of the paper
   worth reading, only when it adds value.
