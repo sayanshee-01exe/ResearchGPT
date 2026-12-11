@@ -240,6 +240,17 @@ claim verification and `/btw`. At ingestion (file, URL, arXiv), chunks that matc
 injection patterns are kept but marked `suspicious=true` and logged, and the result for that
 document carries a `warnings` list, shown in the Documents panel.
 
+**Grounded answers.** On the retrieve route the model must cite sources as `[Source: Title]`.
+A deterministic post-check (no extra LLM call) compares each citation with the titles of the
+documents actually retrieved: an unknown one becomes `[Source: X (unverified)]` and a note is
+appended, and an answer that cites nothing gets a note that it is not backed by a cited source.
+Every answer, streamed or final, is also filtered: API-key and token patterns (`sk-…`,
+`tvly-…`, GitHub and AWS keys, JWTs, `Bearer …`), the exact values of `OPENAI_API_KEY`,
+`TAVILY_API_KEY`, `QDRANT_API_KEY` and `JWT_SECRET` (when at least 16 characters), and the
+`<user_memory>`/`<skills>` markers are replaced with `[redacted]`. Streamed tokens are held
+back up to the next whitespace (at most 256 characters) so a secret split across chunks is
+still caught; the `done` event carries the checked final answer.
+
 ---
 
 ## Architecture

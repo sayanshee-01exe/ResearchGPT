@@ -375,8 +375,10 @@ def test_memory_goes_into_system_message_not_history(monkeypatch, route):
     assert system["role"] == "system" and block in system["content"]
     assert rag_graph.MEMORY_INSTRUCTION in system["content"]
     assert all(block not in m["content"] for m in llm.messages[1:])
-    # Only the answer is appended to the persisted history.
-    assert [m.content for m in result["messages"]] == ["answer"]
+    # Only the answer is appended to the persisted history. (On the retrieve
+    # route it also carries the post-check's note about missing citations.)
+    assert [m.content for m in result["messages"]] == [result["answer"]]
+    assert result["answer"].startswith("answer") and block not in result["answer"]
 
 
 @pytest.mark.parametrize("route", ["retrieve", "direct_answer"])

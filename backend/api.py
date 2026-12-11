@@ -19,6 +19,7 @@ from backend import memory, users
 from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
 from backend.btw_handler import handle_btw
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
+from backend.guardrails.output import StreamRedactor, redact
 from backend.guardrails.untrusted import scan_chunks
 from backend.memory import store as memory_store
 from backend.memory.consolidate import (
@@ -405,7 +406,8 @@ def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_use
         }
         config = {"configurable": {"thread_id": session_id}}
 
-        response_text = ""
+        response_text = ""  # raw model text, for de-duplicating the stream
+        redactor = StreamRedactor()
         # A retrieve-and-verify turn runs several nodes back to back, each its
         # own LLM call, so nothing streams for 10s or more. "debug" reports a
         # task *before* it runs, which is what lets the UI show live progress
@@ -440,13 +442,21 @@ def chat(session_id: str, req: ChatRequest, user: dict = Depends(get_current_use
             if not new_text:
                 continue
             response_text += new_text
-            yield _sse({"type": "token", "content": new_text})
+            safe = redactor.feed(new_text)
+            if safe:
+                yield _sse({"type": "token", "content": safe})
+        tail = redactor.flush()
+        if tail:
+            yield _sse({"type": "token", "content": tail})
 
         final_values = graph.get_state(config).values
-        if not response_text:
-            response_text = final_values.get("answer") or "No response generated."
+        # The node's answer has been through the citation check and redaction;
+        # the streamed text has not had the citation check. Prefer the former.
+        response_text = redact(final_values.get("answer") or response_text or "No response generated.")
 
         state_snapshot = _serialize_state(final_values)
+        if "answer" in state_snapshot:
+            state_snapshot["answer"] = response_text  # the filtered answer, as sent
 
         # Feed the write path. Logging is a single insert; consolidation (and
         # even deciding whether it is due) happens on a background thread.

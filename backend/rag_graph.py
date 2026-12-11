@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from tavily import TavilyClient
 
 from backend import memory
+from backend.guardrails.output import check_citations, redact
 from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE, wrap, wrap_documents
 from backend.memory.retrieve import recall
 from backend.models import ClaimVerificationResult, RelevancyDecision, RouterDecision
@@ -478,13 +479,19 @@ ANSWER_STYLE = (
     "overlapping passages — merge them into a single statement instead of "
     "repeating them.\n"
     "- Do not restate the question or pad with filler.\n"
-    "- If the context does not answer the question, say so in one sentence."
+    "- If the context does not answer the question, say so in one sentence.\n\n"
+    "Citations:\n"
+    "- Cite the document each claim comes from as [Source: Title], with the title exactly "
+    "as it appears in that document's title attribute, one source per bracket.\n"
+    "- Cite only documents you were given; never invent or paraphrase a title."
 )
 
 
 def generate_answer_node(state: RAGState) -> dict:
     route = state.get("route")
     query = state["query"]
+    # Titles the answer may cite; set only when the model answered from docs.
+    cited_titles: list[str] | None = None
 
     if route == "retrieve":
         if state.get("is_relevant") is False and state.get("rewrite_count", 0) >= 1:
@@ -531,6 +538,7 @@ def generate_answer_node(state: RAGState) -> dict:
                         {"role": "user", "content": prompt},
                     ]
                 ).content
+                cited_titles = [d.metadata.get("title") or "Untitled" for d in docs]
 
     elif route == "verify_claim":
         verdict = state.get("claim_verdict", "")
@@ -566,6 +574,9 @@ def generate_answer_node(state: RAGState) -> dict:
             messages.insert(0, {"role": "system", "content": memory_block})
         answer = llm.invoke(messages).content
 
+    if cited_titles is not None:
+        answer = check_citations(answer, cited_titles)
+    answer = redact(answer)
     return {"answer": answer, "messages": [AIMessage(content=answer)]}
 
 
