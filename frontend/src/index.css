@@ -249,6 +249,32 @@ body {
   opacity: 0.85;
 }
 
+/* [Source: Title] citations, rendered as small muted chips (see markdown.ts).
+   The full title is in the chip's tooltip. */
+.prose-chat cite.source-chip {
+  display: inline-block;
+  max-width: 16em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+  margin: 0 0.15em;
+  padding: 0.05em 0.6em;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-sunken);
+  color: var(--text-faint);
+  font-size: 0.75em;
+  font-style: normal;
+  line-height: 1.6;
+  cursor: default;
+}
+
+.prose-chat cite.source-chip-unverified {
+  border-style: dashed;
+  color: var(--warning, #b45309);
+}
+
 /* ── Code ── */
 
 .prose-chat code {
