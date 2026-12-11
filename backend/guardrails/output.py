@@ -13,6 +13,8 @@ import html
 import os
 import re
 
+from backend.guardrails.titles import clean_web_title
+
 # ── Citations ────────────────────────────────────────────────────────────────
 
 CITATION_RE = re.compile(r"\[Source:\s*([^\]\n]+?)\s*\]")
@@ -24,27 +26,60 @@ UNVERIFIED_NOTE = (
 UNCITED_NOTE = "_Note: this answer is not backed by a cited source from the retrieved documents._"
 
 
+# A cited title may be a prefix of a retrieved one only when it is at least
+# this long and fits exactly one retrieved title.
+MIN_PREFIX_CHARS = 25
+_DASHES = re.compile(r"[\u2010-\u2015\u2212-]")
+
+
 def _norm_title(title: str) -> str:
-    # Titles reach the model escaped inside an attribute, and it may echo
-    # either form; case and spacing differences are not a different paper.
-    return " ".join(html.unescape(title).casefold().split())
+    """Case, spacing, dash style and punctuation (including a trailing "...")
+    do not make a different paper. Titles reach the model escaped inside an
+    attribute, and it may echo either form."""
+    text = _DASHES.sub(" ", html.unescape(title).casefold())
+    return " ".join(re.sub(r"[^\w\s]", " ", text).split())
+
+
+class _KnownTitles:
+    """The retrieved titles, each in its raw and site-stripped form."""
+
+    def __init__(self, titles: list[str]):
+        forms: dict[str, set[str]] = {}
+        for title in titles:
+            if title:
+                forms.setdefault(_norm_title(title), set()).add(_norm_title(clean_web_title(title)))
+        # One entry per distinct paper: many chunks of one paper are one title.
+        self.forms = [({raw} | cleaned) - {""} for raw, cleaned in forms.items()]
+        self.exact = set().union(*self.forms) if self.forms else set()
+
+    def verify(self, cited: str) -> bool:
+        name = _norm_title(cited)
+        if not name:
+            return False
+        if name in self.exact:
+            return True
+        if len(name) < MIN_PREFIX_CHARS:
+            return False
+        # Whole words only, and never ambiguous.
+        hits = sum(1 for forms in self.forms if any(f.startswith(name + " ") for f in forms))
+        return hits == 1
 
 
 def check_citations(answer: str, titles: list[str]) -> str:
-    known = {_norm_title(t) for t in titles if t}
+    known = _KnownTitles(titles)
     unverified = 0
     cited = False
 
     def check(match: re.Match) -> str:
         nonlocal unverified, cited
         cited = True
-        if _norm_title(match.group(1)) in known:
+        if known.verify(match.group(1)):
             return match.group(0)
         # Unescape before splitting: "&amp;" must not split a title.
         parts = [p.strip() for p in html.unescape(match.group(1)).split(";") if p.strip()]
         out = []
         for part in parts:
-            if part.endswith(UNVERIFIED) or _norm_title(part) in known:
+            if part.endswith(UNVERIFIED) or known.verify(part):
                 out.append(part)
             else:
                 unverified += 1
