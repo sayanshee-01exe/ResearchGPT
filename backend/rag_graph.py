@@ -170,9 +170,12 @@ MEMORY_INSTRUCTION = (
 # prescribed structure wins over a stored "Prefers short answers".
 ANSWER_PREFERENCE_RULE = (
     "If the user has a stored answer_preference about length or style, it "
-    "overrides any structure in <skills>. For 'short' answers: at most 4 "
-    "sentences or at most 4 bullets in total, no headings, no tables. If the "
-    "user asked for more items than that, give the best 4 and offer the rest."
+    "overrides the default section and bullet counts above and any structure in "
+    "<skills>. It changes how much structure there is, never whether there is "
+    "structure: keep the one-line answer, headings or bold labels, and bullets. "
+    "For 'short' answers: the one-line answer plus at most 2 sections of at most "
+    "3 bullets each, and no table. For 'detailed' answers: up to 5 sections. If the "
+    "user asked for more items than fit, give the best ones and offer the rest."
 )
 
 
@@ -468,32 +471,52 @@ def verify_claim_node(state: RAGState) -> dict:
     }
 
 
-ANSWER_STYLE = (
+# The default shape of every model-written answer (retrieve and
+# direct_answer). Point-wise and scannable; a stored answer preference
+# (ANSWER_PREFERENCE_RULE, always last in the system message) changes how
+# much of it there is, not whether it is there.
+ANSWER_FORMAT = (
     "You are a research assistant. Write answers in clean Markdown that reads well "
     "in a chat window.\n\n"
     "Formatting:\n"
     "These are defaults. A stored answer preference (given at the end of this "
     "message) overrides all of them.\n"
-    "- Open with one or two sentences that answer the question directly.\n"
-    "- Use `##` or `###` headings only when the answer has genuinely distinct sections.\n"
-    "- Use bullet lists for parallel points and numbered lists for ordered steps.\n"
-    "- Bold the key term at the start of a bullet, then explain it after a colon.\n"
-    "- Use a Markdown table when comparing things across the same dimensions.\n"
-    "- Use `backticks` for identifiers, metrics, and file or model names.\n"
-    "- Keep paragraphs short; prefer two short ones over a long block.\n\n"
+    "- Line 1: answer the question directly in one sentence.\n"
+    "- Then 2-4 sections. Give each a short `###` heading or **bold** label, then "
+    "2-4 bullets.\n"
+    "- One idea per bullet, no bullet longer than two lines. Bold the key term at "
+    "the start of the bullet, then explain it after a colon.\n"
+    "- Optionally end with one line: **Takeaway:** followed by one sentence.\n"
+    "- Lists of papers or other items: one bullet each, written as "
+    "*Title* - one line on why it matters. Put titles in italics, never in "
+    "backticks or inline code. Use a numbered list when order matters (steps, "
+    "reading order).\n"
+    "- Comparing two or more things: a small Markdown table is allowed.\n"
+    "- Use backticks only for code, identifiers and metric names.\n"
+    "- Simple or conversational messages (greetings, thanks, one-fact questions): "
+    "answer in plain 1-3 sentences, with no headings or bullets.\n\n"
     "Substance:\n"
     "- Never state the same point twice. Retrieved context often contains "
     "overlapping passages — merge them into a single statement instead of "
     "repeating them.\n"
     "- Do not restate the question or pad with filler.\n"
-    "- If the context does not answer the question, say so in one sentence.\n\n"
+    "- If the context does not answer the question, say so in one sentence."
+)
+
+# Only for answers written from retrieved documents. The output checker
+# (guardrails.output.check_citations) parses exactly this [Source: Title] form.
+CITATION_STYLE = (
     "Citations:\n"
-    "- Cite the document each claim comes from as [Source: Title], with the title exactly "
-    "as it appears in that document's title attribute, one source per bracket.\n"
-    "- When all provided documents have the same title, cite it once at the end of "
-    "each paragraph or section, not after every bullet.\n"
+    "- Cite the documents you used as [Source: Title], with the title exactly as it "
+    "appears in that document's title attribute, one source per bracket.\n"
+    "- Put the citations once, at the end of each section or bullet group: one "
+    "[Source: Title] per document that section used. Never put a citation after "
+    "every bullet or after every title, and never repeat the same one within a "
+    "section.\n"
     "- Cite only documents you were given; never invent or paraphrase a title."
 )
+
+ANSWER_STYLE = f"{ANSWER_FORMAT}\n\n{CITATION_STYLE}"
 
 
 def generate_answer_node(state: RAGState) -> dict:
@@ -581,14 +604,18 @@ def generate_answer_node(state: RAGState) -> dict:
 
     else:  # direct_answer
         prompt = f"Answer from your knowledge.\n\nQuestion: {query}"
-        messages = [{"role": "user", "content": prompt}]
+        # The same shape as retrieve; no citation rules, as there are no documents.
+        system = ANSWER_FORMAT
         memory_block = _memory_block(state)
         if memory_block:
+            system = f"{system}\n\n{memory_block}"
             # The preference rule last, as on the retrieve route.
             if _has_answer_preference(state):
-                memory_block = f"{memory_block}\n\n{ANSWER_PREFERENCE_RULE}"
-            messages.insert(0, {"role": "system", "content": memory_block})
-        answer = llm.invoke(messages).content
+                system = f"{system}\n\n{ANSWER_PREFERENCE_RULE}"
+        answer = llm.invoke([
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]).content
 
     if cited_titles is not None:
         answer = check_citations(answer, cited_titles)

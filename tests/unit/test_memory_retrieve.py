@@ -361,7 +361,9 @@ def test_prompts_are_unchanged_without_memory(monkeypatch, route):
             "content": f"{rag_graph.ANSWER_STYLE}\n\n{rag_graph.UNTRUSTED_CONTENT_RULE}",
         }
     else:
-        assert [m["role"] for m in llm.messages] == ["user"]
+        # The answer format only; no citation rules without documents.
+        assert llm.messages[0] == {"role": "system", "content": rag_graph.ANSWER_FORMAT}
+        assert [m["role"] for m in llm.messages] == ["system", "user"]
 
 
 @pytest.mark.parametrize("route", ["retrieve", "direct_answer"])
@@ -400,10 +402,10 @@ def test_answer_preference_rule_only_when_preference_is_stored(
     assert "Works on robotics." in system
     if with_preference:
         assert rag_graph.ANSWER_PREFERENCE_RULE in system
+        # Short means fewer sections and bullets, not prose.
         assert (
-            "For 'short' answers: at most 4 sentences or at most 4 bullets in total, "
-            "no headings, no tables. If the user asked for more items than that, "
-            "give the best 4 and offer the rest."
+            "For 'short' answers: the one-line answer plus at most 2 sections of at most "
+            "3 bullets each, and no table. For 'detailed' answers: up to 5 sections."
         ) in system
         # An application rule, not memory data: outside the memory block, and
         # the last instruction on every route.
