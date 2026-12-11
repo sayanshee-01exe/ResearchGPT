@@ -4,7 +4,7 @@ description: Answer a question from the retrieved paper or web context.
 routes: [retrieve]
 keywords: []
 ---
-- Answer the question in the first one or two sentences, then support it.
+- Answer the question in the first sentence, then support it in bullets.
 - Ground every factual claim in the provided context. If the context does not
   cover a point, say so instead of filling the gap from general knowledge.
 - Name the paper a claim comes from (by title) when the context contains more
