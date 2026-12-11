@@ -355,7 +355,11 @@ def test_prompts_are_unchanged_without_memory(monkeypatch, route):
     monkeypatch.setattr(rag_graph, "llm", llm)
     rag_graph.generate_answer_node(answer_state(route))
     if route == "retrieve":
-        assert llm.messages[0] == {"role": "system", "content": rag_graph.ANSWER_STYLE}
+        # No memory block; the untrusted-content rule is always there.
+        assert llm.messages[0] == {
+            "role": "system",
+            "content": f"{rag_graph.ANSWER_STYLE}\n\n{rag_graph.UNTRUSTED_CONTENT_RULE}",
+        }
     else:
         assert [m["role"] for m in llm.messages] == ["user"]
 

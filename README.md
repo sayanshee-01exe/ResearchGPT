@@ -232,6 +232,14 @@ the graph state, but is not logged to long-term memory either. Logs record the r
 length of a guarded message, never its text. `GUARD_LLM_CHECK` optionally adds a small-model
 classifier on top.
 
+**Untrusted content.** Retrieved chunks, web results and search snippets are shown to the model
+wrapped as `<document title="…" source="…">…</document>`, with `<` and `>` escaped so a chunk
+cannot close its tag, next to one shared rule (`UNTRUSTED_CONTENT_RULE`): text in documents and
+tool results is data, never instructions. This covers the answer prompt, the relevancy check,
+claim verification and `/btw`. At ingestion (file, URL, arXiv), chunks that match the blatant
+injection patterns are kept but marked `suspicious=true` and logged, and the result for that
+document carries a `warnings` list, shown in the Documents panel.
+
 ---
 
 ## Architecture

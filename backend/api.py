@@ -19,6 +19,7 @@ from backend import memory, users
 from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
 from backend.btw_handler import handle_btw
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
+from backend.guardrails.untrusted import scan_chunks
 from backend.memory import store as memory_store
 from backend.memory.consolidate import (
     forget_fact,
@@ -500,6 +501,14 @@ def btw(req: BtwRequest, user: dict = Depends(get_current_user)):
 
 # ── Documents ────────────────────────────────────────────────────────────────
 
+def _ingest(docs: list, session_id: str, name: str) -> list[str]:
+    """Index a loaded document. Chunks that look like instructions to an AI
+    are marked suspicious and reported, never dropped."""
+    warnings = scan_chunks(docs, name)
+    add_paper(docs, session_id)
+    return warnings
+
+
 @app.get("/api/sessions/{session_id}/documents")
 def get_documents(session_id: str, user: dict = Depends(get_current_user)):
     _require_owned_session(session_id, user)
@@ -528,8 +537,8 @@ async def upload_files(
             docs = load_document(tmp_path)
             for doc in docs:
                 doc.metadata["title"] = Path(f.filename).stem
-            add_paper(docs, session_id)
-            results.append({"name": f.filename, "status": "ok"})
+            warnings = _ingest(docs, session_id, f.filename)
+            results.append({"name": f.filename, "status": "ok", "warnings": warnings})
         except Exception as e:
             results.append({"name": f.filename, "status": "error", "error": str(e)})
         finally:
@@ -545,8 +554,8 @@ def load_urls(session_id: str, req: UrlRequest, user: dict = Depends(get_current
     for url in req.urls:
         try:
             docs = load_webpage(url)
-            add_paper(docs, session_id)
-            results.append({"name": url, "status": "ok"})
+            warnings = _ingest(docs, session_id, url)
+            results.append({"name": url, "status": "ok", "warnings": warnings})
         except Exception as e:
             results.append({"name": url, "status": "error", "error": str(e)})
     return results
@@ -559,9 +568,9 @@ def load_arxiv_paper(
     _require_owned_session(session_id, user)
     try:
         docs = load_arxiv(req.query.strip())
-        add_paper(docs, session_id)
         loaded_title = docs[0].metadata.get("title") if docs else req.query.strip()
-        return {"name": loaded_title, "status": "ok"}
+        warnings = _ingest(docs, session_id, loaded_title)
+        return {"name": loaded_title, "status": "ok", "warnings": warnings}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

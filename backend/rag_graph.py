@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from tavily import TavilyClient
 
 from backend import memory
+from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE, wrap, wrap_documents
 from backend.memory.retrieve import recall
 from backend.models import ClaimVerificationResult, RelevancyDecision, RouterDecision
 from backend.vector_store import list_papers as vs_list_papers
@@ -368,15 +369,15 @@ def agent_node(state: RAGState) -> dict:
 def relevancy_check_node(state: RAGState) -> dict:
     query = state["query"]
     docs = state.get("retrieved_docs") or []
-    doc_snippets = "\n\n---\n\n".join(doc.page_content[:300] for doc in docs[:3])
-    if not doc_snippets:
+    if not docs:
         return {"is_relevant": False}
+    doc_snippets = wrap_documents(docs[:3], max_chars=300)
     prompt = (
         f"Question: {query}\n\nRetrieved chunks:\n{doc_snippets}\n\n"
         "Are these chunks relevant to answering the question?"
     )
     decision: RelevancyDecision = relevancy_llm.invoke([
-        {"role": "system", "content": RELEVANCY_CHECK_SYSTEM},
+        {"role": "system", "content": f"{RELEVANCY_CHECK_SYSTEM}\n\n{UNTRUSTED_CONTENT_RULE}"},
         {"role": "user", "content": prompt},
     ])
     return {"is_relevant": decision.is_relevant}
@@ -432,32 +433,25 @@ def verify_claim_node(state: RAGState) -> dict:
         max_results=5,
     ).get("results", [])
 
-    # Build context block
-    lines = ["=== General Web Search Results ==="]
-    for r in general_results:
-        lines.append(
-            f"Title: {r.get('title', '')}\n"
-            f"URL: {r['url']}\n"
-            f"Snippet: {r.get('content', '')[:300]}\n"
+    # Build context block. Titles, URLs and snippets all come from the web.
+    def results_block(results: list[dict]) -> str:
+        return "\n\n".join(
+            wrap(r.get("content", "")[:300], title=r.get("title", ""), source=r.get("url", ""))
+            for r in results
         )
 
-    lines.append("=== arXiv Paper Search Results ===")
-    for r in arxiv_results:
-        lines.append(
-            f"Title: {r.get('title', '')}\n"
-            f"URL: {r['url']}\n"
-            f"Snippet: {r.get('content', '')[:300]}\n"
-        )
-
-    context = "\n".join(lines)
+    context = (
+        f"=== General Web Search Results ===\n{results_block(general_results)}\n\n"
+        f"=== arXiv Paper Search Results ===\n{results_block(arxiv_results)}"
+    )
 
     prompt = (
-        f"{CLAIM_ANALYSIS_PROMPT}\n\n"
         f"Claim to verify:\n{claim}\n\n"
         f"Search Results:\n{context}"
     )
     result: ClaimVerificationResult = verification_llm.invoke([
-        {"role": "user", "content": prompt}
+        {"role": "system", "content": f"{CLAIM_ANALYSIS_PROMPT}\n\n{UNTRUSTED_CONTENT_RULE}"},
+        {"role": "user", "content": prompt},
     ])
 
     papers_dicts = [p.model_dump() for p in result.superseding_papers[:3]]
@@ -511,7 +505,7 @@ def generate_answer_node(state: RAGState) -> dict:
                     else "I don't know the answer."
                 )
             else:
-                context = "\n\n---\n\n".join(doc.page_content for doc in docs)
+                context = wrap_documents(docs)
                 scope = ""
                 if selected:
                     # Without this the model happily answers from prior turns or
@@ -528,7 +522,9 @@ def generate_answer_node(state: RAGState) -> dict:
                     f"Question: {query}"
                 )
                 memory_block = _memory_block(state)
-                system = f"{ANSWER_STYLE}\n\n{memory_block}" if memory_block else ANSWER_STYLE
+                system = f"{ANSWER_STYLE}\n\n{UNTRUSTED_CONTENT_RULE}"
+                if memory_block:
+                    system = f"{system}\n\n{memory_block}"
                 answer = llm.invoke(
                     [
                         {"role": "system", "content": system},
