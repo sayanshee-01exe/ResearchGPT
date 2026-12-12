@@ -433,7 +433,14 @@ def agent_node(state: RAGState) -> dict:
     messages = [{"role": "system", "content": system}] + history
     response = lm.invoke(messages)
     updates["messages"] = [response]
-    updates["memory_debug"] = {**(state.get("memory_debug") or {}), **history_debug}
+    # The agent's own window; history_tokens/dropped_turns are the answer step's.
+    updates["memory_debug"] = {
+        **(state.get("memory_debug") or {}),
+        "agent_history_tokens": history_debug["history_tokens"],
+        "agent_dropped_turns": history_debug["dropped_turns"],
+        "summary_status": history_debug["summary_status"],
+        "summary_error": history_debug["summary_error"],
+    }
     if getattr(response, "tool_calls", None):
         updates["retrieval_attempts"] = current_attempts + 1
     return updates
@@ -754,10 +761,13 @@ def prune_history_node(state: RAGState) -> dict:
     message and final answer (backend/context.py). Runs after the answer, so
     the agent has its tool messages for as long as the turn needs them."""
     debug = dict(state.get("memory_debug") or {})
-    # Shown in Graph state on every turn; 0 when no model got history
-    # (list_papers, verify_claim).
+    # Shown in Graph state on every turn; 0 when that step sent no history
+    # (the agent runs on retrieve only; list_papers and verify_claim call no
+    # answer model).
     for key, default in (
-        ("history_tokens", 0), ("dropped_turns", 0), ("summary_status", "none"), ("summary_error", None),
+        ("history_tokens", 0), ("dropped_turns", 0),
+        ("agent_history_tokens", 0), ("agent_dropped_turns", 0),
+        ("summary_status", "none"), ("summary_error", None),
     ):
         debug.setdefault(key, default)
     return {

@@ -522,3 +522,28 @@ def test_agent_resolves_the_first_one_when_the_summary_fails(wm, monkeypatch):
     assert count_tokens_approximately(first_call) <= 800
     older_turns = sum(isinstance(m, HumanMessage) for m in first_call) - 1
     assert 0 < older_turns < 5  # the newest turns that fit, not all of them
+
+
+def test_both_windows_are_reported_after_a_turn_that_does_not_fit(wm, small):
+    """history_* is the answer step's window, agent_history_* the agent's."""
+    for i in range(6):
+        values = wm.run(question(i))
+    debug = values["memory_debug"]
+    assert sum(isinstance(m, HumanMessage) for m in values["messages"]) == 6
+    assert 0 < debug["history_tokens"] <= ANSWER_BUDGET
+    assert 0 < debug["agent_history_tokens"] <= BUDGET
+    assert 0 < debug["dropped_turns"] <= 5 and 0 <= debug["agent_dropped_turns"] <= 5
+    # The agent's window is the larger one: it drops no more turns.
+    assert debug["agent_dropped_turns"] <= debug["dropped_turns"]
+    # Each number matches what that model was actually sent.
+    agent_last = wm.agent.inputs[-1][1:]
+    answer_last = history_part(wm.model.answer_inputs[-1], answer=True)
+    assert debug["agent_history_tokens"] == count_tokens_approximately(agent_last)
+    assert debug["history_tokens"] == count_tokens_approximately(answer_last)
+
+
+@pytest.mark.parametrize("message, route", [("explain attention", "direct_answer"),
+                                            ("which papers are loaded?", "list_papers")])
+def test_agent_window_is_zero_when_the_agent_does_not_run(wm, message, route):
+    debug = wm.run(message, route=route)["memory_debug"]
+    assert (debug["agent_history_tokens"], debug["agent_dropped_turns"]) == (0, 0)

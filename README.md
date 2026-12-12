@@ -225,14 +225,22 @@ summary into `conversation_summary`. That summary is stored in the checkpoint, n
 
   Long-term memory never enters the messages or the summary.
 
-**Where to see it.** In each turn's Graph state, `memory_debug` shows:
-- `history_tokens`: tokens of history sent on the last model call that got history;
-- `dropped_turns`: earlier turns not sent in full;
+**Where to see it.** In each turn's Graph state, `memory_debug` shows two windows. Each pair
+gives the tokens of history sent and the earlier turns not sent in full:
+- `history_tokens`, `dropped_turns`: the answer step (`HISTORY_ANSWER_MAX_TOKENS`).
+- `agent_history_tokens`, `agent_dropped_turns`: the search agent (`HISTORY_MAX_TOKENS`), on its
+  last call of the turn.
+
+A pair is `0` on turns where that step sends no history:
+- the agent runs only on the retrieve route;
+- verify_claim, "which papers do I have?" and the canned "nothing relevant found" reply call no
+  answer model.
+
+Two more fields cover the summary:
 - `summary_status`: `none`, `updated` or `failed`;
 - `summary_error`: why it failed (`timeout`, `error` or `empty`), otherwise `null`.
 
-Both numbers are `0` on turns where no model gets history (verify_claim, "which papers do I
-have?"). The current summary appears there as `conversation_summary`.
+The current summary appears there as `conversation_summary`.
 
 **Known limits.**
 - An old-style turn that was rewritten without any tool call keeps its rewritten query as a user
