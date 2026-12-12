@@ -2,7 +2,6 @@ import json
 import logging
 import os
 import tempfile
-import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import datetime
@@ -17,7 +16,7 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, field_validator
 
-from backend import guardrails, memory, users
+from backend import guardrails, memory, sessions_store, users
 from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
 from backend.btw_handler import handle_btw
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
@@ -80,30 +79,24 @@ async def limit_upload_size(request: Request, call_next):
 
 
 SESSIONS_FILE = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
-_sessions_lock = threading.Lock()
 _rename_llm = ChatOpenAI(model="gpt-5.4-mini")
 graph = build_graph(os.environ.get("PAPEER_CHECKPOINTS_FILE", "checkpoints.db"))
 
 
 # ── Session metadata persistence ────────────────────────────────────────────
 
-LEGACY_OWNER = "legacy"
+# backend/sessions_store.py: the maintenance command writes this file too, so
+# every read-modify-write takes its cross-process lock; saves are atomic, so a
+# plain read needs none.
+LEGACY_OWNER = sessions_store.LEGACY_OWNER
 
 
 def load_sessions() -> dict:
-    try:
-        sessions_meta = json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-    # Sessions created before auth existed have no owner. Tag them so they are
-    # never matched by a real user id rather than leaving the field absent.
-    for session in sessions_meta.values():
-        session.setdefault("user_id", LEGACY_OWNER)
-    return sessions_meta
+    return sessions_store.load(SESSIONS_FILE)
 
 
-def save_sessions(sessions_meta: dict) -> None:
-    SESSIONS_FILE.write_text(json.dumps(sessions_meta, indent=2), encoding="utf-8")
+def update_sessions(fn):
+    return sessions_store.update(SESSIONS_FILE, fn)
 
 
 def generate_session_name(first_message: str) -> str:
@@ -396,10 +389,9 @@ def me(user: dict = Depends(get_current_user)):
 
 def _require_owned_session(session_id: str, user: dict) -> dict:
     """Return the session if `user` owns it, else raise 404/403."""
-    with _sessions_lock:
-        sessions_meta = load_sessions()
-    session = sessions_meta.get(session_id)
-    if session is None:
+    session = load_sessions().get(session_id)
+    # A chat being deleted or expired (sessions_store.delete_chat) is gone.
+    if session is None or sessions_store.is_marked(session):
         raise HTTPException(status_code=404, detail="Session not found")
     if session.get("user_id") != user["id"]:
         raise HTTPException(status_code=403, detail="Not your session")
@@ -408,9 +400,10 @@ def _require_owned_session(session_id: str, user: dict) -> dict:
 
 @app.get("/api/sessions")
 def get_sessions(user: dict = Depends(get_current_user)):
-    with _sessions_lock:
-        sessions_meta = load_sessions()
-    owned = [s for s in sessions_meta.values() if s.get("user_id") == user["id"]]
+    owned = [
+        s for s in load_sessions().values()
+        if s.get("user_id") == user["id"] and not sessions_store.is_marked(s)
+    ]
     return sorted(owned, key=lambda s: s["created_at"], reverse=True)
 
 
@@ -424,10 +417,7 @@ def create_session(user: dict = Depends(get_current_user)):
         "is_named": False,
         "user_id": user["id"],
     }
-    with _sessions_lock:
-        sessions_meta = load_sessions()
-        sessions_meta[sid] = session
-        save_sessions(sessions_meta)
+    update_sessions(lambda sessions: sessions.__setitem__(sid, session))
     return session
 
 
@@ -441,48 +431,33 @@ def delete_session(session_id: str, user: dict = Depends(get_current_user)):
 
 
 def _delete_session(session_id: str, user: dict) -> dict:
-
-    # Drop the vectors first. If Qdrant refuses, keep the session so the user
-    # can retry — deleting the record first would orphan the collection with
-    # no way to reach it again.
+    """The papers first: if Qdrant refuses, the session is kept so the user
+    can retry (deleting the record first would orphan the collection). Then
+    the checkpoint (chat history, keyed by thread id) and the session's
+    episode, turn log and facts. The record is marked "deleting" meanwhile
+    (sessions_store.delete_chat), so the chat is gone to every other request,
+    and a crash midway is finished by the maintenance command."""
     try:
-        vectors_deleted = delete_session_vectors(session_id)
+        result = sessions_store.delete_chat(
+            session_id,
+            path=SESSIONS_FILE,
+            mark=sessions_store.DELETING,
+            delete_vectors=delete_session_vectors,
+            delete_checkpoint=graph.checkpointer.delete_thread,
+            forget_memory=lambda: forget_session(user["id"], session_id),
+        )
     except Exception as e:
         raise HTTPException(
             status_code=502,
             detail=f"Could not delete this thread's paper embeddings, so nothing was removed: {e}",
         )
-
-    # Chat history lives in the LangGraph checkpointer, keyed by thread id.
-    checkpoints_deleted = True
-    try:
-        graph.checkpointer.delete_thread(session_id)
-    except Exception:
-        # Orphaned checkpoint rows are harmless — the session id is a UUID and
-        # will never be reused — so this must not block the delete.
-        checkpoints_deleted = False
-
-    # The session's episode, turn log and the facts learned in it. Same rule
-    # as the checkpoint: a failure must not block deleting the thread — any
-    # leftover facts stay visible in the Memory view, where they can be
-    # deleted individually.
-    memory_deleted = True
-    try:
-        forget_session(user["id"], session_id)
-    except Exception:
-        logger.exception("memory cleanup failed for session %s", session_id)
-        memory_deleted = False
-
-    with _sessions_lock:
-        sessions_meta = load_sessions()
-        sessions_meta.pop(session_id, None)
-        save_sessions(sessions_meta)
-
+    if result["outcome"] != "deleted":
+        raise HTTPException(status_code=404, detail="Session not found")
     return {
         "id": session_id,
-        "vectors_deleted": vectors_deleted,
-        "checkpoints_deleted": checkpoints_deleted,
-        "memory_deleted": memory_deleted,
+        "vectors_deleted": result["vectors_deleted"],
+        "checkpoints_deleted": result["checkpoints_deleted"],
+        "memory_deleted": result["memory_deleted"],
     }
 
 
@@ -550,11 +525,35 @@ def chat(
     except BaseException:
         slot.release()
         raise
+    try:
+        # Recorded before the graph runs: expiry skips a chat whose
+        # last_active changed, and a chat already being deleted is gone, so
+        # its checkpoint is never written again.
+        if not sessions_store.touch(SESSIONS_FILE, session_id):
+            raise HTTPException(status_code=404, detail="Session not found")
+    except HTTPException:
+        thread_locks.release(session_id, token)
+        slot.release()
+        raise
+    except Exception as e:
+        logger.error("could not record activity for session %s: %s", session_id, describe_error(e))
     return _holding(
         lambda: _chat_response(session_id, session, req, user),
-        releases=(lambda: thread_locks.release(session_id, token), slot.release),
+        releases=(
+            lambda: _touch_finished(session_id),
+            lambda: thread_locks.release(session_id, token),
+            slot.release,
+        ),
         renew=lambda: thread_locks.renew(session_id, token),
     )
+
+
+def _touch_finished(session_id: str) -> None:
+    """last_active when the turn ends, however it ends; never breaks it."""
+    try:
+        sessions_store.touch(SESSIONS_FILE, session_id)
+    except Exception as e:
+        logger.error("could not record activity for session %s: %s", session_id, describe_error(e))
 
 
 TURN_FAILED_MESSAGE = "Something went wrong while answering. Please ask again."
@@ -669,11 +668,14 @@ def _chat_response(session_id: str, session: dict, req: ChatRequest, user: dict)
         session_name = None
         if is_first_message:
             session_name = generate_session_name(message)
-            with _sessions_lock:
-                sessions_meta = load_sessions()
-                sessions_meta[session_id]["name"] = session_name
-                sessions_meta[session_id]["is_named"] = True
-                save_sessions(sessions_meta)
+
+            def name_it(sessions: dict) -> None:
+                record = sessions.get(session_id)
+                if record is not None and not sessions_store.is_marked(record):
+                    record["name"] = session_name
+                    record["is_named"] = True
+
+            update_sessions(name_it)
 
         yield _sse({
             "type": "done",

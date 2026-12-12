@@ -1,0 +1,350 @@
+"""Housekeeping for the chat store: python -m backend.maintenance.
+
+  --prune-checkpoints  keep only each thread's latest checkpoint (and its
+                       pending writes); SqliteSaver keeps one per graph step.
+  --expire-chats       delete chats idle for CHAT_TTL_DAYS (0, the default,
+                       expires nothing), and finish deletes a crash left
+                       half done.
+  --apply              without it, nothing changes: a dry run that reports
+                       what would be pruned or deleted.
+  --vacuum             with --apply: shrink checkpoints.db afterwards.
+
+It runs as its own process, so the API's per-thread lock (in the API's
+memory) cannot tell it which turn is live. It is safe without that:
+- Pruning deletes, per thread and in one write transaction, only rows older
+  than the latest checkpoint. A live turn reads the latest and only adds
+  newer ones.
+- Expiry takes only chats idle for days, and its delete is the API's
+  (sessions_store.delete_chat): a chat whose last_active changed is skipped,
+  and the API's own updates to sessions.json take the same file lock.
+The thread lock is still taken, which protects callers inside the API process.
+"""
+
+import argparse
+import logging
+import os
+import sqlite3
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from backend import sessions_store
+from backend.guardrails.output import describe_error
+from backend.thread_lock import ThreadLock, thread_locks
+
+logger = logging.getLogger(__name__)
+
+# The installed SqliteSaver's tables (langgraph-checkpoint-sqlite 3.0.3).
+# Pruning writes to them directly, so it refuses to run on anything else.
+SCHEMA = {
+    "checkpoints": [
+        "thread_id", "checkpoint_ns", "checkpoint_id", "parent_checkpoint_id", "type", "checkpoint", "metadata",
+    ],
+    "writes": ["thread_id", "checkpoint_ns", "checkpoint_id", "task_id", "idx", "channel", "type", "value"],
+}
+
+
+class SchemaMismatch(Exception):
+    pass
+
+
+@dataclass
+class Result:
+    action: str  # prune | expire | finish
+    thread_id: str
+    status: str  # pruned, expired, finished_interrupted (would_* in a dry run), skipped_*, failed
+    rows: int = 0
+    bytes: int = 0
+    detail: str = ""
+
+
+def connect(path: Path, *, apply: bool) -> sqlite3.Connection | None:
+    """The checkpoint database, read-only for a dry run; None if it does not
+    exist (it is never created here). Transactions are explicit."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    mode = "rw" if apply else "ro"
+    return sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True, isolation_level=None, timeout=5)
+
+
+def check_schema(conn: sqlite3.Connection) -> None:
+    for table, columns in SCHEMA.items():
+        found = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+        if found != columns:
+            raise SchemaMismatch(f"table {table}: expected columns {columns}, found {found}")
+
+
+# ── Checkpoint pruning ───────────────────────────────────────────────────────
+
+_OLDER = "thread_id = ? AND checkpoint_ns = ? AND checkpoint_id < ?"
+
+
+def _prune_thread(conn: sqlite3.Connection, thread_id: str, ns: str, apply: bool) -> Result:
+    if apply:
+        conn.execute("BEGIN IMMEDIATE")  # no checkpoint can be added meanwhile
+    try:
+        (latest,) = conn.execute(
+            "SELECT MAX(checkpoint_id) FROM checkpoints WHERE thread_id = ? AND checkpoint_ns = ?",
+            (thread_id, ns),
+        ).fetchone()
+        args = (thread_id, ns, latest)
+        c_rows, c_bytes = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(COALESCE(length(checkpoint), 0) + COALESCE(length(metadata), 0)), 0)"
+            f" FROM checkpoints WHERE {_OLDER}", args,
+        ).fetchone()
+        w_rows, w_bytes = conn.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(COALESCE(length(value), 0)), 0) FROM writes WHERE {_OLDER}", args,
+        ).fetchone()
+        if apply:
+            conn.execute(f"DELETE FROM writes WHERE {_OLDER}", args)
+            conn.execute(f"DELETE FROM checkpoints WHERE {_OLDER}", args)
+            conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return Result("prune", thread_id, "pruned" if apply else "would_prune", c_rows + w_rows, c_bytes + w_bytes)
+
+
+def prune_checkpoints(conn: sqlite3.Connection, *, apply: bool, locks: ThreadLock = thread_locks) -> list[Result]:
+    """Every thread with more than one checkpoint, down to its latest."""
+    groups = conn.execute(
+        "SELECT thread_id, checkpoint_ns FROM checkpoints GROUP BY thread_id, checkpoint_ns"
+        " HAVING COUNT(*) > 1 ORDER BY thread_id, checkpoint_ns"
+    ).fetchall()
+    results = []
+    for thread_id, ns in groups:
+        token = locks.acquire(thread_id)
+        if token is None:
+            results.append(Result("prune", thread_id, "skipped_busy"))
+            continue
+        try:
+            results.append(_prune_thread(conn, thread_id, ns, apply))
+        except Exception as e:
+            logger.error("pruning thread %s failed: %s", thread_id, describe_error(e))
+            results.append(Result("prune", thread_id, "failed", detail=describe_error(e)))
+        finally:
+            locks.release(thread_id, token)
+    return results
+
+
+def checkpoint_size(conn: sqlite3.Connection | None, thread_id: str) -> tuple[int, int]:
+    """(rows, bytes) a thread has in the checkpoint database."""
+    if conn is None:
+        return 0, 0
+    c = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(COALESCE(length(checkpoint), 0) + COALESCE(length(metadata), 0)), 0)"
+        " FROM checkpoints WHERE thread_id = ?", (thread_id,),
+    ).fetchone()
+    w = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(COALESCE(length(value), 0)), 0) FROM writes WHERE thread_id = ?",
+        (thread_id,),
+    ).fetchone()
+    return c[0] + w[0], c[1] + w[1]
+
+
+def delete_thread(conn: sqlite3.Connection | None, thread_id: str) -> None:
+    """SqliteSaver.delete_thread, on this process's connection."""
+    if conn is None:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("DELETE FROM checkpoints WHERE thread_id = ?", (thread_id,))
+        conn.execute("DELETE FROM writes WHERE thread_id = ?", (thread_id,))
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+# ── Chat expiry ──────────────────────────────────────────────────────────────
+
+_OUTCOMES = {"gone": "skipped_gone", "changed": "skipped_changed"}
+
+
+def _locked_delete(action: str, sid: str, done: str, locks: ThreadLock, delete: Callable[[], dict],
+                   size: tuple[int, int]) -> Result:
+    token = locks.acquire(sid)
+    if token is None:
+        return Result(action, sid, "skipped_busy")
+    try:
+        outcome = delete()["outcome"]
+        status = done if outcome == "deleted" else _OUTCOMES[outcome]
+        return Result(action, sid, status, *size)
+    except Exception as e:
+        logger.error("deleting chat %s failed: %s", sid, describe_error(e))
+        return Result(action, sid, "failed", detail=describe_error(e))
+    finally:
+        locks.release(sid, token)
+
+
+def expire_chats(
+    sessions_path: Path,
+    *,
+    ttl_days: float,
+    now: datetime,
+    apply: bool,
+    conn: sqlite3.Connection | None = None,
+    locks: ThreadLock = thread_locks,
+    delete_vectors: Callable[[str], bool] | None = None,
+    delete_checkpoint: Callable[[str], None] | None = None,
+    forget_memory_for: Callable[[str, str], None] | None = None,
+) -> list[Result]:
+    """First, deletes a crash left half done ("expiring": memory kept;
+    "deleting", the user's own delete: memory forgotten too), whatever the
+    TTL. Then, if ttl_days > 0, chats whose last activity is older than it,
+    with their memory kept."""
+    if apply and delete_vectors is None:
+        from backend.vector_store import delete_session_vectors as delete_vectors  # connects to Qdrant
+    if apply and forget_memory_for is None:
+        from backend.memory.consolidate import forget_session as forget_memory_for
+    if delete_checkpoint is None:
+        def delete_checkpoint(thread_id: str) -> None:
+            delete_thread(conn, thread_id)
+
+    sessions = sessions_store.load(sessions_path)
+    results = []
+
+    for sid, record in sessions.items():
+        mark = record.get("status")
+        if mark not in sessions_store.MARKS:
+            continue
+        size = checkpoint_size(conn, sid)
+        if not apply:
+            results.append(Result("finish", sid, "would_finish", *size, detail=mark))
+            continue
+        owner = record.get("user_id")
+        forget = (lambda sid=sid, owner=owner: forget_memory_for(owner, sid)) if mark == sessions_store.DELETING else None
+        results.append(_locked_delete("finish", sid, "finished_interrupted", locks, lambda sid=sid, mark=mark, forget=forget:
+            sessions_store.delete_chat(
+                sid, path=sessions_path, mark=mark, resume=True, delete_vectors=delete_vectors,
+                delete_checkpoint=delete_checkpoint, forget_memory=forget,
+            ), size))
+
+    if ttl_days <= 0:
+        return results
+    cutoff = now - timedelta(days=ttl_days)
+    for sid, record in sessions.items():
+        if sessions_store.is_marked(record):
+            continue
+        last = sessions_store.last_activity(record)
+        if last is None or last > cutoff:
+            continue
+        idle = f"idle {(now - last).days} d, last active {last.isoformat(timespec='seconds')}"
+        size = checkpoint_size(conn, sid)
+        if not apply:
+            results.append(Result("expire", sid, "would_expire", *size, detail=idle))
+            continue
+        seen = record.get("last_active")
+        results.append(_locked_delete("expire", sid, "expired", locks, lambda sid=sid, seen=seen:
+            sessions_store.delete_chat(
+                sid, path=sessions_path, mark=sessions_store.EXPIRING, expect_last_active=seen,
+                delete_vectors=delete_vectors, delete_checkpoint=delete_checkpoint,
+            ), size))
+    return results
+
+
+# ── Command ──────────────────────────────────────────────────────────────────
+
+def vacuum(conn: sqlite3.Connection) -> str:
+    """VACUUM rewrites the whole file and blocks every writer meanwhile, so
+    it only runs when no one else is using the database right now."""
+    conn.execute("PRAGMA busy_timeout = 1000")
+    busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if busy:
+        return "skipped: database in use"
+    try:
+        conn.execute("VACUUM")
+    except sqlite3.OperationalError as e:
+        if "locked" in str(e) or "busy" in str(e):
+            return "skipped: database in use"
+        raise
+    return "done"
+
+
+def _file_bytes(path: Path) -> int:
+    return sum(p.stat().st_size for p in (path, path.with_name(path.name + "-wal")) if p.exists())
+
+
+def summary(results: list[Result]) -> str:
+    def count(*statuses: str) -> int:
+        return sum(1 for r in results if r.status in statuses)
+
+    pruned = [r for r in results if r.status in ("pruned", "would_prune")]
+    return (
+        f"pruned {len(pruned)} threads ({sum(r.rows for r in pruned)} rows, {sum(r.bytes for r in pruned)} bytes)"
+        f" · expired {count('expired', 'would_expire')}"
+        f" · finished interrupted {count('finished_interrupted', 'would_finish')}"
+        f" · skipped busy {count('skipped_busy')} · skipped changed {count('skipped_changed')}"
+        f" · failed {count('failed')}"
+    )
+
+
+def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.maintenance",
+        description="Prune checkpoint history and expire idle chats. A dry run unless --apply.",
+    )
+    parser.add_argument("--prune-checkpoints", action="store_true", help="keep only each thread's latest checkpoint")
+    parser.add_argument("--expire-chats", action="store_true", help="delete chats idle for CHAT_TTL_DAYS")
+    parser.add_argument("--apply", action="store_true", help="change data (default: dry run)")
+    parser.add_argument("--vacuum", action="store_true", help="with --apply: VACUUM checkpoints.db afterwards")
+    args = parser.parse_args(argv)
+    if not (args.prune_checkpoints or args.expire_chats):
+        parser.error("choose --prune-checkpoints and/or --expire-chats")
+    if args.vacuum and not args.apply:
+        parser.error("--vacuum needs --apply")
+
+    checkpoints_path = Path(os.environ.get("PAPEER_CHECKPOINTS_FILE", "checkpoints.db"))
+    sessions_path = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
+    ttl_days = float(os.environ.get("CHAT_TTL_DAYS", "0"))
+    mode = "APPLY" if args.apply else "DRY RUN (nothing is changed; add --apply)"
+    print(f"{mode}: {checkpoints_path}, {sessions_path}, CHAT_TTL_DAYS={ttl_days:g}")
+
+    size_before = _file_bytes(checkpoints_path)
+    conn = connect(checkpoints_path, apply=args.apply)
+    results: list[Result] = []
+    try:
+        if conn is not None:
+            try:
+                check_schema(conn)
+            except SchemaMismatch as e:
+                logger.error("refusing to run: %s", e)
+                print(f"refusing to run: {e}")
+                return 1
+        if args.prune_checkpoints:
+            if conn is None:
+                print(f"no checkpoint database at {checkpoints_path}: nothing to prune")
+            else:
+                results += prune_checkpoints(conn, apply=args.apply)
+        if args.expire_chats:
+            results += expire_chats(
+                sessions_path, ttl_days=ttl_days, now=now or datetime.now(timezone.utc),
+                apply=args.apply, conn=conn,
+            )
+        for r in results:
+            print(f"{r.action:<7} {r.status:<21} {r.thread_id}  rows={r.rows} bytes={r.bytes}"
+                  + (f"  {r.detail}" if r.detail else ""))
+        if args.vacuum and conn is not None:
+            if any(r.status in ("pruned", "expired", "finished_interrupted") for r in results):
+                print(f"vacuum: {vacuum(conn)}")
+            else:
+                print("vacuum: skipped: nothing was deleted")
+    finally:
+        if conn is not None:
+            conn.close()
+    print(summary(results))
+    print(f"checkpoint file: {size_before} bytes before, {_file_bytes(checkpoints_path)} bytes after")
+    return 1 if any(r.status == "failed" for r in results) else 0
+
+
+if __name__ == "__main__":
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    sys.exit(main())
