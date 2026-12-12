@@ -465,6 +465,7 @@ STAGE_LABELS = {
     "query_rewrite": "Refining the search",
     "verify_claim": "Verifying against recent research",
     "generate_answer": "Writing the answer",
+    "recall_answer": "Looking back over our chat",
 }
 
 @app.post("/api/sessions/{session_id}/chat")

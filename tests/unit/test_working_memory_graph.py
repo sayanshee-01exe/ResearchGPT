@@ -547,3 +547,51 @@ def test_both_windows_are_reported_after_a_turn_that_does_not_fit(wm, small):
 def test_agent_window_is_zero_when_the_agent_does_not_run(wm, message, route):
     debug = wm.run(message, route=route)["memory_debug"]
     assert (debug["agent_history_tokens"], debug["agent_dropped_turns"]) == (0, 0)
+
+
+# ── Conversation recall ──────────────────────────────────────────────────────
+
+def test_recall_turn_answers_from_the_conversation_without_retrieval(wm, monkeypatch):
+    from backend.guardrails.output import UNCITED_NOTE
+    from backend.memory import retrieve
+
+    wm.run("what are the limitations of the method?")
+    wm.run("and the datasets?")
+
+    searches = []
+    monkeypatch.setattr(rag_graph, "vs_search", lambda **k: searches.append(k) or [])
+
+    def no_recall(*a, **k):
+        raise AssertionError("long-term recall searches Qdrant")
+
+    class NoQdrant:
+        def __getattr__(self, name):
+            raise AssertionError(f"Qdrant was used: vectors.{name}")
+
+    monkeypatch.setattr(rag_graph, "recall", no_recall)
+    monkeypatch.setattr(retrieve, "vectors", NoQdrant())
+    calls = []
+
+    class Plain:
+        def invoke(self, messages):
+            calls.append(messages)
+            return AIMessage(content="At the start I said the method needs labelled data.")
+
+    monkeypatch.setattr(rag_graph, "llm", Plain())
+    agent_calls = len(wm.agent.inputs)
+
+    message = "what did you tell me about the limitations at the start?"
+    values = wm.run(message)
+    assert values["route"] == "recall"
+    assert searches == [] and len(wm.agent.inputs) == agent_calls  # no retrieval, no tools
+    assert values["answer"] == "At the start I said the method needs labelled data."
+    assert UNCITED_NOTE not in values["answer"]
+    assert values["memory_debug"]["route"] == "recall"
+    assert values["memory_debug"]["recall_source"] == "history"
+    (prompt,) = calls
+    assert any(isinstance(m, HumanMessage) and m.content == "what are the limitations of the method?"
+               for m in prompt)
+    # Stored like every other turn: the user's message and the final answer.
+    assert [type(m).__name__ for m in values["messages"]] == ["HumanMessage", "AIMessage"] * 3
+    assert values["messages"][-2].content == message
+    assert values["messages"][-1].content == values["answer"]

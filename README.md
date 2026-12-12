@@ -174,7 +174,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 |---|---|---|
 | `HISTORY_MAX_TOKENS` | `6000` | Most tokens of earlier conversation sent to the search agent per call (approximate count; the system prompt is not included) |
 | `HISTORY_ANSWER_MAX_TOKENS` | `2000` | Most tokens of earlier conversation sent to the answer model per call (the answer prompt itself is not included) |
-| `HISTORY_SUMMARY_MAX_WORDS` | `150` | Longest summary of the turns that no longer fit |
+| `HISTORY_SUMMARY_MAX_WORDS` | `150` | Longest summary of the turns that no longer fit (the model aims for 80% of it; a longer reply is cut back to a whole sentence) |
 | `HISTORY_SUMMARY_TIMEOUT_S` | `6` | The summary call is abandoned after this; the answer goes on without it (one attempt per turn, no retries) |
 | `HISTORY_SUMMARY_MODEL` | `gpt-5.4-mini` | Model that writes the summary, called with reasoning effort `none` (another model must accept that) |
 
@@ -219,12 +219,30 @@ previous summary into `conversation_summary`. That summary is stored in the chec
   - the reason is logged once, at WARNING, with the exception text (redacted, never the
     conversation).
 - The summary is written from conversation text, so it is treated as untrusted:
-  - tags and `[Source: …]` citations are stripped and secrets redacted (`redact()`), and it is
-    capped at `HISTORY_SUMMARY_MAX_WORDS`;
+  - tags and `[Source: …]` citations are stripped and secrets redacted (`redact()`);
+  - the model is asked for about 80% of `HISTORY_SUMMARY_MAX_WORDS`, one sentence per point,
+    each tagged with the paper it concerns, for example `(Attention Is All You Need) …`, since
+    the papers in a chat can change. A longer reply is cut back to its last complete sentence;
+    only a single sentence longer than the cap is cut mid-sentence;
   - it is sent as an escaped `<conversation_summary>` block under the same untrusted-content rule
     as retrieved documents.
 
   Long-term memory never enters the messages or the summary.
+
+**Conversation recall.** Questions about the chat itself, such as "what did you tell me about
+the limitations at the start?", "what have we covered?" or "recap our conversation", go to
+`recall_answer` instead of the papers.
+- The router matches them with a fixed phrase list, with no LLM call. Every phrase needs a
+  conversation cue (you, we, our chat, earlier in this conversation), so "what did the authors
+  say…", "summarize the paper" and "what did you mean by X" are routed as before. The input
+  guard still runs first.
+- The answer uses the `<conversation_summary>` block and the earlier turns that fit the answer
+  window, nothing else: no retrieval, no tools, no web search, no long-term recall (only the
+  stored answer preference, read from SQLite). If neither exists, the reply is a fixed "I don't
+  see that earlier in our chat" with no model call.
+- It keeps the length shapes and the stored answer preference, and skips the citation check.
+- `memory_debug` shows `route: "recall"` and `recall_source`: `summary`, `history`, `both` or
+  `none`.
 
 **Where to see it.** In each turn's Graph state, `memory_debug` shows two windows. Each pair
 gives the tokens of history sent and the earlier turns not sent in full:
@@ -433,6 +451,7 @@ graph TD;
 	query_rewrite(query_rewrite)
 	verify_claim(verify_claim)
 	list_papers(list_papers)
+	recall_answer(recall_answer)
 	generate_answer(generate_answer)
 	prune_history(prune_history)
 	__end__([<p>__end__</p>]):::last
@@ -442,9 +461,11 @@ graph TD;
 	agent_node -.-> retrieval;
 	generate_answer --> prune_history;
 	list_papers --> prune_history;
+	recall_answer --> prune_history;
 	load_memory -. &nbsp;retrieve&nbsp; .-> agent_node;
 	load_memory -. &nbsp;direct_answer&nbsp; .-> generate_answer;
 	load_memory -.-> list_papers;
+	load_memory -.-> recall_answer;
 	load_memory -.-> verify_claim;
 	query_rewrite --> agent_node;
 	relevancy_check -.-> generate_answer;

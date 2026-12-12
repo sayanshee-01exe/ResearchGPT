@@ -143,6 +143,14 @@ def _stored_memory(user_id: str, session_id: str | None) -> tuple[list[dict], bo
     return facts, has_episodes
 
 
+def preference_memory(user_id: str) -> tuple[str, dict]:
+    """(memory_context, memory_debug) holding only the stored answer
+    preference, read from SQLite: no embedding and no Qdrant call. For
+    answers that must not draw on anything else the user's memory holds."""
+    facts = [f for f in store.active_facts(user_id) if f["category"] == "answer_preference"]
+    return format_memory(facts, [], [])
+
+
 def _result(future: Future, deadline: float):
     """future.result() under the shared deadline; TimeoutError when it passes."""
     return future.result(timeout=max(0.0, deadline - time.monotonic()))
