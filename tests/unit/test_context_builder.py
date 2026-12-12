@@ -129,7 +129,6 @@ def test_thirty_turn_thread_is_trimmed_to_the_budget():
     assert prior_turns_start_on_human(history.messages)
     kept = sum(isinstance(m, HumanMessage) for m in history.messages) - 1
     assert kept + history.dropped_turns == 30
-    assert len(history.newly_dropped) == history.dropped_turns
     # the newest older turns are the ones kept
     assert history.messages[-2].content.startswith("answer 29")
 
@@ -149,14 +148,13 @@ def test_answer_prompt_gets_older_turns_only():
     assert history.messages[0].content.startswith("question 0")
 
 
-def test_turns_in_the_summary_are_not_sent_again():
+def test_summary_is_sent_only_when_older_turns_are_left_out():
     messages = ids(long_thread(4) + [HumanMessage("current")])
-    second_turn = [m for m in messages if isinstance(m, HumanMessage)][1]
-    history = build_history(messages, "earlier gist", 6000, turn_start_id=messages[-1].id,
-                            covered_through=second_turn.id)
-    assert "earlier gist" in history.messages[0].content
-    assert history.messages[1].content.startswith("question 2")
-    assert history.dropped_turns == 2 and history.newly_dropped == []
+    fits = build_history(messages, "earlier gist", 60000, turn_start_id=messages[-1].id)
+    assert all("earlier gist" not in m.content for m in fits.messages)
+    trimmed = build_history(messages, "earlier gist", 1500, turn_start_id=messages[-1].id)
+    assert isinstance(trimmed.messages[0], SystemMessage) and "earlier gist" in trimmed.messages[0].content
+    assert isinstance(trimmed.messages[1], HumanMessage) and trimmed.dropped_turns > 0
 
 
 def test_fitting_thread_without_summary_is_sent_unchanged():
@@ -232,3 +230,99 @@ def test_summary_message_is_escaped_untrusted_data():
     assert isinstance(message, SystemMessage)
     assert message.content.count("</conversation_summary>") == 1
     assert message.content.startswith(context.UNTRUSTED_CONTENT_RULE)
+
+
+# ── Answer view: its own budget, no old citations ───────────────────────────
+
+def cited_thread(turns):
+    messages = []
+    for i in range(turns):
+        messages += [HumanMessage(question_text(i)), *tool_round(),
+                     AIMessage(f"answer {i} " + "verb " * 300 + " [Source: Paper {i}]\n\n"
+                               "_Note: this answer is not backed by a cited source from the retrieved documents._")]
+    return messages
+
+
+def question_text(i):
+    return f"question {i} " + "word " * 100
+
+
+def test_answer_view_strips_citations_but_the_thread_keeps_them():
+    messages = ids(cited_thread(2) + [HumanMessage("current")])
+    answer = build_history(messages, "", 6000, turn_start_id=messages[-1].id,
+                           include_current=False, strip_old_citations=True)
+    agent = build_history(messages, "", 6000, turn_start_id=messages[-1].id)
+    old_answers = [m for m in answer.messages if isinstance(m, AIMessage) and not m.tool_calls]
+    assert old_answers and all("[Source:" not in m.content and "_Note:" not in m.content for m in old_answers)
+    assert all(m.id for m in old_answers)
+    assert sum("[Source: Paper" in m.content for m in messages) == 2  # stored as they were
+    assert sum("[Source: Paper" in m.content for m in agent.messages) == 2  # the agent's view is unchanged
+
+
+class StubSummarizer:
+    def __init__(self, fail=False):
+        self.requests, self.fail = [], fail
+
+    def invoke(self, request):
+        self.requests.append(request[1]["content"])
+        if self.fail:
+            raise RuntimeError("down")
+        return AIMessage(content=f"Summary {len(self.requests)}")
+
+
+def step(state, monkeypatch, *, for_answer):
+    """Run prepare_history as a node would and fold its updates into state."""
+    sent, updates, debug = context.prepare_history(state, for_answer=for_answer)
+    state.update(updates)
+    state["memory_debug"] = {**state.get("memory_debug", {}), **debug}
+    return sent, debug
+
+
+@pytest.fixture
+def budgets(monkeypatch):
+    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", 4000)
+    monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", 1500)
+
+
+def turn_state(turns):
+    messages = ids(cited_thread(turns) + [HumanMessage("current")])
+    return {"messages": messages, "turn_start_id": messages[-1].id, "memory_debug": {}}
+
+
+def test_summary_covers_what_the_answer_window_drops_with_no_gap(monkeypatch, budgets):
+    summarizer = StubSummarizer()
+    monkeypatch.setattr(context, "summary_llm", summarizer)
+    state = turn_state(12)
+    agent_sent, agent_debug = step(state, monkeypatch, for_answer=False)
+    answer_sent, answer_debug = step(state, monkeypatch, for_answer=True)
+    assert len(summarizer.requests) == 1 and state["conversation_summary"] == "Summary 1"
+    assert agent_debug["history_tokens"] <= 4000 and answer_debug["history_tokens"] <= 1500
+    # The answer window starts right after the last summarised turn.
+    covered = int(next(m.content for m in state["messages"] if m.id == state["summary_through_id"]).split()[1])
+    first_answer_turn = next(m for m in answer_sent if isinstance(m, HumanMessage))
+    assert first_answer_turn.content.startswith(f"question {covered + 1} ")
+    assert f"question {covered} " in summarizer.requests[0]
+    # The agent's larger window may repeat summarised turns in full.
+    agent_humans = [m for m in agent_sent if isinstance(m, HumanMessage)][:-1]  # without "current"
+    agent_questions = [m.content.split()[1] for m in agent_humans]
+    assert int(agent_questions[0]) <= covered < int(agent_questions[-1])
+    assert agent_debug["dropped_turns"] < answer_debug["dropped_turns"]
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_summary_is_attempted_at_most_once_per_turn(monkeypatch, budgets, fail):
+    summarizer = StubSummarizer(fail=fail)
+    monkeypatch.setattr(context, "summary_llm", summarizer)
+    state = turn_state(12)
+    for for_answer in (False, False, True):  # two agent calls, then the answer
+        step(state, monkeypatch, for_answer=for_answer)
+    assert len(summarizer.requests) == 1
+    assert state["summary_attempt_turn"] == state["turn_start_id"]
+    assert state["memory_debug"]["summary_status"] == ("failed" if fail else "updated")
+    if fail:
+        assert "conversation_summary" not in state and "summary_through_id" not in state
+    if fail:  # the next turn tries again
+        state["messages"] = add_messages(state["messages"], [AIMessage("answer"), HumanMessage("next")])
+        state["turn_start_id"], state["memory_debug"] = state["messages"][-1].id, {}
+        step(state, monkeypatch, for_answer=False)
+        assert len(summarizer.requests) == 2

@@ -172,7 +172,8 @@ QDRANT_API_KEY=your-qdrant-api-key
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `HISTORY_MAX_TOKENS` | `6000` | Most tokens of earlier conversation sent to a model per call (approximate count; the system prompt and the answer prompt are not included) |
+| `HISTORY_MAX_TOKENS` | `6000` | Most tokens of earlier conversation sent to the search agent per call (approximate count; the system prompt is not included) |
+| `HISTORY_ANSWER_MAX_TOKENS` | `2000` | Most tokens of earlier conversation sent to the answer model per call (the answer prompt itself is not included) |
 | `HISTORY_SUMMARY_MAX_WORDS` | `150` | Longest summary of the turns that no longer fit |
 | `HISTORY_SUMMARY_TIMEOUT_S` | `2` | The summary call is abandoned after this; the answer goes on without it (no retries) |
 
@@ -189,24 +190,34 @@ thread, because the agent needs them. The last graph node (`prune_history`, on e
 removes them. It always checks the whole thread, so threads saved before this change are cleaned
 on their next turn.
 
-**What is sent.** The search agent and the answer model get the most recent whole turns that fit
-`HISTORY_MAX_TOKENS`, counted with LangChain's `count_tokens_approximately`.
-- The agent also gets the current turn, always complete.
-- The answer model doesn't need the current turn: its own prompt carries the question and the
-  retrieved context.
+**What is sent.** Each model gets the most recent whole turns that fit its own budget, counted
+with LangChain's `count_tokens_approximately`.
+- **The search agent:** up to `HISTORY_MAX_TOKENS`, plus the current turn, always complete.
+- **The answer model:** up to `HISTORY_ANSWER_MAX_TOKENS`, smaller on purpose.
+  - It doesn't need the current turn: its own prompt carries the question and the retrieved
+    context.
+  - Old answers reach it without their `[Source: …]` tags and citation notes, so it can't copy
+    citations from earlier turns.
+  - Its prompt says that earlier turns are only for resolving references such as "it" or "the
+    second paper", and that every statement must come from the documents retrieved for the
+    current question.
 - History is only ever cut where a turn starts, so a tool call is never separated from its results.
 
-**The summary.** When older turns no longer fit, one call to `gpt-5-mini` (the session-naming
-model) folds them and the previous summary into `conversation_summary`. That summary is stored
-in the checkpoint, never in the messages.
+**The summary.** When older turns no longer fit the answer model's window, one call to
+`gpt-5-mini` (the session-naming model) folds them and the previous summary into
+`conversation_summary`. That summary is stored in the checkpoint, never in the messages.
 - It only runs when turns are actually dropped.
-- `summary_through_id` records the newest turn the summary covers, so no turn is summarised twice
-  and turns in the summary are never sent again.
-- If the call fails or takes longer than `HISTORY_SUMMARY_TIMEOUT_S`, those turns are simply left
-  out and the answer goes on. A later turn tries again.
+- It covers everything older than the answer window, so the answer model has no gap. The search
+  agent's larger window may repeat a few summarised turns in full.
+- `summary_through_id` records the newest turn the summary covers, so no turn is summarised twice.
+- It is attempted at most once per turn: `summary_attempt_turn` records the turn. If the call fails
+  or takes longer than `HISTORY_SUMMARY_TIMEOUT_S`:
+  - those turns are simply left out and the answer goes on;
+  - the answer step does not retry;
+  - the next turn tries again.
 - The summary is written from conversation text, so it is treated as untrusted:
-  - tags are stripped and secrets redacted (`redact()`), and it is capped at
-    `HISTORY_SUMMARY_MAX_WORDS`;
+  - tags and `[Source: …]` citations are stripped and secrets redacted (`redact()`), and it is
+    capped at `HISTORY_SUMMARY_MAX_WORDS`;
   - it is sent as an escaped `<conversation_summary>` block under the same untrusted-content rule
     as retrieved documents.
 

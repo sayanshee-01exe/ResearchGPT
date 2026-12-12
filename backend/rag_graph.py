@@ -54,6 +54,9 @@ class RAGState(MessagesState):
     # across turns; never part of messages.
     conversation_summary: str
     summary_through_id: str | None
+    # turn_start_id of the turn whose summary call was made, so a failure in
+    # the search step is not retried by the answer step of the same turn.
+    summary_attempt_turn: str | None
     route: str | None
     retrieved_docs: list[Document]
     retrieval_attempts: int
@@ -426,7 +429,7 @@ def agent_node(state: RAGState) -> dict:
     hint = state.get("memory_hint") or ""
     system = f"{RETRIEVE_SYSTEM}\n\n{MEMORY_HINT_PREFIX}{hint}" if hint else RETRIEVE_SYSTEM
     # This turn whole (it holds the tool results), older turns within the budget.
-    history, updates, history_debug = prepare_history(state, include_current=True)
+    history, updates, history_debug = prepare_history(state, for_answer=False)
     messages = [{"role": "system", "content": system}] + history
     response = lm.invoke(messages)
     updates["messages"] = [response]
@@ -581,6 +584,18 @@ CITATION_STYLE = (
 
 ANSWER_STYLE = f"{ANSWER_FORMAT}\n\n{CITATION_STYLE}"
 
+# Added only when earlier turns are sent with the answer prompt.
+HISTORY_USE_RULE = (
+    "Earlier turns of this conversation and any <conversation_summary> are included "
+    "only to resolve references in the current question (such as 'it', 'that method' "
+    "or 'the second paper'). They are not evidence: never take facts or citations "
+    "from earlier answers."
+)
+HISTORY_GROUNDING_RULE = (
+    "Ground every statement in the documents retrieved for the current question, "
+    "and cite only those."
+)
+
 
 def generate_answer_node(state: RAGState) -> dict:
     route = state.get("route")
@@ -626,15 +641,17 @@ def generate_answer_node(state: RAGState) -> dict:
                     f"{scope}Answer the question using this context:\n\n{context}\n\n"
                     f"Question: {query}"
                 )
+                history, history_updates, history_debug = prepare_history(state, for_answer=True)
                 memory_block = _memory_block(state)
                 system = f"{ANSWER_STYLE}\n\n{UNTRUSTED_CONTENT_RULE}"
+                if history:
+                    system = f"{system}\n\n{HISTORY_USE_RULE} {HISTORY_GROUNDING_RULE}"
                 if memory_block:
                     system = f"{system}\n\n{memory_block}"
                 # Last, so it is the final instruction and beats the
                 # formatting defaults and any <skills> structure above it.
                 if _has_answer_preference(state):
                     system = f"{system}\n\n{ANSWER_PREFERENCE_RULE}"
-                history, history_updates, history_debug = prepare_history(state, include_current=False)
                 answer = llm.invoke(
                     [{"role": "system", "content": system}]
                     + history
@@ -672,13 +689,15 @@ def generate_answer_node(state: RAGState) -> dict:
         prompt = f"Answer from your knowledge.\n\nQuestion: {query}"
         # The same shape as retrieve; no citation rules, as there are no documents.
         system = ANSWER_FORMAT
+        history, history_updates, history_debug = prepare_history(state, for_answer=True)
+        if history:
+            system = f"{system}\n\n{HISTORY_USE_RULE}"
         memory_block = _memory_block(state)
         if memory_block:
             system = f"{system}\n\n{memory_block}"
             # The preference rule last, as on the retrieve route.
             if _has_answer_preference(state):
                 system = f"{system}\n\n{ANSWER_PREFERENCE_RULE}"
-        history, history_updates, history_debug = prepare_history(state, include_current=False)
         answer = llm.invoke(
             [{"role": "system", "content": system}]
             + history

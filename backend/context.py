@@ -4,20 +4,23 @@ Stored: per turn, only the user's own message and the final answer. Every
 intermediate message (tool calls, tool results, rewritten queries, discarded
 drafts) is removed once the turn has its answer.
 
-Sent: build_history picks the most recent turns that fit HISTORY_MAX_TOKENS,
-plus a summary of older turns. Every node that sends history to a model goes
-through prepare_history; none trims on its own.
+Sent: build_history picks the most recent turns that fit a budget, plus a
+summary of older turns: HISTORY_MAX_TOKENS for the search agent,
+HISTORY_ANSWER_MAX_TOKENS (smaller, citations stripped) for the answer model.
+Every node that sends history to a model goes through prepare_history; none
+trims on its own.
 
-Summarised: when turns no longer fit, one call to a small model folds them
-into conversation_summary (stored in the checkpoint, never in messages). The
-summary is derived from conversation text, so it is treated as untrusted.
+Summarised: turns too old for the answer step's window are folded into
+conversation_summary by one call to a small model, at most once per turn.
+It is stored in the checkpoint, never in messages, and as it is derived from
+conversation text, it is treated as untrusted.
 """
 
 import logging
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from langchain_core.messages import (
     AIMessage,
@@ -31,13 +34,14 @@ from langchain_core.messages import (
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_openai import ChatOpenAI
 
-from backend.guardrails.output import redact
+from backend.guardrails.output import CITATION_RE, UNCITED_NOTE, UNVERIFIED_NOTE, redact
 from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE
 
 logger = logging.getLogger(__name__)
 
 # History only: the system prompt and the answer prompt are not counted.
-HISTORY_MAX_TOKENS = int(os.environ.get("HISTORY_MAX_TOKENS", "6000"))
+HISTORY_MAX_TOKENS = int(os.environ.get("HISTORY_MAX_TOKENS", "6000"))  # search agent
+HISTORY_ANSWER_MAX_TOKENS = int(os.environ.get("HISTORY_ANSWER_MAX_TOKENS", "2000"))  # answer model
 HISTORY_SUMMARY_MAX_WORDS = int(os.environ.get("HISTORY_SUMMARY_MAX_WORDS", "150"))
 HISTORY_SUMMARY_TIMEOUT_S = float(os.environ.get("HISTORY_SUMMARY_TIMEOUT_S", "2"))
 
@@ -165,12 +169,37 @@ def _current_start(messages: list[BaseMessage], turn_start_id: str | None) -> in
     return 0
 
 
+# Old answers keep their [Source: Title] tags and citation notes in the
+# thread. The answer model must cite this turn's documents, not copy those.
+_CITATION_TAG_RE = re.compile(r"[ \t]*" + CITATION_RE.pattern)
+_CITATION_NOTE_RE = re.compile(
+    r"\s*(?:"
+    + re.escape(UNVERIFIED_NOTE).replace(re.escape("{n}"), r"\d+")
+    + "|"
+    + re.escape(UNCITED_NOTE)
+    + ")"
+)
+
+
+def strip_citations(text: str) -> str:
+    return _CITATION_NOTE_RE.sub("", _CITATION_TAG_RE.sub("", text or ""))
+
+
+def _without_citations(message: BaseMessage) -> BaseMessage:
+    if isinstance(message, AIMessage) and isinstance(message.content, str):
+        return message.model_copy(update={"content": strip_citations(message.content)})
+    return message
+
+
 @dataclass
 class History:
     messages: list[BaseMessage]  # to send: summary, older turns, this turn
     tokens: int
-    dropped_turns: int  # older turns not sent in full (summarised or not)
-    newly_dropped: list[list[BaseMessage]] = field(default_factory=list)  # not yet summarised
+    dropped: list[list[BaseMessage]]  # older turns not sent in full, oldest first
+
+    @property
+    def dropped_turns(self) -> int:
+        return len(self.dropped)
 
 
 def build_history(
@@ -179,36 +208,31 @@ def build_history(
     max_tokens: int,
     *,
     turn_start_id: str | None = None,
-    covered_through: str | None = None,
     include_current: bool = True,
+    strip_old_citations: bool = False,
 ) -> History:
     """The most recent whole turns that fit max_tokens, after the summary.
 
     This turn is always kept whole (or left out, when the caller's own prompt
-    carries it). Turns already in the summary (up to and including the one
-    starting at covered_through) are never sent again. Cuts fall only at a
-    HumanMessage, so a tool-call message never loses its tool results.
+    carries it). The summary is sent only when some older turn is left out.
+    Cuts fall only at a HumanMessage, so a tool-call message never loses its
+    tool results.
     """
     start = _current_start(messages, turn_start_id)
     current = messages[start:] if include_current else []
-    turns = split_turns(messages[:start])
-    covered = 0
-    if covered_through is not None:
-        for i, turn in enumerate(turns):
-            if turn[0].id == covered_through:
-                covered = i + 1
-                break
-    candidates = turns[covered:]
-    flat = [m for turn in candidates for m in turn]
-    head = [summary_message(summary)] if summary else []
+    prior = messages[:start]
+    if strip_old_citations:
+        prior = [_without_citations(m) for m in prior]
+    turns = split_turns(prior)
 
-    if count_tokens_approximately(head + flat + current) <= max_tokens:
-        kept = flat
+    if count_tokens_approximately(prior + current) <= max_tokens:
+        kept, head = prior, []
     else:
+        head = [summary_message(summary)] if summary else []
         budget = max_tokens - count_tokens_approximately(current) - SUMMARY_RESERVE_TOKENS
         kept = (
             trim_messages(
-                flat,
+                prior,
                 max_tokens=budget,
                 token_counter=count_tokens_approximately,
                 strategy="last",
@@ -220,20 +244,18 @@ def build_history(
         )
     # trim_messages keeps a suffix that starts on a HumanMessage: whole turns.
     kept_turns, n = 0, len(kept)
-    for turn in reversed(candidates):
+    for turn in reversed(turns):
         if n < len(turn):
             break
         n -= len(turn)
         kept_turns += 1
     if n:  # never expected; if it happens, send no older turns rather than half of one
         kept, kept_turns = [], 0
-    newly_dropped = candidates[: len(candidates) - kept_turns]
     out = head + kept + current
     return History(
         messages=out,
         tokens=count_tokens_approximately(out) if out else 0,
-        dropped_turns=covered + len(newly_dropped),
-        newly_dropped=newly_dropped,
+        dropped=turns[: len(turns) - kept_turns],
     )
 
 
@@ -260,7 +282,7 @@ _TAG_RE = re.compile(r"</?\s*[A-Za-z_][^<>]*>")
 def clean_summary(text: str) -> str:
     """No markup (memory or document tags included), no secrets, and at most
     HISTORY_SUMMARY_MAX_WORDS words."""
-    text = redact(_TAG_RE.sub(" ", text or ""))
+    text = redact(_TAG_RE.sub(" ", strip_citations(text)))
     return " ".join(text.split()[:HISTORY_SUMMARY_MAX_WORDS])
 
 
@@ -275,7 +297,8 @@ def _transcript(turns: list[list[BaseMessage]]) -> str:
         if lines and tokens > HISTORY_MAX_TOKENS:
             break
         block = "\n".join(
-            f"{'User' if isinstance(m, HumanMessage) else 'Assistant'}: {m.content}" for m in shown
+            f"{'User' if isinstance(m, HumanMessage) else 'Assistant'}: {strip_citations(m.content)}"
+            for m in shown
         )
         lines.insert(0, block)
     return "\n\n".join(lines)
@@ -295,49 +318,68 @@ def summarize(old_summary: str, turns: list[list[BaseMessage]]) -> str:
     return clean_summary(future.result(timeout=HISTORY_SUMMARY_TIMEOUT_S).content)
 
 
-def prepare_history(state: dict, *, include_current: bool) -> tuple[list[BaseMessage], dict, dict]:
+def _not_summarised(dropped: list[list[BaseMessage]], covered: str | None) -> list[list[BaseMessage]]:
+    """The dropped turns newer than the one the summary covers up to. Whole
+    turns are never deleted, so a covered id not among the dropped turns is
+    newer than all of them."""
+    if covered is None:
+        return dropped
+    starts = [turn[0].id for turn in dropped]
+    return dropped[starts.index(covered) + 1:] if covered in starts else []
+
+
+def prepare_history(state: dict, *, for_answer: bool) -> tuple[list[BaseMessage], dict, dict]:
     """The one entry point for nodes: (messages to send, state updates,
     memory_debug fields).
 
-    Summarises only when turns not yet in the summary had to go. If that
-    fails or times out they are still left out, and the summary is not moved
-    on, so a later turn tries again. Never fails the answer.
+    for_answer: the answer model's view. Older turns only (its prompt carries
+    this turn), HISTORY_ANSWER_MAX_TOKENS, citations stripped. Otherwise the
+    search agent's: this turn whole plus HISTORY_MAX_TOKENS of older turns.
+
+    The summary covers every turn too old for the answer window, the smaller
+    one, so neither model has a gap; the agent's window may repeat a few
+    summarised turns in full. It is attempted at most once per turn
+    (summary_attempt_turn): a failure or timeout leaves those turns out, is
+    not retried by a later step of the same turn, and does not move the
+    summary on, so the next turn tries again. Never fails the answer.
     """
     messages = state.get("messages") or []
     summary = state.get("conversation_summary") or ""
-    covered = state.get("summary_through_id")
-
-    def build(summary: str, covered: str | None) -> History:
-        return build_history(
-            messages,
-            summary,
-            HISTORY_MAX_TOKENS,
-            turn_start_id=state.get("turn_start_id"),
-            covered_through=covered,
-            include_current=include_current,
-        )
-
-    history = build(summary, covered)
+    turn_id = state.get("turn_start_id")
+    attempted = turn_id is not None and state.get("summary_attempt_turn") == turn_id
     updates: dict = {}
-    status = "none"
-    if history.newly_dropped:
-        try:
-            new_summary = summarize(summary, history.newly_dropped)
-            status = "updated" if new_summary else "failed"
-        except TimeoutError:
-            new_summary, status = "", "timeout"
-        except Exception as e:  # never the conversation text in the log
-            logger.warning("conversation summary failed: %s", type(e).__name__)
-            new_summary, status = "", "failed"
-        if status == "updated":
-            covered = history.newly_dropped[-1][0].id
-            updates = {"conversation_summary": new_summary, "summary_through_id": covered}
-            history = build(new_summary, covered)
-    else:
-        # Nothing new to summarise: keep what an earlier call this turn did
-        # (memory_debug is reset every turn), so the answer step does not
-        # hide the agent's update.
-        status = (state.get("memory_debug") or {}).get("summary_status", "none")
+    # memory_debug is reset every turn, so this is only an earlier step's status.
+    status = (state.get("memory_debug") or {}).get("summary_status", "none") if attempted else "none"
+
+    if not attempted:
+        answer_view = build_history(
+            messages, summary, HISTORY_ANSWER_MAX_TOKENS,
+            turn_start_id=turn_id, include_current=False, strip_old_citations=True,
+        )
+        pending = _not_summarised(answer_view.dropped, state.get("summary_through_id"))
+        if pending:
+            updates["summary_attempt_turn"] = turn_id
+            try:
+                new_summary = summarize(summary, pending)
+                status = "updated" if new_summary else "failed"
+            except TimeoutError:
+                status = "timeout"
+            except Exception as e:  # never the conversation text in the log
+                logger.warning("conversation summary failed: %s", type(e).__name__)
+                status = "failed"
+            if status == "updated":
+                summary = new_summary
+                updates["conversation_summary"] = new_summary
+                updates["summary_through_id"] = pending[-1][0].id
+
+    history = build_history(
+        messages,
+        summary,
+        HISTORY_ANSWER_MAX_TOKENS if for_answer else HISTORY_MAX_TOKENS,
+        turn_start_id=turn_id,
+        include_current=not for_answer,
+        strip_old_citations=for_answer,
+    )
     debug = {
         "history_tokens": history.tokens,
         "dropped_turns": history.dropped_turns,

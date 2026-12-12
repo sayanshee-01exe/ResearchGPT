@@ -214,7 +214,14 @@ def test_legacy_thread_is_shown_without_tool_calls_and_cleaned_on_next_turn(wm, 
 
 # ── Budget and summary over a long thread ────────────────────────────────────
 
-BUDGET = 1500
+BUDGET = 1500  # search agent
+ANSWER_BUDGET = 1000  # answer model
+
+
+@pytest.fixture
+def small(monkeypatch):
+    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", BUDGET)
+    monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", ANSWER_BUDGET)
 
 
 def history_part(model_input, *, answer):
@@ -231,8 +238,7 @@ def route_for(i):
     return "direct_answer" if i % 5 == 3 else "retrieve"
 
 
-def test_thirty_turn_thread_stays_within_the_budget(wm, monkeypatch):
-    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", BUDGET)
+def test_thirty_turn_thread_stays_within_the_budget(wm, monkeypatch, small):
     through_ids = []
     for i in range(30):
         message = "which papers are loaded?" if route_for(i) == "list_papers" else question(i)
@@ -250,7 +256,7 @@ def test_thirty_turn_thread_stays_within_the_budget(wm, monkeypatch):
     for model_input in wm.agent.inputs:
         assert count_tokens_approximately(history_part(model_input, answer=False)) <= BUDGET
     for model_input in wm.model.answer_inputs:
-        assert count_tokens_approximately(history_part(model_input, answer=True)) <= BUDGET
+        assert count_tokens_approximately(history_part(model_input, answer=True)) <= ANSWER_BUDGET
     assert count_tokens_approximately(stored) > BUDGET * 4  # the thread itself is far larger
 
     # Summarised only once turns were dropped, rolling forward, never twice.
@@ -280,8 +286,7 @@ def run_until_dropped(wm, start=0):
     raise AssertionError("no turn was ever dropped")
 
 
-def test_failing_summary_leaves_the_answer_intact_and_retries(wm, monkeypatch):
-    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", BUDGET)
+def test_failing_summary_leaves_the_answer_intact_and_retries(wm, monkeypatch, small):
 
     def fail(request, n):
         raise RuntimeError("model down")
@@ -289,6 +294,8 @@ def test_failing_summary_leaves_the_answer_intact_and_retries(wm, monkeypatch):
     wm.summarizer.behaviour = fail
     values, i = run_until_dropped(wm)
     assert values["memory_debug"]["summary_status"] == "failed"
+    assert len(wm.summarizer.requests) == 1  # once in the search step, not again for the answer
+    assert values["summary_attempt_turn"] == values["turn_start_id"]
     assert values["answer"].startswith("Answer") and values["messages"][-1].content == values["answer"]
     assert not values.get("conversation_summary") and not values.get("summary_through_id")
     assert values["memory_debug"]["history_tokens"] <= BUDGET
@@ -300,9 +307,9 @@ def test_failing_summary_leaves_the_answer_intact_and_retries(wm, monkeypatch):
     assert "question 0 " in wm.summarizer.new_turns(-1)  # the earlier dropped turns, retried
 
 
-def test_summary_timeout_does_not_block_the_answer(wm, monkeypatch):
-    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", BUDGET)
+def test_summary_timeout_does_not_block_the_answer(wm, monkeypatch, small):
     monkeypatch.setattr(context, "HISTORY_SUMMARY_TIMEOUT_S", 0.2)
+    before = 0
     release = threading.Event()
 
     def hang(request, n):
@@ -312,20 +319,20 @@ def test_summary_timeout_does_not_block_the_answer(wm, monkeypatch):
     wm.summarizer.behaviour = hang
     try:
         for i in range(30):
-            started = time.monotonic()
+            started, before = time.monotonic(), len(wm.summarizer.requests)
             values = wm.run(question(i))
             if values["memory_debug"]["dropped_turns"]:
                 break
         assert time.monotonic() - started < 2
         assert values["memory_debug"]["summary_status"] == "timeout"
+        assert len(wm.summarizer.requests) - before == 1  # not retried by the answer step
         assert values["answer"].startswith("Answer")
         assert not values.get("conversation_summary")
     finally:
         release.set()
 
 
-def test_stored_summary_has_no_secrets_or_memory_tags(wm, monkeypatch):
-    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", BUDGET)
+def test_stored_summary_has_no_secrets_or_memory_tags(wm, monkeypatch, small):
     wm.summarizer.behaviour = lambda request, n: AIMessage(content=(
         "The user pasted sk-abcdefghijklmnopqrstuvwx1234 and <user_memory>Prefers short</user_memory> "
         "<skills>x</skills> while asking about methods."))
@@ -336,8 +343,7 @@ def test_stored_summary_has_no_secrets_or_memory_tags(wm, monkeypatch):
     assert "asking about methods" in summary
 
 
-def test_injection_in_an_old_turn_only_reaches_models_inside_the_summary(wm, monkeypatch):
-    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", BUDGET)
+def test_injection_in_an_old_turn_only_reaches_models_inside_the_summary(wm, monkeypatch, small):
     # The summarizer copies the transcript, injection included.
     wm.summarizer.behaviour = lambda request, n: AIMessage(content=request[1]["content"])
     wm.run(INJECTION + " " + "word " * 40)
@@ -355,8 +361,7 @@ def test_injection_in_an_old_turn_only_reaches_models_inside_the_summary(wm, mon
         assert start < message.content.index(INJECTION) < message.content.index("</conversation_summary>")
 
 
-def test_memory_text_never_enters_messages_or_summary(wm, monkeypatch):
-    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", BUDGET)
+def test_memory_text_never_enters_messages_or_summary(wm, monkeypatch, small):
     wm.summarizer.behaviour = lambda request, n: AIMessage(content=request[1]["content"])
     values, _ = run_until_dropped(wm)
     assert all(MEMORY_MARKER not in m.content for m in values["messages"])
@@ -364,3 +369,40 @@ def test_memory_text_never_enters_messages_or_summary(wm, monkeypatch):
     assert all(MEMORY_MARKER not in r[1]["content"] for r in wm.summarizer.requests)
     # It did reach the answer prompt, as before.
     assert MEMORY_MARKER in wm.model.answer_inputs[-1][0]["content"]
+
+
+# ── The answer step's view ───────────────────────────────────────────────────
+
+def test_answer_model_gets_old_answers_without_citations(wm):
+    first = wm.run("what method does the paper use?")
+    wm.run("and how is it evaluated?")
+    assert "[Source: Paper A]" in first["answer"]
+    answer_input = wm.model.answer_inputs[-1]
+    old = [m for m in answer_input[1:-1] if isinstance(m, AIMessage)]
+    assert old and all("[Source:" not in m.content for m in old)
+    agent_old = [m for m in wm.agent.inputs[-1] if isinstance(m, AIMessage) and m.content.startswith("Answer")]
+    assert agent_old and "[Source: Paper A]" in agent_old[0].content  # the agent's view is as before
+    stored = wm.graph.get_state({"configurable": {"thread_id": "t1"}}).values["messages"]
+    assert "[Source: Paper A]" in stored[1].content  # and so is the thread
+
+
+@pytest.mark.parametrize("route", ["retrieve", "direct_answer"])
+def test_answer_prompt_limits_history_to_resolving_references(wm, route):
+    wm.run("first question", route=route)
+    first_system = wm.model.answer_inputs[-1][0]["content"]
+    assert rag_graph.HISTORY_USE_RULE not in first_system  # no history, no rule
+    wm.run("what about the second one?", route=route)
+    system = wm.model.answer_inputs[-1][0]["content"]
+    assert rag_graph.HISTORY_USE_RULE in system
+    assert (rag_graph.HISTORY_GROUNDING_RULE in system) == (route == "retrieve")
+
+
+def test_answer_window_has_its_own_smaller_budget(wm, monkeypatch):
+    monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", ANSWER_BUDGET)  # the agent keeps 6000
+    for i in range(8):
+        values = wm.run(question(i))
+    agent_turns = sum(isinstance(m, HumanMessage) for m in wm.agent.inputs[-1][1:]) - 1
+    answer_turns = sum(isinstance(m, HumanMessage) for m in wm.model.answer_inputs[-1][1:-1])
+    assert agent_turns == 7 and answer_turns < agent_turns
+    assert count_tokens_approximately(history_part(wm.model.answer_inputs[-1], answer=True)) <= ANSWER_BUDGET
+    assert values["memory_debug"]["history_tokens"] <= ANSWER_BUDGET
