@@ -263,8 +263,9 @@ answer. An answer with no list uses the first sentence that names a series after
 - **How it's used:**
   - the search agent gets a standalone query (`explain this in simpler words: <item>`);
   - the answer prompt gets the item in an escaped `<referenced_item>` block, with a rule to
-    explain that item from the retrieved documents, and the user's own message as the question;
-  - the stored message, and the length request it carries, stay as typed.
+    explain that item from the retrieved documents, and the same standalone question in place of
+    "the second one", so an earlier list cannot claim the ordinal;
+  - the stored message stays as typed, and the answer length is read from it.
 - **Where to see it:** `memory_debug.followup_ref` shows `ordinal`, `resolved`, `reason`
   (`no_previous_answer`, `no_list`, `too_few_items` or `flagged`) and a short `preview`.
 

@@ -678,7 +678,8 @@ def test_second_one_puts_the_second_item_in_the_search_and_the_answer_prompt(wm,
     system, prompt = wm.model.answer_inputs[-1][0]["content"], wm.model.answer_inputs[-1][-1]["content"]
     block = prompt.split("<referenced_item>\n", 1)[1].split("\n</referenced_item>", 1)[0]
     assert block == "Beta: sparse retrieval with BM25 term weights."
-    assert prompt.endswith(f"Question: {message}")  # the user's own words
+    # The item replaces the ordinal, so an earlier list cannot claim "the second one".
+    assert prompt.endswith("Question: explain this in simpler words: Beta: sparse retrieval with BM25 term weights.")
     assert "Explain THAT item" in system
 
     assert values["memory_debug"]["followup_ref"] == {
@@ -719,7 +720,24 @@ def test_length_still_comes_from_the_message(wm, monkeypatch):
     assert values["memory_debug"]["followup_ref"]["resolved"]
     assert values["memory_debug"]["length_mode"] == "short"
     assert values["memory_debug"]["length_source"] != "preference"
-    assert wm.model.answer_inputs[-1][-1]["content"].endswith("Question: explain the first one in short")
+    assert wm.model.answer_inputs[-1][-1]["content"].endswith(
+        "Question: explain this in short: Alpha: dense retrieval with dual encoders.")
+
+
+def test_question_line_names_the_item_and_length_still_comes_from_the_message(wm, monkeypatch):
+    """Live smoke run, turn 4: with "the second one" in the Question line the
+    model explained the second item of an earlier list."""
+    previous_answer_is(wm, monkeypatch, "Three options are compared.\n\n"
+                                        "- **Alpha**: dense retrieval with dual encoders.\n"
+                                        "- **Beta**: an in-depth walkthrough of BM25 term weights.\n"
+                                        "- **Gamma**: hybrid retrieval.")
+    values = wm.run("explain the second one in simpler words")
+    question = wm.model.answer_inputs[-1][-1]["content"].rsplit("Question: ", 1)[1]
+    assert "Beta: an in-depth walkthrough of BM25 term weights" in question
+    assert "second one" not in question
+    # "in-depth" is in the item, not the message: the length is the message's.
+    assert values["memory_debug"]["length_mode"] == "default"
+    assert "ONLY to the item in <referenced_item>" in wm.model.answer_inputs[-1][0]["content"]
 
 
 def test_markup_in_an_item_is_escaped_in_the_answer_prompt(wm, monkeypatch):

@@ -726,10 +726,13 @@ def generate_answer_node(state: RAGState) -> dict:
     history_updates: dict = {}
     history_debug: dict = {}
     # A resolved "explain the first one": the item, as untrusted data, and the
-    # user's own words as the question (query holds the standalone search query).
+    # question with the item in place of the ordinal ("explain this in simpler
+    # words: <item>"). With the raw "the second one" the model picked the
+    # second item of an earlier list (live smoke run, turn 4). Length is still
+    # read from the user's own message (_with_length_check).
     ref = state.get("followup_ref") or {}
     reference = f"{followup.referenced_item_block(ref['item'])}\n\n" if ref.get("resolved") else ""
-    question = _latest_user_message(state) if reference else query
+    question = ref["standalone"] if reference else query
 
     if route == "retrieve":
         searched = state.get("retrieval_attempts", 0) >= 1
