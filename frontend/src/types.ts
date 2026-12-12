@@ -66,6 +66,7 @@ export type ChatStreamEvent =
   | { type: "token"; content: string }
   | { type: "stage"; node: string; label: string }
   | { type: "blocked"; message: string }
+  | { type: "error"; message: string }
   | {
       type: "done";
       answer?: string;

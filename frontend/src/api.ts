@@ -37,26 +37,34 @@ function authHeaders(extra?: Record<string, string>): Record<string, string> {
   };
 }
 
-/** FastAPI reports errors as {detail: string}; fall back to raw text. */
-async function errorMessage(res: Response): Promise<string> {
+/** FastAPI reports errors as {detail: string}; a busy thread as {code, message}.
+ * Falls back to raw text. */
+async function errorBody(res: Response): Promise<{ message: string; code?: string }> {
   const raw = await res.text().catch(() => "");
   try {
     const parsed = JSON.parse(raw);
-    if (typeof parsed?.detail === "string") return parsed.detail;
+    if (typeof parsed?.detail === "string") return { message: parsed.detail };
     if (Array.isArray(parsed?.detail) && parsed.detail[0]?.msg) {
-      return String(parsed.detail[0].msg).replace(/^Value error,\s*/, "");
+      return { message: String(parsed.detail[0].msg).replace(/^Value error,\s*/, "") };
+    }
+    if (typeof parsed?.message === "string") {
+      return { message: parsed.message, code: typeof parsed.code === "string" ? parsed.code : undefined };
     }
   } catch {
     /* not JSON */
   }
-  return raw || `Request failed: ${res.status}`;
+  return { message: raw || `Request failed: ${res.status}` };
 }
 
 /** A 429 from the rate limiter; its message is already friendly and says when to retry. */
 export class RateLimitError extends Error {}
 
+/** A 409: this chat is still answering another request. Nothing was sent. */
+export class ThreadBusyError extends Error {}
+
 async function requestError(res: Response): Promise<Error> {
-  const message = await errorMessage(res);
+  const { message, code } = await errorBody(res);
+  if (res.status === 409 && code === "thread_busy") return new ThreadBusyError(message);
   if (res.status !== 429) return new Error(message);
   const retry = res.headers.get("Retry-After");
   const hint = retry && !/try again/i.test(message) ? ` Try again in ${retry} s.` : "";
