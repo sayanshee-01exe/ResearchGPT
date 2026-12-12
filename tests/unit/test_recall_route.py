@@ -21,6 +21,8 @@ RECALL = [
     "what did you tell me about the limitations at the start?",
     "What did you say about GRPO earlier?",
     "what did you mention before about the dataset",
+    "what did you tell me about quantum computing?",
+    "What did you say about the datasets?",
     "What did you explain first?",
     "what did we discuss?",
     "What did we talk about so far?",

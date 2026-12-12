@@ -132,12 +132,13 @@ _COLLECTION_QUESTION_RE = re.compile(
 # start?"). The papers cannot answer them, so they go to recall_answer.
 # Every phrase needs a conversation cue (you, we, our/this chat), so
 # "what did the authors say..." and "summarize the paper" stay paper
-# questions, and "what did you mean by X" stays a follow-up.
+# questions, and "what did you mean by X" stays a follow-up. "What did you
+# tell me about X" needs no time cue: what you said is in the chat or nowhere.
 _EARLIER = r"(?:earlier|before|previously|at\s+the\s+(?:start|beginning)|first)"
 _CHAT = r"(?:chat|conversation|discussion|session|thread)"
 _RECALL_QUESTION_RE = re.compile(
     rf"""(
-        \bwhat\s+did\s+you\s+(?:tell|say|mention|explain)\b[^?]*\b{_EARLIER}\b
+        \bwhat\s+did\s+you\s+(?:tell|say|mention|explain)\b
       | \bwhat\s+(?:did|have)\s+we\s+(?:discuss|discussed|talk|talked|cover|covered)\b
       | \byou\s+(?:said|told\s+me)\b[^?]*\b{_EARLIER}\b
       | \b(?:earlier|before|previously)\s+in\s+(?:this|our|the)\s+{_CHAT}\b

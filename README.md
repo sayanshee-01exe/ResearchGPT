@@ -596,6 +596,26 @@ marked `live` and skipped by default. `uv run pytest -m live tests/redteam` runs
 answer's shape with `tests/format_lint.py` (bullets or headings, no titles in backticks, no
 repeated `[Source: ...]` within a section).
 
+**Scripted conversation.** `tests/conversation_script.py` holds a small synthetic paper (FooNet)
+and the 14-turn conversation we used to test by hand:
+- limitations, then "explain the first one";
+- baselines, then "explain the second one";
+- "explain the first paper" and "explain the first step in the paper";
+- datasets, the loss function, the contribution "in detail";
+- three recall questions and one paper question;
+- "explain the first one" as the first message of a new thread.
+
+It checks `memory_debug` and keywords in each answer, and prints a table of turn, route,
+retrieval attempts, follow-up, length and summary.
+- `tests/unit/test_conversation_script.py` runs it hermetically with fake models, on every
+  `uv run pytest`.
+- `uv run pytest -m live tests/live/test_conversation_smoke.py -s` runs it against the real
+  model, graph and Qdrant (`.env`):
+  - history budgets 800/400 and memory off;
+  - a temp checkpoint DB;
+  - one throwaway collection `papeer_smoke_<uuid>`, deleted at the end;
+  - about 55 calls.
+
 ### Running Evaluation
 
 ```bash
