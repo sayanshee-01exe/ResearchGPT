@@ -175,7 +175,8 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `HISTORY_MAX_TOKENS` | `6000` | Most tokens of earlier conversation sent to the search agent per call (approximate count; the system prompt is not included) |
 | `HISTORY_ANSWER_MAX_TOKENS` | `2000` | Most tokens of earlier conversation sent to the answer model per call (the answer prompt itself is not included) |
 | `HISTORY_SUMMARY_MAX_WORDS` | `150` | Longest summary of the turns that no longer fit |
-| `HISTORY_SUMMARY_TIMEOUT_S` | `6` | The summary call (`gpt-5-mini` at minimal reasoning effort) is abandoned after this; the answer goes on without it (one attempt per turn, no retries) |
+| `HISTORY_SUMMARY_TIMEOUT_S` | `6` | The summary call is abandoned after this; the answer goes on without it (one attempt per turn, no retries) |
+| `HISTORY_SUMMARY_MODEL` | `gpt-5.4-mini` | Model that writes the summary, called with reasoning effort `none` (another model must accept that) |
 
 ---
 
@@ -204,8 +205,8 @@ with LangChain's `count_tokens_approximately`.
 - History is only ever cut where a turn starts, so a tool call is never separated from its results.
 
 **The summary.** When older turns no longer fit the answer model's window, one call to
-`gpt-5-mini` (the session-naming model, at minimal reasoning effort) folds them and the previous
-summary into `conversation_summary`. That summary is stored in the checkpoint, never in the messages.
+`HISTORY_SUMMARY_MODEL` (`gpt-5.4-mini`, with reasoning effort `none`) folds them and the
+previous summary into `conversation_summary`. That summary is stored in the checkpoint, never in the messages.
 - It only runs when turns are actually dropped.
 - It covers everything older than the answer window, so the answer model has no gap. The search
   agent's larger window may repeat a few summarised turns in full.

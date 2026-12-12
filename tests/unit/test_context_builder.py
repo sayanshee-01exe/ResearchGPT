@@ -360,7 +360,7 @@ def test_failed_summary_keeps_the_turns_that_fit(monkeypatch):
     assert not any(isinstance(m, SystemMessage) for m in answer_sent)  # no summary to send
 
 
-def test_summary_client_is_minimal_effort_and_bounded():
+def test_summary_client_is_no_reasoning_and_bounded():
     llm = context.summary_llm
-    assert llm.model_name == "gpt-5-mini" and llm.reasoning_effort == "minimal"
+    assert llm.model_name == "gpt-5.4-mini" and llm.reasoning_effort == "none"
     assert llm.request_timeout == context.HISTORY_SUMMARY_TIMEOUT_S == 6 and llm.max_retries == 0

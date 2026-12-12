@@ -52,6 +52,7 @@ os.environ.update({
     "HISTORY_ANSWER_MAX_TOKENS": "2000",
     "HISTORY_SUMMARY_MAX_WORDS": "150",
     "HISTORY_SUMMARY_TIMEOUT_S": "6",
+    "HISTORY_SUMMARY_MODEL": "gpt-5.4-mini",
 })
 
 import pytest  # noqa: E402

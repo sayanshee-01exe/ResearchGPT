@@ -266,16 +266,28 @@ def build_history(
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 
-# The same small model as session naming (api._rename_llm). It is a reasoning
-# model; minimal effort is enough for a summary and keeps it fast. Bounded
-# twice: the client gives up after the timeout, and the caller stops waiting.
-SUMMARY_MODEL = "gpt-5-mini"
-summary_llm = ChatOpenAI(
-    model=SUMMARY_MODEL,
-    reasoning_effort="minimal",
-    timeout=HISTORY_SUMMARY_TIMEOUT_S,
-    max_retries=0,
-)
+# A small reasoning model; no reasoning is needed for a summary and keeps it
+# fast ("none", verified live on gpt-5.4-mini; a replacement model must accept
+# it). Bounded twice: the client gives up after the timeout, and the caller
+# stops waiting.
+DEFAULT_SUMMARY_MODEL = "gpt-5.4-mini"
+SUMMARY_MODEL = os.environ.get("HISTORY_SUMMARY_MODEL", DEFAULT_SUMMARY_MODEL)
+SUMMARY_REASONING_EFFORT = "none"
+
+
+def make_summary_llm(**client_options) -> ChatOpenAI:
+    """The summary client, built in one place so a test can check exactly
+    what production sends (client_options: test transport only)."""
+    return ChatOpenAI(
+        model=SUMMARY_MODEL,
+        reasoning_effort=SUMMARY_REASONING_EFFORT,
+        timeout=HISTORY_SUMMARY_TIMEOUT_S,
+        max_retries=0,
+        **client_options,
+    )
+
+
+summary_llm = make_summary_llm()
 _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="history-summary")
 
 SUMMARY_SYSTEM = (
@@ -337,7 +349,8 @@ def _summary_failure(error: Exception | None) -> tuple[str, str]:
     if isinstance(error, (TimeoutError, openai.APITimeoutError)):
         return "timeout", f"no reply within {HISTORY_SUMMARY_TIMEOUT_S:g}s ({type(error).__name__})"
     # Exception text only (never the conversation), redacted and bounded.
-    return "error", redact(f"{type(error).__name__}: {error}")[:300]
+    # 600 characters fit an OpenAI error body whole (message, param, code).
+    return "error", redact(f"{type(error).__name__}: {error}")[:600]
 
 
 def _not_summarised(dropped: list[list[BaseMessage]], covered: str | None) -> list[list[BaseMessage]]:
