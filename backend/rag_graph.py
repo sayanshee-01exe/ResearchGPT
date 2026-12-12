@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from tavily import TavilyClient
 
 from backend import memory
-from backend.context import REWRITE_ID_PREFIX, prune_removals
+from backend.context import REWRITE_ID_PREFIX, prepare_history, prune_removals
 from backend.guardrails.format_check import check_length_limits, decide_length_mode
 from backend.guardrails.output import check_citations, redact
 from backend.guardrails.titles import clean_web_title
@@ -420,9 +420,12 @@ def agent_node(state: RAGState) -> dict:
     lm = llm if current_attempts >= MAX_RETRIEVAL_ATTEMPTS else retrieval_llm
     hint = state.get("memory_hint") or ""
     system = f"{RETRIEVE_SYSTEM}\n\n{MEMORY_HINT_PREFIX}{hint}" if hint else RETRIEVE_SYSTEM
-    messages = [{"role": "system", "content": system}] + state["messages"]
+    # This turn whole (it holds the tool results), older turns within the budget.
+    history, updates, history_debug = prepare_history(state, include_current=True)
+    messages = [{"role": "system", "content": system}] + history
     response = lm.invoke(messages)
-    updates: dict = {"messages": [response]}
+    updates["messages"] = [response]
+    updates["memory_debug"] = {**(state.get("memory_debug") or {}), **history_debug}
     if getattr(response, "tool_calls", None):
         updates["retrieval_attempts"] = current_attempts + 1
     return updates
@@ -579,6 +582,9 @@ def generate_answer_node(state: RAGState) -> dict:
     query = state["query"]
     # Titles the answer may cite; set only when the model answered from docs.
     cited_titles: list[str] | None = None
+    # Earlier turns for the model-written answers; this turn is in the prompt.
+    history_updates: dict = {}
+    history_debug: dict = {}
 
     if route == "retrieve":
         if state.get("is_relevant") is False and state.get("rewrite_count", 0) >= 1:
@@ -623,11 +629,11 @@ def generate_answer_node(state: RAGState) -> dict:
                 # formatting defaults and any <skills> structure above it.
                 if _has_answer_preference(state):
                     system = f"{system}\n\n{ANSWER_PREFERENCE_RULE}"
+                history, history_updates, history_debug = prepare_history(state, include_current=False)
                 answer = llm.invoke(
-                    [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": prompt},
-                    ]
+                    [{"role": "system", "content": system}]
+                    + history
+                    + [{"role": "user", "content": prompt}]
                 ).content
                 cited_titles = [d.metadata.get("title") or "Untitled" for d in docs]
 
@@ -667,18 +673,21 @@ def generate_answer_node(state: RAGState) -> dict:
             # The preference rule last, as on the retrieve route.
             if _has_answer_preference(state):
                 system = f"{system}\n\n{ANSWER_PREFERENCE_RULE}"
-        answer = llm.invoke([
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
-        ]).content
+        history, history_updates, history_debug = prepare_history(state, include_current=False)
+        answer = llm.invoke(
+            [{"role": "system", "content": system}]
+            + history
+            + [{"role": "user", "content": prompt}]
+        ).content
 
     if cited_titles is not None:
         answer = check_citations(answer, cited_titles)
     answer = redact(answer)
     return {
+        **history_updates,
         "answer": answer,
         "messages": [AIMessage(content=answer)],
-        "memory_debug": _with_length_check(state, answer),
+        "memory_debug": {**_with_length_check(state, answer), **history_debug},
     }
 
 
@@ -720,7 +729,15 @@ def prune_history_node(state: RAGState) -> dict:
     """Last node on every route: the thread keeps only each turn's user
     message and final answer (backend/context.py). Runs after the answer, so
     the agent has its tool messages for as long as the turn needs them."""
-    return {"messages": prune_removals(state.get("messages") or [], state.get("turn_start_id"))}
+    debug = dict(state.get("memory_debug") or {})
+    # Shown in Graph state on every turn; 0 when no model got history
+    # (list_papers, verify_claim).
+    for key, default in (("history_tokens", 0), ("dropped_turns", 0), ("summary_status", "none")):
+        debug.setdefault(key, default)
+    return {
+        "messages": prune_removals(state.get("messages") or [], state.get("turn_start_id")),
+        "memory_debug": debug,
+    }
 
 
 # ── Graph ─────────────────────────────────────────────────────────────────────

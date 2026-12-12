@@ -19,11 +19,11 @@ os.environ["TAVILY_API_KEY"] = "tvly-test-dummy"
 # Default memory DB outside the repo. Each test still gets its own (see the
 # memory_db fixture); this only catches a background thread that outlives it.
 os.environ["PAPEER_MEMORY_DB"] = os.path.join(tempfile.mkdtemp(prefix="papeer-test-"), "memory.db")
-# Memory and guardrail settings: drop whatever the shell provides, then pin
+# Memory, guardrail and history settings: drop whatever the shell provides, then pin
 # the documented defaults. Being set, they also stop load_dotenv() in the
 # backend from bringing back a developer's .env values, so every run sees one
 # config.
-_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_", "RATE_")
+_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_", "RATE_", "HISTORY_")
 for _name in [name for name in os.environ if name.startswith(_PINNED_PREFIXES)]:
     del os.environ[_name]
 os.environ.update({
@@ -48,6 +48,9 @@ os.environ.update({
     "MEMORY_TURN_LOG_MAX_DAYS": "30",
     "MEMORY_QDRANT_TIMEOUT_S": "2",
     "MEMORY_EMBED_TIMEOUT_S": "2",
+    "HISTORY_MAX_TOKENS": "6000",
+    "HISTORY_SUMMARY_MAX_WORDS": "150",
+    "HISTORY_SUMMARY_TIMEOUT_S": "2",
 })
 
 import pytest  # noqa: E402
