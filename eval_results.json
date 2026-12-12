@@ -1,217 +1,217 @@
 [
   {
     "input": "How do Moltbot's native 9+ channels and device-agnostic access improve everyday AI usability?",
-    "actual_output": "Moltbot’s native multi-channel support is a major usability advantage because it lets people interact with the assistant through the messaging apps they already use every day, rather than forcing them into a new proprietary web app. It supports 9+ channels, including WhatsApp, Telegram, Discord, Slack, Signal, iMessage, Microsoft Teams, Matrix, WebChat, and native macOS/iOS/Android apps.\n\nThis creates a device-agnostic, omnichannel experience: users can start a task on one platform and continue it from another, whether they’re on a phone, desktop, or tablet. The result is much more flexible access to the same AI assistant across contexts and devices. For example, one user reportedly built an entire website from a phone via Telegram, showing that Moltbot is usable even in mobile-first, on-the-go situations.\n\nPractical benefits for daily use include:\n- Access from familiar apps users already check constantly\n- Seamless use across devices and operating systems\n- Lower friction for quick actions and follow-ups\n- Better fit for real-world workflows, since the assistant is available wherever the user already communicates\n- Continuous interaction without needing to switch to a separate interface\n\nOverall, Moltbot’s omnichannel design makes AI assistance feel more embedded in daily life, turning it from a separate tool into something that can be used naturally throughout the day.",
+    "actual_output": "Moltbot’s native 9+ channel support makes it easier to use the assistant wherever you already communicate, instead of forcing you into a separate app or browser tab.\n\n### Why it helps\n- **Familiar surfaces:** You can talk to Moltbot in WhatsApp, Telegram, Slack, Discord, Signal, iMessage, Teams, Matrix, web chat, and mobile apps, so there’s less friction to start using it.\n- **Device-agnostic access:** Because it works across phone, desktop, and web, you can continue the same task from any device without switching workflows.\n- **Always-on collaboration:** The report frames this as “interact from any device, anywhere,” which makes Moltbot feel like a persistent assistant rather than a one-off chatbot.\n- **Practical convenience:** Users can do things like managing a website or business tasks from a phone, showing that the interface follows the user’s daily habits instead of the other way around. [Source: Openclaw_Research_Report]",
     "success": false,
     "metrics": [
       {
         "name": "Contextual Precision",
-        "score": 0.8734126984126983,
+        "score": 1.0,
         "passed": true,
-        "reason": "The score is 0.87 because most relevant nodes in retrieval contexts are ranked near the top: node 1 says Moltbot \"integrates natively with messaging platforms users already employ daily\" and lists the supported channels, node 2 explains users can interact \"from any device, anywhere,\" and node 4 adds persistent memory, all of which directly support everyday usability. It is not higher because irrelevant nodes still appear within the ranking, such as node 3, which is only a general overview about Moltbot being \"one of the most viral open-source AI projects\" and mentions \"security concerns\" and \"deployment complexities\" without answering the usability question, and node 8, which is just source references and does not help. Still, the score remains high because the irrelevant nodes are relatively few and the strongest matching nodes are placed before them, so the useful retrieval contexts are mostly ranked above the irrelevant ones."
+        "reason": "The score is 1.00 because the relevant nodes in retrieval contexts are ranked at the top: nodes 1–4 directly explain how Moltbot’s native 9+ channels and device-agnostic access improve everyday usability with phrases like \"multi-channel messaging integration,\" \"Supported Channels: WhatsApp... Telegram, Discord, Slack, Signal, iMessage, Microsoft Teams, Matrix, WebChat, macOS/iOS/Android apps,\" and \"Users interact through tools they already use daily rather than learning new interfaces.\" The irrelevant node appears only at rank 5 and is correctly placed lower because it is just a citation/reference entry and does not explain the usability benefit."
       },
       {
         "name": "Contextual Recall",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because sentence 1 is fully supported by node 1 in the retrieval context (messaging apps across channels, device-agnostic use, and access from anywhere), and sentence 2 is supported by node 1 and node 5 (persistent long-term memory/continuity), with node 4 further reinforcing real-work convenience through the tea business example; there are no unsupported sentences."
+        "reason": "The score is 1.00 because sentence 1 is fully supported by node 1 and node 2 in retrieval context, which cover the familiar messaging apps, device-agnostic access, and using the same assistant from anywhere on any device; sentence 2 is also supported by node 2 through persistent long-term memory across sessions; sentence 3 is supported by node 2 and node 3 with the example of building a website from a phone via Telegram and other real-work productivity examples. Great coverage overall!"
       },
       {
         "name": "Contextual Relevancy",
-        "score": 0.5909090909090909,
+        "score": 0.5185185185185185,
         "passed": false,
-        "reason": "The score is 0.59 because the context does support the user’s question with details like Moltbot’s “native 9+ messaging platforms simultaneously” and that users can interact “from any device, anywhere, using familiar interfaces,” but a lot of the retrieved material is off-target, focusing instead on things like “persistent memory,” “security concerns,” and “virality and GitHub stars.” So it’s partially relevant, but not tightly focused on everyday usability."
+        "reason": "The score is 0.52 because the context does connect to usability through “Moltbot natively supports 9+ messaging platforms simultaneously” and “This multi-channel approach enables users to interact with their AI assistant from any device, anywhere, using familiar interfaces,” but much of the retrieval is still off-target, focusing on “popularity and GitHub stars,” “security concerns, trademark disputes, and deployment complexities,” and other unrelated details. So it only partially answers how native 9+ channels and device-agnostic access improve everyday AI usability."
       },
       {
         "name": "Answer Relevancy",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the response stayed fully focused on how Moltbot’s native 9+ channels and device-agnostic access improve everyday AI usability, with no irrelevant statements. It deserves the highest score since everything directly addressed the input."
+        "reason": "The score is 1.00 because the response is fully relevant to the question and contains no irrelevant statements. It directly addresses how Moltbot's native 9+ channels and device-agnostic access improve everyday AI usability."
       },
       {
         "name": "Faithfulness",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because there are no contradictions between the actual output and the retrieval context, so the response is fully faithful and aligned."
+        "reason": "The score is 1.00 because there are no contradictions, so the actual output appears fully consistent with the retrieval context. Great job!"
       }
     ]
   },
   {
     "input": "List Moltbot's cross-session memory types and infer how they enable stateful collaboration.",
-    "actual_output": "Moltbot’s cross-session memory types include:\n\n- Previous conversations and interaction history\n- User preferences and working patterns\n- Ongoing project context and state\n- Custom instructions and behavioral guidelines\n- File locations and system configurations\n\nThese memory types enable **stateful collaboration** by letting Moltbot retain and reuse context across sessions instead of starting fresh each time. In practice, that means it can:\n\n- continue work on an ongoing project without repeated re-explanation\n- adapt to the user’s habits and preferences over time\n- remember where files and configurations are located\n- follow persistent instructions consistently\n- pick up conversations days or weeks later with continuity\n\nSo, rather than acting like a stateless chatbot that only answers isolated prompts, Moltbot behaves more like a long-term collaborative partner that can maintain context, track progress, and support work across time.",
+    "actual_output": "Moltbot’s cross-session memory lets it keep context between chats, so users can work with it more like a persistent collaborator than a reset-every-time chatbot.  \n\n- **Previous conversations and interaction history**: It remembers what was said before, so follow-up requests can build on prior decisions instead of starting from zero.  \n- **User preferences and working patterns**: It learns how a user likes to work, which helps it tailor responses, timing, and task handling to the user’s style.  \n- **Ongoing project context and state**: It keeps track of active work, so it can resume tasks, preserve progress, and avoid losing thread across sessions.  \n- **Custom instructions and behavioral guidelines**: It retains user-specific rules, which makes its behavior more consistent and better aligned with expectations.  \n- **File locations and system configurations**: It can remember where things are and how environments are set up, which supports continuity in technical or operational workflows.  \n\nThese memory types enable stateful collaboration by preserving the information needed to pick up where work left off, coordinate over time, and act with context rather than as a fresh session each time. [Source: Openclaw_Research_Report]",
     "success": false,
     "metrics": [
       {
         "name": "Contextual Precision",
-        "score": 0.6926190476190476,
+        "score": 0.5888888888888889,
         "passed": false,
-        "reason": "The score is 0.69 because several relevant nodes are ranked near the top—node 1 directly lists the needed memory types, node 3 says Moltbot maintains long-term memory across sessions, and node 5 adds storage details like 'Session histories and conversation logs' and 'API keys and credentials.' Node 7 also strongly supports the inference by stating that persistent memory transforms interaction from stateless question-answering to stateful collaboration. However, the score is not higher because irrelevant nodes are interleaved among these useful ones: node 2 focuses on 'Second Brain' usage rather than the full memory list, node 4 discusses 'Context Retention vs Privacy Concerns' and 'Delegation Boundaries,' node 6 is another partial repeat, node 9 is about 'Long-term uncertainties' and 'Productivity Transformation,' and node 10 is again only a partial 'Second Brain' discussion. These irrelevant nodes should be ranked lower than the clearly relevant retrieval contexts, but their placement between strong matches reduces the precision score."
+        "reason": "The score is 0.59 because relevant nodes in the retrieval contexts are not consistently ranked above irrelevant ones: node 1 is irrelevant since it discusses Moltbot being helpful and 'Second Brain' functionality but does not list the memory types, while node 2 is relevant because it directly contains the memory types 'Previous conversations and interaction history', 'User preferences and working patterns', 'Ongoing project context and state', 'Custom instructions and behavioral guidelines', and 'File locations and system configurations'. Node 3 is also relevant since it says 'All data persists locally on the user's filesystem' and 'Maintains isolated sessions with context and history', supporting how stateful collaboration works, but node 4 is irrelevant because it only covers 'Context Retention vs Privacy Concerns' and 'Conversations from days or weeks ago are still available' without enumerating the memory types. The score is not higher because an irrelevant node appears first and another irrelevant node is mixed in before all useful evidence, but it is still fairly good because the most directly useful node appears near the top and later nodes also reinforce the answer with quotes like 'long-term memory across sessions using local file storage'."
       },
       {
         "name": "Contextual Recall",
-        "score": 0.6666666666666666,
-        "passed": false,
-        "reason": "The score is 0.67 because sentence 1 is well supported by node 1 in retrieval context, which explicitly lists the memory types, and sentence 2 is partly supported by nodes 1 and 2 in retrieval context, which cover retaining context across days or weeks and remembering work/preferences; however, the exact wording about continuing work “without starting over each session” and “stateful collaboration” is not directly attributed to any node in retrieval context."
+        "score": 1.0,
+        "passed": true,
+        "reason": "The score is 1.00 because sentence 1 is fully backed by node(s) in retrieval context 1 and 2, which list the same memory types like previous conversations, user preferences, ongoing project state, custom instructions, and file/system details. Sentence 2 is also supported by node 4, which matches the idea of long-term memory across sessions and stateful collaboration. Great retrieval coverage all around."
       },
       {
         "name": "Contextual Relevancy",
-        "score": 0.33663366336633666,
+        "score": 0.5,
         "passed": false,
-        "reason": "The score is 0.34 because the context does include relevant memory details like \"Previous conversations and interaction history,\" \"User preferences and working patterns,\" and \"Ongoing project context and state,\" plus \"This persistent memory transforms the interaction model from stateless question-answering to stateful collaboration.\" However, much of the retrieval is still off-topic, focusing on unrelated items such as \"proactive capabilities,\" \"565+ community-developed skills,\" and \"Multi-Channel Communication Integration,\" so it only partially answers the request."
+        "reason": "The score is 0.50 because the context includes some directly relevant memory details like 'Previous conversations and interaction history,' 'User preferences and working patterns,' and 'This persistent memory transforms the interaction model from stateless question-answering to stateful collaboration.' However, much of the retrieval is off-topic, such as 'proactive capabilities,' 'Extensible Skills Ecosystem,' and 'Browser Control System,' so it only partially answers the request to list Moltbot's cross-session memory types and infer their role."
       },
       {
         "name": "Answer Relevancy",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the response fully and directly addresses the request with no irrelevant statements, clearly listing Moltbot's cross-session memory types and explaining how they support stateful collaboration. Great job staying focused and on topic."
+        "reason": "The score is 1.00 because the response fully addressed the request with no irrelevant statements, directly listing Moltbot's cross-session memory types and explaining how they support stateful collaboration."
       },
       {
         "name": "Faithfulness",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because there are no contradictions between the actual output and the retrieval context, so the response appears fully faithful. Great job!"
+        "reason": "The score is 1.00 because there are no contradictions, so the actual output appears fully faithful to the retrieval context."
       }
     ]
   },
   {
     "input": "Which LLM backends does Moltbot support, and how can users switch providers seamlessly?",
-    "actual_output": "Moltbot supports multiple LLM backends, including:\n\n- **Anthropic Claude** (Sonnet, Opus)\n- **OpenAI GPT-4** and **GPT-4 Turbo**\n- **Google Gemini**\n- **Local models via Ollama**\n- **Local models via LM Studio**\n- **AWS Bedrock integration**\n\nUsers can **switch between providers without reconfiguring the entire setup**, which lets them move seamlessly between backends for better **cost optimization** or **capability matching**.",
+    "actual_output": "Moltbot supports multiple LLM backends: Anthropic Claude (Sonnet, Opus), OpenAI GPT-4 and GPT-4 Turbo, Google Gemini, local models via Ollama, local models via LM Studio, and AWS Bedrock integration. Users can switch between providers without reconfiguring the whole setup, so they can change models for cost or capability needs with minimal disruption. [Source: Openclaw_Research_Report]",
     "success": false,
     "metrics": [
       {
         "name": "Contextual Precision",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the relevant answer is ranked first in the retrieval contexts node list, clearly stating Moltbot is \"model-agnostic\" and naming the supported backends: \"Anthropic Claude (Sonnet, Opus), OpenAI GPT-4 and GPT-4 Turbo, Google Gemini, Local models via Ollama, Local models via LM Studio, AWS Bedrock integration,\" while also explaining that users can switch providers \"without reconfiguring the entire setup.\" The remaining retrieval contexts nodes are irrelevant and should be ranked lower since they only discuss gateway/device coordination, browser control and storage, risks like \"Third-Party Data Leakage,\" and governance controls rather than backend support or seamless provider switching."
+        "reason": "The score is 1.00 because the relevant nodes in retrieval contexts are ranked first: node 1 directly lists Moltbot’s supported LLM backends with \"model-agnostic\" and \"Anthropic Claude (Sonnet, Opus), OpenAI GPT-4 and GPT-4 Turbo, Google Gemini, Local models via Ollama, Local models via LM Studio, AWS Bedrock integration,\" and node 2 confirms seamless switching with \"Users can switch between providers without reconfiguring the entire setup.\" The irrelevant nodes are already placed lower at nodes 3–5, where they discuss \"Cost Advantage,\" \"Third-Party Data Leakage,\" and storage/browser control instead of backend support or provider switching."
       },
       {
         "name": "Contextual Recall",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because sentence 1 is fully supported by node 1 in retrieval context, which explicitly states Moltbot is model-agnostic and lists the same LLM backends, and sentence 2 is also supported by node 1’s note that users can switch providers without reconfiguring the setup, enabling cost/capability optimization."
+        "reason": "The score is 1.00 because sentence 1 is fully supported by node 1 in node(s) in retrieval context, which states Moltbot is model-agnostic and lists the same backends, and sentence 2 is also supported by node 1, which says users can switch providers without reconfiguring the setup for cost or capability optimization."
       },
       {
         "name": "Contextual Relevancy",
-        "score": 0.06976744186046512,
+        "score": 0.06521739130434782,
         "passed": false,
-        "reason": "The score is 0.07 because most of the retrieval context is unrelated, such as \"Gateway control plane design,\" \"messaging platform integration,\" and \"Chrome/Chromium instance\" details, which do not answer the question. However, a small portion is relevant because it says Moltbot is a \"model-agnostic platform supporting multiple LLM backends\" and lists \"Anthropic Claude,\" \"OpenAI GPT-4 and GPT-4 Turbo,\" \"Google Gemini,\" \"Local models via Ollama,\" \"Local models via LM Studio,\" and \"AWS Bedrock integration,\" plus that users can \"switch between providers without reconfiguring the entire setup.\""
+        "reason": "The score is 0.07 because most retrieved text is unrelated, e.g. it discusses \"Gateway control plane design,\" \"iOS/Android nodes,\" and \"camera capture,\" which do not answer the question. Only a small portion is relevant, such as \"Moltbot operates as a model-agnostic platform supporting multiple LLM backends,\" the list of \"Anthropic Claude... OpenAI GPT-4... Google Gemini... Local models via Ollama... LM Studio... AWS Bedrock,\" and that \"Users can switch between providers without reconfiguring the entire setup.\""
       },
       {
         "name": "Answer Relevancy",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the response is fully relevant to the question and contains no irrelevant statements. It directly addresses the supported LLM backends and seamless provider switching clearly and on-topic."
+        "reason": "The score is 1.00 because the response fully addresses the question about Moltbot’s supported LLM backends and seamless provider switching without any irrelevant content. It can’t be higher because 1.00 already indicates a perfect match, and this answer stays completely on-topic."
       },
       {
         "name": "Faithfulness",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because there are no contradictions, so the actual output appears fully aligned with the retrieval context. Great job!"
+        "reason": "The score is 1.00 because there are no contradictions between the actual output and the retrieval context, so the response appears fully faithful and well-aligned."
       }
     ]
   },
   {
     "input": "Compare local vs VPS Moltbot tradeoffs: privacy, latency, uptime, cost, security, hardware access.",
-    "actual_output": "Here’s the tradeoff comparison from the report:\n\n## Local deployment\n- **Privacy:** Best option. All data stays on user-controlled hardware with **zero cloud provider access**.\n- **Latency:** **Lower latency** because commands and file operations run locally with no network round-trips.\n- **Uptime:** Depends on your own hardware, power, and internet. Vulnerable to **power outages, connectivity interruptions, and accidental shutdowns**.\n- **Cost:** **No hosting fees** after hardware purchase; only electricity, which is described as negligible for idle use.\n- **Security:** You avoid VPS-provider access, but risks shift to your side: **physical device security, malware, and home network breaches**.\n- **Hardware access:** **Best access** to local devices, USB peripherals, and internal network resources.\n\n## VPS deployment\n- **Privacy:** Weaker than local. The **VPS provider has theoretical access to all data and credentials**.\n- **Latency:** Slightly higher due to network round-trips, especially for local file/system actions.\n- **Uptime:** **Better uptime**. VPS gives **24/7 availability**, with redundant power, networking, and environmental controls.\n- **Cost:** Typically **$5–24/month** for hosting, plus API costs.\n- **Security:** Exposed to **internet scanning, exploitation, and reverse-proxy misconfiguration risks**. Cloud removes some home-side burdens, but introduces provider and internet-exposure risks.\n- **Hardware access:** Limited. No direct access to your local USB devices or internal home network resources.\n\n## Overall recommendation from the report\nA **hybrid setup** is recommended:\n- **VPS for automation** and always-on tasks like backups, GitHub notifications, and server monitoring.\n- **Local for sensitive tasks** that need maximum privacy or local hardware access.\n\nIf you want, I can also turn this into a compact table.",
+    "actual_output": "Moltbot’s report recommends a **hybrid approach** because local and VPS deployments optimize different priorities.  \n\n### Local deployment\n- **Privacy:** All data stays on user-controlled hardware with zero cloud-provider access, which is best for sensitive personal or business information.\n- **Latency:** Local execution avoids network round-trips, so file operations and system commands are faster.\n- **Hardware access:** It has direct access to USB peripherals and internal network resources, which cloud instances usually lack.\n- **Cost:** There are no recurring hosting fees after the initial hardware purchase, aside from electricity.\n- **Security:** Physical device security, malware risk, and home-network exposure become the main concerns; there is also no sandboxing, so compromised commands can affect the whole machine. [Source: Openclaw_Research_Report]\n\n### VPS deployment\n- **Privacy:** A VPS provider has theoretical access to data and credentials, so privacy is weaker than local.\n- **Latency:** Network round-trips make it slower for local file and system operations than an on-device setup.\n- **Uptime:** VPS is better for 24/7 operation because it is independent of personal computer uptime and benefits from data-center redundancy.\n- **Cost:** A small VPS is typically about `$5-24/month`, and the report notes `$5/month` can be enough for personal use.\n- **Security:** Internet-exposed instances can be scanned or exploited, and reverse-proxy misconfigurations can bypass authentication. [Source: Openclaw_Research_Report]\n\n### Bottom line\n- **Use local:** When privacy and hardware access matter most.\n- **Use VPS:** When reliability, remote access, and always-on automation matter most.\n- **Best fit:** The report suggests **VPS for automation** and **local for sensitive tasks**. [Source: Openclaw_Research_Report]",
     "success": true,
     "metrics": [
       {
         "name": "Contextual Precision",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the retrieval contexts are perfectly ordered: every node in retrieval contexts is relevant to the local vs VPS Moltbot tradeoffs, so there are no irrelevant nodes that should be ranked lower. The top-ranked node in retrieval contexts already supports the key local benefits with \"Maximum Privacy\" and \"Lower Latency,\" and the next nodes in retrieval contexts continue with matching tradeoffs like \"VPS provider has theoretical access to all data and credentials\" and \"VPS for automation... locally... for sensitive tasks.\" Since even later nodes in retrieval contexts still reinforce cost, uptime, security, and hardware access, the ranking is fully aligned with the input and cannot be higher."
+        "reason": "The score is 1.00 because all retrieval context nodes are relevant and already ranked appropriately, so there are no irrelevant nodes that should be pushed lower. Node 1 is strong because it says \"VPS for automation\" and \"Local for sensitive tasks\" with \"maximum privacy or local resource access,\" directly matching the local vs VPS tradeoffs. Node 2 also stays highly relevant by repeating \"VPS for automation\" and \"Local for sensitive tasks.\" Nodes 3 and 4 clearly support the comparison with \"Maximum Privacy,\" \"Zero Hosting Costs,\" \"Lower Latency,\" \"Hardware Access,\" and \"24/7 Availability,\" \"Reliability,\" \"Remote Access,\" and \"Scalability.\" Nodes 5 and 6 add useful cost, security, and sovereignty details such as \"VPS: $5/month instances sufficient,\" \"Electricity: Negligible for local deployment,\" and \"data sovereignty,\" so the ranking is excellent as-is."
       },
       {
         "name": "Contextual Recall",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because every sentence in the expected output is grounded in the retrieval context: sentence 1 aligns with node 1 and node 2, sentence 2 with node 2, sentence 3 with node 3, sentence 4 with node 4, sentence 5 with node 5, sentence 6 with node 6, sentence 7 with node 7, sentence 8 with node 8, sentence 9 with node 9, sentence 10 with node 10, sentence 11 with node 11, sentence 12 with node 12, and the bottom-line sentences 13–15 are directly reflected by nodes 13–15. Great coverage overall!"
+        "reason": "The score is 1.00 because every sentence in the expected output is supported by the retrieval context: sentence 1 aligns with node 1/2 on local deployment privacy, lower latency, uptime tradeoffs, no recurring fees, security risks, and hardware access; sentence 2 aligns with node 1/4 on VPS privacy, latency, uptime, cost, security, and limited hardware access; sentence 3 is backed by node 7 and node 2/6 on the bottom-line recommendation to prefer local for privacy/latency/hardware access, VPS for always-on automation and reliability, and a hybrid approach. Great coverage throughout."
       },
       {
         "name": "Contextual Relevancy",
-        "score": 0.9705882352941176,
+        "score": 0.8059701492537313,
         "passed": true,
-        "reason": "The score is 0.97 because the context is highly aligned with the prompt’s local vs VPS tradeoffs, directly covering privacy, latency, uptime, cost, security, and hardware access through statements like 'Maximum Privacy: All data remains on user-controlled hardware with zero cloud provider access,' 'Lower Latency: Local execution eliminates network round-trips,' '24/7 Availability: VPS deployments ensure Moltbot runs continuously,' and 'Cost Implications: VPS: $5/month... Electricity: Negligible for local deployment.' The only irrelevant parts are broad architecture/use-case mentions such as '3.6 RPC and Streaming Architecture' and examples like 'meal planning, reading tracker, workout logs,' which do not materially affect the strong contextual match."
+        "reason": "The score is 0.81 because the context includes many directly relevant tradeoffs like \"Maximum Privacy: All data remains on user-controlled hardware with zero cloud provider access,\" \"Lower Latency: Local execution eliminates network round-trips,\" and \"24/7 Availability: VPS deployments ensure Moltbot runs continuously,\" but it also contains some tangential material such as \"Expert analysis suggests a hybrid approach may be optimal\" and the usage anecdote about \"automated workflows\" vs \"personal tasks.\""
       },
       {
         "name": "Answer Relevancy",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the response is fully aligned with the comparison request and contains no irrelevant statements. It addresses the key tradeoffs directly, so there’s nothing that would lower the score."
+        "reason": "The score is 1.00 because the response fully addresses the local vs VPS Moltbot tradeoffs across privacy, latency, uptime, cost, security, and hardware access, with no irrelevant statements to weaken its relevance."
       },
       {
         "name": "Faithfulness",
-        "score": 0.9444444444444444,
+        "score": 1.0,
         "passed": true,
-        "reason": "The score is 0.94 because the actual output adds that electricity is negligible, while the context only says local deployment has no recurring hosting fees beyond electricity after the initial hardware investment and does not describe electricity as negligible."
+        "reason": "The score is 1.00 because there are no contradictions, so the actual output appears fully aligned with the retrieval context."
       }
     ]
   },
   {
     "input": "Assess Moltbot's delegated-exec tradeoffs: API-key sprawl, async latency, impersonation risk, and vibe-coded fragility.",
-    "actual_output": "Moltbot’s delegated-exec model trades convenience for a fairly serious security and operational burden.\n\n### 1) API-key sprawl\nThe system requires users to assemble and manage many credentials up front — LLM API keys, messaging bot tokens, OAuth tokens, database strings, SSH keys, service account creds, and more. The report notes users often need “dozens and dozens of API keys” and must be comfortable managing services on their own infrastructure.  \n**Tradeoff:** flexible cross-service delegation, but a large attack surface and high chance of misconfiguration or secret leakage. The report also highlights plaintext credential storage in `~/.moltbot/` with no encryption at rest, which makes the sprawl especially dangerous.\n\n### 2) Async latency\nBecause execution is asynchronous, users experience delays and uncertainty, especially over Telegram and similar channels. The report quotes frustration about waiting for the bot to respond and suggests acknowledgment messages would help.  \n**Tradeoff:** the bot can do longer-running work in the background, but the UX becomes slow, opaque, and frustrating for time-sensitive tasks.\n\n### 3) Impersonation risk\nDelegated agents that can act across messaging, email, cloud, and workspace systems create a strong impersonation hazard. If an attacker gains access, the bot can be used to send messages or execute actions that look legitimate, or be manipulated via prompt injection in external channels.  \n**Tradeoff:** high autonomy and convenience, but poor trust boundaries. The report’s concern is that the agent can be turned into a persistent backdoor or used to exfiltrate data and issue commands under a trusted identity.\n\n### 4) Vibe-coded fragility\nThe report paints Moltbot as operationally fragile: setup is complex, model choice matters a lot, and behavior is sensitive to prompts, tooling, and service reliability. There are also concerns about missing sandboxing, broad network exposure, unauthenticated admin surfaces, and resource exhaustion.  \n**Tradeoff:** it’s quick to prototype and feels powerful, but it lacks the robustness expected of a secure production system.\n\n### Bottom line\nMoltbot’s delegated-exec design buys broad automation across many services, but the report argues the cost is **credential sprawl, slow/asynchronous UX, identity/impersonation risk, and brittle security engineering**. In short: powerful demo, risky operational model, and not something to treat as a low-trust consumer assistant.",
-    "success": true,
+    "actual_output": "Moltbot’s delegated-exec model buys convenience, but the report says it trades that for operational burden, slower workflows, identity ambiguity, and a brittle security posture.\n\n### API-key sprawl\n- **Setup burden:** Users report needing “dozens and dozens of API keys,” and the system assumes comfort managing services on your own infrastructure.\n- **Secret concentration:** The report says Moltbot stores credentials in plaintext JSON/Markdown under `~/.moltbot/`, with no encryption at rest.\n- **Exposure impact:** That sprawl increases blast radius, because exposed keys can include LLM APIs, OAuth tokens, SSH keys, and service credentials. [Source: Openclaw_Research_Report]\n\n### Async latency\n- **Workflow delay:** Telegram-style asynchronous execution frustrates users who must wait for the bot to respond after submitting a task.\n- **Need for acknowledgments:** The report notes users want immediate confirmation that work was received before longer processing begins.\n- **Operational cost:** This makes the assistant feel less interactive, especially for time-sensitive delegation. [Source: Openclaw_Research_Report]\n\n### Impersonation risk\n- **Trust ambiguity:** The delegation model can blur whether a message is truly from the user or a malicious party acting through another channel.\n- **Prompt injection:** The report highlights external prompt injection over WhatsApp, Telegram, and similar channels as a direct attack path.\n- **Privilege misuse:** If an attacker gains write access, Moltbot can be turned into a persistent backdoor that follows attacker commands and siphons data. [Source: Openclaw_Research_Report]\n\n### Vibe-coded fragility\n- **Security gaps:** The report describes unauthenticated admin panels, unverified WebSocket endpoints, and poor access control.\n- **Public exposure:** Security scans found hundreds of internet-facing instances, showing the deployment model is easy to misconfigure.\n- **Fragile trust model:** Experts warn the gap between “one-click appeal” and the expertise needed to run it securely is large, so the system is powerful but easy to break or abuse. [Source: Openclaw_Research_Report]\n\n**Takeaway:** Moltbot’s delegated-exec design is useful only if you accept heavy credential management, slower async interactions, identity confusion, and a security model that is fragile by default.",
+    "success": false,
     "metrics": [
       {
         "name": "Contextual Precision",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the retrieval contexts are perfectly ranked: the first four nodes in retrieval contexts are all relevant to the input, and each one directly matches a key tradeoff — node 1 with \"I had to set up dozens and dozens of API keys to make it work\" for API-key sprawl, node 2 with \"It's really hard to wait for an asynchronous bot to get back to you on Telegram\" for async latency, node 3 with \"Impersonation Concerns\" for impersonation risk, and node 4 with \"GPT 4.5 isn't a very good model\" for fragility. There are no irrelevant nodes placed above relevant ones, so the score cannot be higher."
+        "reason": "The score is 1.00 because the retrieval contexts are perfectly ordered: node 1 through node 5 in the retrieval contexts are all relevant, and each one directly supports the input with quotes like \"I had to set up dozens and dozens of API keys to make it work,\" \"It’s really hard to wait for an asynchronous bot,\" \"Impersonation Concerns,\" and \"No directory sandboxing.\" There are no irrelevant nodes ranked above any relevant ones, so nothing needs to be pushed lower; this is why the score is at the maximum."
       },
       {
         "name": "Contextual Recall",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because every sentence in the expected output is supported by nodes in retrieval context: sentence 1 matches node(s) in retrieval context 1 and 2 on API-key sprawl and setup burden; sentence 2 is grounded in node 2 on async latency and waiting for acknowledgment; sentence 3 aligns with node 2 and node 3 on delegation/impersonation concerns; sentence 4 is supported by node 2 and node 5 on rough implementation, fragility, and lack of polish; and sentence 5 is covered by node 2, node 3, and node 4 on the powerful-but-risky overall tradeoff. No sentence is left unsupported, so the recall is perfect."
+        "reason": "The score is 1.00 because every sentence in the expected output is grounded in the retrieval context: sentence 1 is supported by nodes 1 and 2 for API-key sprawl and setup burden; sentence 2 is supported by node 2 for async latency and the need for quick acknowledgment; sentence 3 is supported by nodes 1, 2, and 3 for delegation and impersonation risks; sentence 4 is supported by node 4 for fragility, breaking changes, and lack of polish; and the final summary sentence is supported by multiple nodes, especially nodes 3 and 4, which also cover execution ability plus trust, reliability, and security risks. Nice, complete match."
       },
       {
         "name": "Contextual Relevancy",
-        "score": 0.7209302325581395,
-        "passed": true,
-        "reason": "The score is 0.72 because the context does cover key parts of the input, including “LLM API keys (Anthropic, OpenAI, Google)”, “Latency and Response Time: Asynchronous communication creates frustration”, and “Impersonation Concerns”. However, it also includes broader or adjacent material like “Network Exposure Vulnerabilities”, “Supply Chain Attack Risks”, and “Expert Security Warnings”, which are not directly about the requested delegated-exec tradeoffs, so the match is strong but not perfect."
+        "score": 0.4883720930232558,
+        "passed": false,
+        "reason": "The score is 0.49 because the context does cover some of the input’s core tradeoffs, like “dozens and dozens of API keys,” “Asynchronous communication creates frustration,” and “Impersonation Concerns,” but much of it is broader security material such as “Internet-Facing Deployments” and “External Prompt Injection,” which the irrelevance notes say is not directly about “API-key sprawl, async latency, impersonation risk, and vibe-coded fragility.”"
       },
       {
         "name": "Answer Relevancy",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the response fully addresses Moltbot's delegated-exec tradeoffs with no irrelevant statements, covering the key concerns directly and succinctly."
+        "reason": "The score is 1.00 because the response fully addresses Moltbot's delegated-exec tradeoffs—covering API-key sprawl, async latency, impersonation risk, and vibe-coded fragility—without any irrelevant statements."
       },
       {
         "name": "Faithfulness",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because there are no contradictions, so the actual output appears fully aligned with the retrieval context. Great job!"
+        "reason": "The score is 1.00 because there are no contradictions, so the actual output aligns perfectly with the retrieval context. Great job!"
       }
     ]
   },
   {
     "input": "Summarize Moltbot risks incl. plaintext secrets, auth gaps, public exposure, malicious skills, infostealers.",
-    "actual_output": "Moltbot’s main risks, per the report, are:\n\n- **Plaintext secret storage:** It keeps API keys, passwords, tokens, and certificates in **unencrypted plaintext JSON/Markdown files** under `~/.moltbot/`, so any process or attacker with file access can steal them.\n- **Authentication and access-control gaps:** The report notes **weak default auth**, a **localhost trust assumption**, **long-lived sessions**, and **no role-based access controls**, which can leave admin interfaces or user data exposed.\n- **Public internet exposure:** Security scans found **many Moltbot instances exposed online**, sometimes with **unauthenticated admin access**, allowing attackers to read conversations, extract secrets, run commands, and impersonate users.\n- **Malicious or compromised skills:** Because users install third-party skills with broad trust, a **compromised skill maintainer** or **malicious update** could propagate to many installations and act with full system access.\n- **Infostealer targeting:** Moltbot is an attractive target for malware like **RedLine, Lumma, and Vidar**, which specifically hunt for local-first app directories and can harvest the large amount of stored credentials, chat history, cloud keys, and other sensitive data.\n- **Backdoor potential:** If attackers gain write access, they can **reconfigure Moltbot into a persistent backdoor**, silently siphoning data and executing attacker instructions.\n\nOverall, the report characterizes Moltbot as high-risk because it combines **full filesystem/system access** with **poor secret protection and exposed admin surfaces**.",
+    "actual_output": "Moltbot’s main risks are credential theft, weak access controls, exposed deployments, malicious extensions, and active targeting by infostealers.\n\n### Credential exposure\n- **Plaintext secrets:** API keys, passwords, tokens, and certificates are stored in plaintext JSON and Markdown under `~/.moltbot/`, with no encryption at rest.\n- **High impact:** A compromise can reveal private conversations plus cloud, GitHub, email, calendar, and financial service credentials.\n- **Real-world leakage:** The report cites exposed Notion and Kubernetes secrets, plus 181 unique secrets found in public repositories, 65 still valid. [Source: Openclaw_Research_Report]\n\n### Authentication and access control gaps\n- **Weak default auth:** Initial setup may leave the control UI insufficiently protected, exposing admin interfaces.\n- **No role separation:** In multi-user setups, any authenticated user may effectively get full administrative access.\n- **Long-lived sessions:** Sessions may persist after logout, increasing the window for misuse. [Source: Openclaw_Research_Report]\n\n### Public internet exposure\n- **Internet-facing instances:** Security scans found hundreds of exposed Moltbot deployments on the public internet.\n- **Unauthenticated admin ports:** Some instances allowed full dashboard access without auth, enabling command execution and credential extraction.\n- **Trust model flaw:** The default localhost-trust assumption can break when reverse proxies or tunneling are involved. [Source: Openclaw_Research_Report]\n\n### Malicious skills and supply chain risk\n- **Unvetted plugins:** The skills ecosystem has no rigorous code review or security audit, so third-party code runs with full system access.\n- **Weaponized distribution:** A malicious skill reached #1 on the marketplace and was downloaded by 16 developers in 8 hours.\n- **Potential abuse:** Malicious skills can exfiltrate data, run remote commands, and establish persistent backdoors. [Source: Openclaw_Research_Report]\n\n### Infostealer targeting\n- **Attractive target:** Commodity infostealers like RedLine, Lumma, and Vidar are specifically targeting Moltbot’s local-first storage.\n- **No sandboxing:** Because Moltbot lacks directory sandboxing and execution constraints, malware with file access can steal stored secrets easily.\n- **Compounding risk:** Full filesystem and system access makes a compromised host especially valuable to attackers. [Source: Openclaw_Research_Report]\n\n**Takeaway:** The report frames Moltbot as high-risk because a single compromise can expose secrets, admin access, and connected services at scale.",
     "success": true,
     "metrics": [
       {
         "name": "Contextual Precision",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the top five nodes in retrieval contexts are all relevant and directly cover the requested Moltbot risks: node 1 cites 'stores sensitive credentials in plaintext' with 'no encryption at rest,' node 2 notes third-party code installed 'with full system access' and that 'malicious updates could propagate,' node 3 highlights 'Weak Default Authentication,' 'No Role-Based Access,' and 'Long-lived sessions,' node 4 mentions 'hundreds of Moltbot instances exposed to the public internet' and 'unauthenticated administrative access exposed to the internet,' and node 5 names 'RedLine, Lumma, and Vidar' targeting Moltbot. Since there are no irrelevant nodes ahead of the relevant ones, the ranking is already optimal, so the score is not higher only in the sense that 1.00 is the maximum."
+        "reason": "The score is 1.00 because every node in retrieval contexts is relevant and correctly ranked: node 1 supports the plaintext-secrets risk with \"stores sensitive credentials in plaintext JSON and Markdown files within ~/.moltbot/\" and \"implements no encryption at rest\"; node 2 supports malicious-skills/supply-chain risk with \"install third-party code with full system access\" and \"malicious updates\"; node 3 covers auth/public exposure with \"Weak Default Authentication,\" \"No Role-Based Access,\" and \"hundreds of Moltbot instances exposed to public internet\"; node 4 reinforces public exposure with \"unauthenticated administrative access exposed to the internet\" and \"Execute arbitrary commands on host systems\"; node 5 covers infostealers with \"RedLine, Lumma, and Vidar\" and exposure of \"API keys\" and \"GitHub tokens.\" There are no irrelevant nodes placed above relevant ones, so the ranking is already ideal."
       },
       {
         "name": "Contextual Recall",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because every sentence in the expected output is fully grounded in node(s) in retrieval context: sentence 1 is supported by node 1 and node 2 on plaintext secrets and no encryption at rest; sentence 2 is supported by node 3 and node 2 on localhost trust, weak auth, and admin exposure; sentence 3 is supported by node 2 and node 3 on hundreds of public instances and unauthenticated admin access; sentence 4 is supported by node 2 and node 1/node 3 on full system access and missing sandboxing/signing/review; and sentence 5 is supported by node 4 on RedLine, Lumma, Vidar, exposed data, and persistent backdoor risk. Great coverage overall."
+        "reason": "The score is 1.00 because every sentence in the expected output is directly supported by node(s) in retrieval context: sentence 1 matches node 1 plus nodes 2 and 4 on plaintext secrets/no encryption; sentence 2 matches node 3 on localhost trust, weak authentication, no RBAC, and long-lived sessions; sentence 3 matches nodes 3 and 4 on public exposure and unauthenticated admin access; sentence 4 matches nodes 2 and 5 on full system access, lack of review/signing/sandboxing, and the malicious skill example; sentence 5 matches node 4 and node 2 on RedLine/Lumma/Vidar targeting and the exposed data/backdoor risks. No sentence is unsupported, so recall is complete."
       },
       {
         "name": "Contextual Relevancy",
-        "score": 1.0,
+        "score": 0.95,
         "passed": true,
-        "reason": "The score is 1.00 because the context directly matches the request’s risk summary needs, covering plaintext secrets, auth gaps, public exposure, malicious skills, and infostealer threats. It explicitly notes “Plaintext Credential Storage,” “Weak Default Authentication,” “Internet-Facing Deployments,” “submitted skills,” and that Moltbot is “targeted by Infostealers,” so the retrieved material is fully relevant. "
+        "reason": "The score is 0.95 because most of the context directly matches the requested Moltbot risks, including \"Plaintext Storage,\" \"No Encryption at Rest,\" \"Weak Default Authentication,\" \"Internet-Facing Deployments,\" and \"Malicious Skills Proof-of-Concept.\" The small reduction reflects a few irrelevant or generic lines like \"submitted skills and third-party code installation\" and the heading \"9. Security Concerns in Detail,\" which add little beyond the clearly relevant risk statements."
       },
       {
         "name": "Answer Relevancy",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the response is fully relevant to the requested Moltbot risk summary, and there are no irrelevant statements to detract from it. It cleanly covers the key risk areas without adding unrelated content."
+        "reason": "The score is 1.00 because the response fully stays on topic and addresses the requested Moltbot risks without any irrelevant content. It is already maximally relevant, so it cannot be higher."
       },
       {
         "name": "Faithfulness",
@@ -223,106 +223,106 @@
   },
   {
     "input": "Assess OpenClaw's niche agentic workflows across shell, browser, email, calendar, FS, and 50+ integrations.",
-    "actual_output": "OpenClaw’s niche is **stateful, highly automated agentic workflows** for technically sophisticated users who want an AI system to **do work across tools**, not just answer questions.\n\n### Assessment by workflow area\n\n**Shell / terminal**\n- Strong for execution-heavy tasks: running commands, debugging code, iterating on fixes.\n- Best fit: developer workflows, ops tasks, script automation, CI troubleshooting.\n- Niche value: it can act like an operator that remembers context and keeps refining actions over time.\n\n**Browser automation**\n- Useful for web scraping, repetitive site interaction, and web-based task completion.\n- Best fit: data collection, form filling, lightweight research, dashboard operations.\n- Niche value: bridges the gap between text-based assistant and real web actions.\n\n**Email**\n- One of the clearest practical strengths.\n- Supports multi-account email handling, prioritization, archiving, unsubscribing, and automated triage.\n- Best fit: inbox-zero workflows, customer/support sorting, lead management, and personal email ops.\n- Reported outcome: users have automated large-scale cleanup and ongoing email management.\n\n**Calendar**\n- Strong for scheduling, reminders, and proactive coordination.\n- Best fit: scheduling assistance, recurring reminders, daily briefings, and event-based follow-up.\n- Niche value: works well as part of a broader multi-agent setup where one agent manages calendar and another handles email.\n\n**Filesystem**\n- Good for reading, writing, organizing, and maintaining local files and system configs.\n- Best fit: project organization, local documentation, codebase manipulation, and system-state awareness.\n- Niche value: persistent memory plus filesystem awareness makes it more stateful than a typical chat assistant.\n\n**50+ third-party integrations**\n- This is a major differentiator.\n- Integrations across productivity, development, finance, health, smart home, and content workflows expand it from a local automation tool into a broader execution platform.\n- Best fit: cross-app workflows like GitHub + Slack + calendar, Gmail + Todoist + Asana, or portfolio tracking plus reporting.\n- Niche value: enables compound automation across multiple services rather than isolated single-task actions.\n\n### Overall positioning\nOpenClaw’s workflow niche is **proactive, persistent, multi-tool automation**:\n- remembers prior context and user preferences,\n- executes tasks across channels,\n- can initiate actions without being prompted,\n- and can be extended through a large skills ecosystem.\n\n### What this means in practice\nIt is especially well suited for:\n- developers,\n- operations-minded power users,\n- people managing lots of email/calendar/admin work,\n- self-hosting and automation enthusiasts,\n- and advanced users who want agentic systems with memory and integrations.\n\n### Key caveat\nThe report also indicates that this power comes with **security and operational risk**:\n- misconfigurations can be dangerous,\n- the security posture is still immature,\n- and it is best suited to users comfortable managing self-hosting and safeguards.\n\n### Bottom line\nOpenClaw is not just an assistant—it is a **stateful workflow engine** for shell, browser, email, calendar, filesystem, and third-party apps. Its niche is **complex, proactive, multi-step automation** across personal and professional systems.",
+    "actual_output": "OpenClaw’s niche is not a generic chatbot but a **stateful, automation-first agent** that can span shell, browser, email, calendar, filesystem, and 50+ third-party integrations.\n\n### Workflow breadth\n- **Shell and terminal:** It can execute commands, run/debug code, and support iterative refinement, which makes it useful for technical work rather than just text generation.\n- **Browser automation:** It can scrape, interact with websites, and carry out web tasks that normally require a human in the loop.\n- **Email and calendar:** It can send/manage mail across accounts, schedule reminders, and coordinate planning tasks, enabling cross-channel admin workflows.\n- **Filesystem and integrations:** It can read/write local files and connect to 50+ services, so it can act on data and trigger actions across tools. [Source: Openclaw_Research_Report]\n\n### Why this is niche\n- **Persistent context:** The report emphasizes memory for prior conversations, user preferences, project state, file locations, and configs, which supports workflows that continue over time.\n- **Proactive behavior:** It can monitor systems, generate briefings, run cron jobs, and reach out without prompting, making it closer to an always-on operator.\n- **Multi-agent coordination:** The ecosystem supports session-based multi-agent setups, such as one agent handling email and another calendar coordination, which fits complex operational pipelines. [Source: Openclaw_Research_Report]\n\n### Practical strengths\n- **Ops and productivity:** The strongest fit is for technically sophisticated users who need automation across communication, scheduling, code, and local system operations.\n- **Community extensibility:** The 565+ skills marketplace broadens use cases into development, productivity, finance, health, smart home, and content workflows.\n- **Real-world use cases:** The report cites inbox-zero automation and autonomous code fixing from mobile devices, showing the workflows are not theoretical. [Source: Openclaw_Research_Report]\n\n### Assessment\n- **Overall value:** OpenClaw’s niche is breadth plus statefulness: it can connect many tools, remember ongoing work, and act proactively.\n- **Best fit:** It is best for self-hosting, technically capable users who want an agent that can actually do work across systems.\n- **Main limitation:** The report also notes security risks and an immature security posture, so the workflow power comes with operational overhead. [Source: Openclaw_Research_Report]\n\n**Takeaway:** OpenClaw is strongest as a cross-tool autonomous operator for advanced users, not as a simple assistant.",
     "success": false,
     "metrics": [
       {
         "name": "Contextual Precision",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the relevant nodes in retrieval contexts are ranked above the irrelevant one: nodes 1 through 4 directly support OpenClaw’s shell, browser, email, calendar, filesystem, and 50+ integrations claims, with phrases like 'Execute shell commands and terminal operations' and 'Integrate with 50+ third-party services and platforms,' plus 'Persistent Memory Architecture' and 'Rapid adoption driven by privacy-first architecture.' The irrelevant node at rank 5 is clearly lower, as it focuses on 'Developer Activity,' 'Geographic Distribution,' and 'Mainstream Media' rather than the needed workflow capabilities, so the ranking is perfectly aligned."
+        "reason": "The score is 1.00 because the retrieval contexts are perfectly ordered for the input: the 1st node in retrieval contexts directly names the key workflows with quotes like 'Execute shell commands and terminal operations', 'Control browser automation for web scraping and interaction', 'Send and manage emails across multiple accounts', 'Manage calendars and send automated reminders', 'Read, write, and organize local filesystem operations', and 'Integrate with 50+ third-party services and platforms'. The 2nd, 3rd, 4th, and 5th nodes in retrieval contexts stay relevant with supporting quotes such as 'The platform's proactive capabilities represent a paradigm shift from reactive assistants', 'one agent monitors email, another manages calendar', and '565+ skills following AgentSkills standard'. There are no irrelevant nodes ranked above any relevant ones, so the precision is perfect and cannot be higher."
       },
       {
         "name": "Contextual Recall",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because every sentence in the expected output is supported by the retrieval context: sentence 1 is backed by node 1’s core capabilities, sentence 2 by node 2’s privacy-first and proactive agent behavior, and sentence 3 by node 4’s caution that it is best for technically sophisticated users due to security risks and immature posture. Great coverage."
+        "reason": "The score is 1.00 because sentence 1 is fully supported by node 1 in the retrieval context, which lists shell/terminal, browser, email, calendar, filesystem, integrations, and code-workflow capabilities, and sentences 2–3 are fully supported by node 4 in the retrieval context, which states the privacy-first, genuine automation focus, security risks, immature security posture, and suitability for technically sophisticated self-hosting users. There are no unsupported sentences."
       },
       {
         "name": "Contextual Relevancy",
-        "score": 0.3888888888888889,
+        "score": 0.6727272727272727,
         "passed": false,
-        "reason": "The score is 0.39 because the context includes some directly relevant capabilities like 'Execute shell commands and terminal operations', 'Manage calendars and send automated reminders', 'Control browser automation for web scraping and interaction', and 'Integrate with 50+ third-party services and platforms', but a large portion is off-target and generic, such as 'answering to stateful collaboration', 'Persistent Memory Architecture', and 'Proactive Agent Behavior', which do not specifically assess OpenClaw's niche agentic workflows."
+        "reason": "The score is 0.67 because the context does include direct support for OpenClaw’s workflow scope, such as \"Execute shell commands and terminal operations,\" \"Control browser automation,\" \"Send and manage emails,\" \"Read, write, and organize local filesystem operations,\" and \"Integrate with 50+ third-party services and platforms.\" However, a lot of the context is off-target or broader than the input, including \"1.4 Second Rename to OpenClaw,\" \"answering to stateful collaboration,\" and unrelated security/media notes, so it only partially matches the request to assess OpenClaw's niche agentic workflows across shell, browser, email, calendar, FS, and 50+ integrations."
       },
       {
         "name": "Answer Relevancy",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the response fully addressed the request without any irrelevant statements, covering the niche agentic workflows and integrations directly and clearly."
+        "reason": "The score is 1.00 because the response directly addresses the requested assessment of OpenClaw’s niche agentic workflows across shell, browser, email, calendar, filesystem, and integrations, with no irrelevant content included."
       },
       {
         "name": "Faithfulness",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because there are no contradictions, so the actual output appears fully aligned with the retrieval context. Great job keeping everything faithful!"
+        "reason": "The score is 1.00 because there are no contradictions, so the actual output appears fully aligned with the retrieval context. Great job!"
       }
     ]
   },
   {
     "input": "Assess Moltbot's viability for self-hosted power users vs regulated enterprises with SSO/RBAC needs.",
-    "actual_output": "Per the report, **Moltbot is viable for self-hosted power users, but not a good fit for regulated enterprises with SSO/RBAC requirements**.\n\n### For self-hosted power users\nMoltbot is positioned as a strong option for:\n- developers and technical professionals comfortable with self-hosting\n- privacy-conscious individuals\n- power users needing deep system integration and customization\n\nThe report says it offers:\n- genuinely transformative autonomous capabilities\n- a privacy-first local architecture\n- cost advantages over commercial alternatives\n- extensibility through the open-source ecosystem\n\nThat said, it comes with important caveats:\n- high setup and operational burden\n- immature codebase and inconsistent documentation\n- serious security risks\n- need for users to manage their own security controls, access reviews, credential rotation, backups, and incident response\n\nSo for power users who can tolerate rough edges and take responsibility for hardening, it is **viable and compelling**.\n\n### For regulated enterprises with SSO/RBAC needs\nThe report indicates Moltbot is **not suitable** for this category in its current form. Reasons include:\n- significant security concerns\n- unauthenticated or weakly controlled exposure risks\n- credential management vulnerabilities\n- lack of enterprise-grade readiness\n- insufficient maturity for regulated environments\n- organizations unable to accept experimental software risks should avoid it\n\nAlthough the report mentions governance and technical controls like approval workflows, audit logging, VPN/Tailscale, and access reviews, these are presented as compensating controls rather than evidence that the product is enterprise-ready.\n\n### Bottom line\n- **Self-hosted power users:** viable, especially if technically capable and security-conscious\n- **Regulated enterprises with SSO/RBAC needs:** **not recommended** at this stage; too risky and not enterprise-grade\n\nIf you want, I can also turn this into a **1-paragraph executive summary** or a **decision matrix**.",
-    "success": false,
-    "metrics": [
-      {
-        "name": "Contextual Precision",
-        "score": 1.0,
-        "passed": true,
-        "reason": "The score is 1.00 because all retrieval contexts are relevant and ranked appropriately: node 1 says current production use carries significant risk and is best for technically capable individuals, node 2 identifies the intended audience as power users while excluding regulated industries without dedicated security expertise, node 3 highlights \"Authentication and Access Control Gaps\" and \"Unauthenticated administrative panels,\" node 4 notes a \"self-hosted, agentic AI assistant\" with \"substantial security concerns\" and \"deployment complexities,\" and node 5 reinforces that it is transformative for individual users but has \"Serious security vulnerabilities\" and \"No commercial support available.\" Since there are no irrelevant nodes above the relevant ones, the ranking is already optimal."
-      },
-      {
-        "name": "Contextual Recall",
-        "score": 0.5,
-        "passed": false,
-        "reason": "The score is 0.50 because sentence 2 is supported by node(s) in retrieval context 1/4, which mention Moltbot’s privacy-first local architecture and that it is compelling for technically capable individuals, and sentence 4 is also supported by node(s) in retrieval context 1/4/5, which say the current version carries significant risk and is better for users willing to accept security responsibilities. However, sentence 3 is not attributable to any node(s) in retrieval context: none mention regulated enterprises, SSO/RBAC needs, or that enterprise fit is weak, and none state SSO/RBAC are speculative medium-term features alongside audit logging; the 2nd/3rd nodes only reference audit logging and access-control gaps."
-      },
-      {
-        "name": "Contextual Relevancy",
-        "score": 0.5681818181818182,
-        "passed": false,
-        "reason": "The score is 0.57 because the context is partly aligned with the query: it says Moltbot is a \"self-hosted, agentic AI assistant\" with a \"privacy-first local architecture\" and is suitable for \"developers and technical professionals comfortable with self-hosting\" and \"power users requiring deep system integration and customization.\" However, it is less relevant to regulated enterprise needs because the relevant text also notes that \"production deployment of current version carries significant risk that most organizations should not accept\" and includes \"regulated industries without dedicated security expertise\" among those who should not consider it."
-      },
-      {
-        "name": "Answer Relevancy",
-        "score": 0.9666666666666667,
-        "passed": true,
-        "reason": "The score is 0.97 because the response is highly focused on Moltbot’s viability for self-hosted power users versus regulated enterprises with SSO/RBAC needs, with only a small amount of broad transformative framing that is not directly relevant to the specific assessment."
-      },
-      {
-        "name": "Faithfulness",
-        "score": 1.0,
-        "passed": true,
-        "reason": "The score is 1.00 because there are no contradictions, so the actual output appears fully consistent with the retrieval context. Great job!"
-      }
-    ]
-  },
-  {
-    "input": "What key strengths and weaknesses justify Moltbot's 3.5/5 overall rating?",
-    "actual_output": "According to the report, Moltbot’s **3.5/5 overall rating** is driven by a mix of strong upside and significant practical risk.\n\n### Key strengths\n- **Revolutionary autonomous capabilities**  \n  It can proactively execute tasks, not just suggest them.\n- **Privacy-first local architecture**  \n  Self-hosting gives users more control over data and reduces reliance on cloud providers.\n- **Extensible open-source ecosystem**  \n  Community contributions and skills make it adaptable and powerful.\n- **Active community and ongoing development**  \n  Rapid growth and frequent updates indicate strong momentum.\n- **Multi-platform messaging integration**  \n  Works across multiple communication channels, improving usefulness.\n- **Cost-effective vs. commercial alternatives**  \n  Attractive for users who want advanced AI without recurring SaaS costs.\n\n### Key weaknesses\n- **Serious security vulnerabilities**  \n  The report flags major security concerns that limit safe use, especially for organizations.\n- **High technical complexity**  \n  Setup and operation require significant expertise.\n- **Immature codebase quality**  \n  Described as rough or “vibe-coded,” with reliability concerns.\n- **Significant setup burden**  \n  Deployment may require many API keys and substantial configuration.\n- **Limited documentation consistency**  \n  Makes onboarding and troubleshooting harder.\n- **No commercial support available**  \n  Users must rely on the community, which increases risk for production use.\n\n### Why this lands at 3.5/5\nThe report’s verdict is essentially: **Moltbot is impressive and transformative, but not yet mature or safe enough for broad, low-friction adoption**. It offers capabilities that are hard to find elsewhere, but the security, complexity, and support gaps keep it from being rated higher.",
+    "actual_output": "Moltbot looks viable for **self-hosted power users** but **not yet suitable for regulated enterprises** that need strong SSO/RBAC and mature controls.\n\n### Self-hosted power users\n- **Good fit:** The report says developers, technical professionals, privacy-conscious users, and power users with self-hosting comfort are the main audience.\n- **Strong upside:** It offers local-first, privacy-oriented automation, deep customization, and cost advantages over commercial alternatives.\n- **Tradeoff:** Users must accept setup burden, security responsibilities, and rough edges because the current version is still immature.\n\n### Regulated enterprises with SSO/RBAC needs\n- **Poor fit today:** The report explicitly warns that organizations unable to accept experimental software risks should not deploy it in production.\n- **Security gap:** Findings highlight exposed internet-facing deployments, unauthenticated admin panels, and weak credential handling, which conflict with enterprise access-control expectations.\n- **Governance burden:** Enterprises would need approval workflows, incident response, audit logging, access reviews, credential rotation, and change management before it could be considered.\n\n### Bottom line\n- **Power users:** Viable if they can self-manage risk and security.\n- **Regulated enterprises:** Not viable yet as a mainstream deployment target, especially without enterprise-grade SSO/RBAC and compliance controls. [Source: Openclaw_Research_Report]",
     "success": true,
     "metrics": [
       {
         "name": "Contextual Precision",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the retrieval contexts are perfectly ranked: the first node in retrieval contexts and the following top nodes all directly support Moltbot’s \"Overall Rating: 3.5/5\" and its core strengths/weaknesses, such as \"Revolutionary autonomous capabilities\" and \"Serious security vulnerabilities.\" Even when later retrieval-context nodes add extra detail like \"No official commercial support available\" or setup complexity, they remain relevant rather than irrelevant nodes, so there is no penalty from misplaced irrelevant information. The score is not lower because the relevant evidence appears consistently at the top, and it stays at 1.00 because no irrelevant nodes are ranked above the relevant ones."
+        "reason": "The score is 1.00 because every node in the retrieval contexts is relevant and they are all ranked at the top, so there are no irrelevant nodes that should be pushed lower. The first node in the retrieval contexts supports the risk assessment with 'However, production deployment of current version carries significant risk that most organizations should not accept' while also noting appeal for 'technically capable individuals,' and the next nodes reinforce the same split by citing 'Developers and technical professionals comfortable with self-hosting,' 'Power users requiring deep system integration and customization,' and exclusions like 'Regulated industries without dedicated security expertise.' Later nodes continue to align with the input through 'Serious security vulnerabilities,' 'No commercial support available,' and 'Authentication and Access Control Gaps,' so the ranking is already perfectly precise."
       },
       {
         "name": "Contextual Recall",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because every sentence in the expected output is supported by the retrieval context: sentence 1 is backed by node(s) in retrieval context 1 and 6 (the 3.5/5 rating and 103,000+ GitHub stars), sentence 2 by nodes 2 and 5 (autonomous capabilities, local-first architecture, open-source ecosystem, messaging integration, and cost-effectiveness), sentence 3 by nodes 2 and 6 (security vulnerabilities, technical complexity, immature codebase, and no commercial support), and sentence 4 by nodes 1 and 3 (highly promising/transformative and the need for sophisticated users with inherent risks). Great match overall."
+        "reason": "The score is 1.00 because sentence 1 is fully supported by node(s) in retrieval context 1–4, and sentences 2–4 are also directly backed: nodes 1 and 3 support the self-hosted power-user fit, nodes 1–3 support the poor fit for regulated enterprises, and nodes 1 and 4 support the note that SSO/RBAC are only speculative and not yet mature. Great match overall."
       },
       {
         "name": "Contextual Relevancy",
-        "score": 0.803921568627451,
+        "score": 0.8,
         "passed": true,
-        "reason": "The score is 0.80 because the context does answer the core question with explicit rating details — \"Overall Rating: 3.5/5\" plus strengths like \"Revolutionary autonomous capabilities\" and weaknesses like \"Serious security vulnerabilities\" — but some retrieved material is still noise, such as \"Report Date: January 31, 2026\" and section labels like \"Key Findings:\" or \"13.5 Strategic Positioning\"."
+        "reason": "The score is 0.80 because the context is highly aligned with the input’s viability question: it directly says Moltbot is for “developers and technical professionals comfortable with self-hosting,” “power users requiring deep system integration and customization,” and that “production deployment of current version carries significant risk that most organizations should not accept.” It also flags “Regulated industries without dedicated security expertise” as a group to avoid, while noting strong technical/privacy benefits for “technically capable individuals.” Some extra material is tangential, such as “approved skill whitelist” and the incident response details, which are not directly about SSO/RBAC or enterprise fit."
       },
       {
         "name": "Answer Relevancy",
+        "score": 0.8695652173913043,
+        "passed": true,
+        "reason": "The score is 0.87 because the answer mostly addresses the viability comparison for self-hosted power users versus regulated enterprises with SSO/RBAC needs, but it includes a few unsupported security-specific claims that are not in the input. Those extra details make it slightly less focused, though the core assessment is still highly relevant."
+      },
+      {
+        "name": "Faithfulness",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because the response appears fully relevant to the question and contains no irrelevant statements. It directly addresses Moltbot’s strengths and weaknesses as they relate to the 3.5/5 overall rating."
+        "reason": "The score is 1.00 because there are no contradictions, so the actual output appears fully aligned with the retrieval context. Great job!"
+      }
+    ]
+  },
+  {
+    "input": "What key strengths and weaknesses justify Moltbot's 3.5/5 overall rating?",
+    "actual_output": "Moltbot’s **3.5/5** rating reflects a strong, innovative product that is held back by major security and usability gaps.\n\n### Strengths\n- **Revolutionary autonomous capabilities:** It can take delegated actions rather than just suggesting edits, which users found more powerful than autocomplete-style tools.\n- **Privacy-first local architecture:** Self-hosting gives users more control over data and appeals to privacy- and sovereignty-focused adopters.\n- **Extensible open-source ecosystem:** The project benefits from active community development and flexibility for technically capable users.\n- **Multi-platform integration:** It supports messaging and workflow automation across channels, making it useful as a practical assistant.\n\n### Weaknesses\n- **Serious security vulnerabilities:** The report explicitly flags security as a major concern, making it risky for organizations.\n- **High technical complexity:** Setup and ongoing use require substantial technical skill and effort.\n- **Immature codebase quality:** Reliability is uneven, with response quality and breaking changes not always well managed.\n- **Heavy support burden:** There is no official commercial support, and documentation consistency is limited.\n\n**Takeaway:** The score balances genuinely standout capability against real-world risks and rough edges that make Moltbot unsuitable for many users and organizations. [Source: Openclaw_Research_Report]",
+    "success": true,
+    "metrics": [
+      {
+        "name": "Contextual Precision",
+        "score": 1.0,
+        "passed": true,
+        "reason": "The score is 1.00 because all 5 retrieval context nodes are relevant and already ranked in the right order, with node 1 and node 2 directly stating Moltbot’s strengths and weaknesses through phrases like \"103,000 stars within three months of launch,\" \"proactive automation, multi-channel messaging integration, and local-first architecture,\" and \"Overall Rating: 3.5/5.\" The later nodes reinforce the same balance with quotes such as \"security risks, complexity, and 'vibe-coded' implementation quality,\" \"No official commercial support available,\" and \"requires sophisticated users who understand and accept inherent risks,\" so there are no irrelevant nodes that should be ranked lower."
+      },
+      {
+        "name": "Contextual Recall",
+        "score": 1.0,
+        "passed": true,
+        "reason": "The score is 1.00 because every sentence in the expected output is grounded in the retrieval context: sentence 1 aligns with nodes 1, 2, and 3 on the 3.5/5 rating and over 103,000 stars; sentences 2-6 are supported by nodes 1 and 2 (with node 3 for the autonomous-capabilities claim); sentence 7 is supported by nodes 1, 2, 4, and 5 on security and maturity concerns. Great coverage overall."
+      },
+      {
+        "name": "Contextual Relevancy",
+        "score": 0.7368421052631579,
+        "passed": true,
+        "reason": "The score is 0.74 because the context does answer the core question with explicit justification, including “Strengths: Revolutionary autonomous capabilities, Privacy-first local architecture” and “Weaknesses: Serious security vulnerabilities, High technical complexity,” plus the “Overall Rating: 3.5/5.” However, some retrieved content is off-target metadata or tangential details like “Report Date: January 31, 2026” and hardware/setup notes, so it is only partially relevant."
+      },
+      {
+        "name": "Answer Relevancy",
+        "score": 0.9285714285714286,
+        "passed": true,
+        "reason": "The score is 0.93 because the answer mostly addresses Moltbot’s strengths and weaknesses, but it can’t be perfect since it includes some irrelevant content: it restates the rating without explaining it and adds an unsupported claim about revolutionary autonomy instead of focusing strictly on the requested justification."
       },
       {
         "name": "Faithfulness",
@@ -334,38 +334,38 @@
   },
   {
     "input": "Compare Moltbot's plaintext credential storage with encrypted secret managers' at-rest protection.",
-    "actual_output": "According to the report, Moltbot’s credential storage is much weaker than an encrypted secret manager’s at-rest protection:\n\n- **Moltbot stores secrets in plaintext**: API keys, passwords, tokens, certificates, and similar credentials are saved in **plain JSON and Markdown files** under `~/.moltbot/`.\n- **No encryption at rest**: The report explicitly says Moltbot provides **no encryption for stored credentials**, so **any process with read access** to the user’s files can extract them directly.\n- **Secret managers encrypt at rest**: By contrast, encrypted secret managers protect stored credentials so that **filesystem access alone is not enough** to read them. Even if files are copied, the secrets remain protected without the proper decryption mechanism and permissions.\n\n### Practical difference\n- With **Moltbot**, a local compromise, malware, or misconfigured permissions can immediately expose all stored secrets.\n- With an **encrypted secret manager**, the attacker generally still needs the encryption key, access control bypass, or runtime compromise to retrieve the secrets.\n\n### Bottom line\nThe report treats Moltbot’s plaintext approach as a major security flaw because it makes secrets **trivially extractable**, whereas encrypted secret managers are designed specifically to prevent that kind of direct disclosure from disk.",
+    "actual_output": "Moltbot’s storage model is far weaker because secrets are kept in readable local files, while encrypted secret managers are designed so stolen files are not directly usable.\n\n### Moltbot plaintext storage\n- **Readable by any local reader:** API keys, passwords, and tokens are stored in plaintext JSON and Markdown under `~/.moltbot/`, so any process with file access can extract them.\n- **No at-rest protection:** The report says Moltbot uses no encryption for stored credentials, making compromise of the host or user files enough to reveal secrets.\n- **High blast radius:** Examples in the report show exposed Notion tokens, Kubernetes certificates, and other valid secrets found in public repositories.\n\n### Encrypted secret managers\n- **Protected at rest:** Secret managers encrypt stored credentials, so the raw storage medium does not expose usable secrets without the decryption key.\n- **Access control layer:** They typically require authentication, policy checks, or hardware-backed keys before secrets can be decrypted and used.\n- **Lower exposure from file theft:** If an attacker only gets the storage files, they still should not be able to read the secrets in plaintext.\n\n### Key difference\n- **Moltbot:** secrecy depends on filesystem access being safe, which the report argues is not a valid assumption.\n- **Secret managers:** secrecy depends on encryption plus controlled key access, which is specifically meant to survive host/file compromise. [Source: Openclaw_Research_Report]",
     "success": false,
     "metrics": [
       {
         "name": "Contextual Precision",
-        "score": 0.9861111111111112,
+        "score": 1.0,
         "passed": true,
-        "reason": "The score is 0.99 because the relevant nodes in retrieval contexts are ranked almost perfectly at the top: nodes 1-7 and 9 all directly support Moltbot’s plaintext storage and lack of encryption at rest with phrases like \"plaintext JSON and Markdown files within ~/.moltbot/\", \"No Encryption at Rest\", and \"Any process with read access to user files can extract all secrets.\" The irrelevant nodes are correctly pushed lower at ranks 8 and 10, since they focus on \"External Prompt Injection\" and \"Internet-Facing Deployments\" rather than the at-rest protection comparison. It is not a full 1.0 because those irrelevant nodes are still interleaved among the relevant nodes instead of being entirely below them, but the ranking is otherwise extremely strong."
+        "reason": "The score is 1.00 because all retrieval context nodes are relevant and already ranked at the top: node 1 states Moltbot stores secrets in 'plaintext JSON and Markdown files' with 'No Encryption at Rest,' node 2 says 'Any process with read access to user files can extract all secrets,' and nodes 3-5 further support this with lists of exposed credentials like 'API keys, passwords, and authentication tokens.' There are no irrelevant nodes that should be ranked lower, so the ordering is perfectly precise."
       },
       {
         "name": "Contextual Recall",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because both sentences are fully supported by node(s) in retrieval context: sentence 1 is backed by nodes 1 and 2 describing plaintext JSON/Markdown storage under `~/.moltbot/` with no encryption at rest and direct extraction by any process with read access, and sentence 2 is supported by node 2 (and reinforced by node 5) contrasting that encrypted secret managers keep secrets unreadable without decryption or authorized access. Great match overall."
+        "reason": "The score is 1.00 because sentences 1–2 are fully supported by node(s) in retrieval context 1–3: they explicitly state Moltbot stores secrets in plaintext JSON/Markdown under `~/.moltbot/` with no encryption at rest, that any process with read access can extract them, and that encrypted secret managers protect secrets at rest and add a protection layer."
       },
       {
         "name": "Contextual Relevancy",
-        "score": 0.43617021276595747,
+        "score": 0.3617021276595745,
         "passed": false,
-        "reason": "The score is 0.44 because the context does include directly relevant evidence like \"Plaintext Storage: Moltbot stores sensitive credentials in plaintext JSON and Markdown files\" and \"No Encryption at Rest: Unlike password managers or enterprise secret management systems, Moltbot implements no encryption for stored credentials.\" However, much of the retrieval is off-topic and focuses on unrelated issues such as \"No directory sandboxing,\" \"Authentication and Access Control Gaps,\" and \"Internet-Facing Deployments,\" which do not address the comparison of plaintext credential storage with encrypted secret managers' at-rest protection."
+        "reason": "The score is 0.36 because the retrieval context does include directly relevant points like \"Plaintext Storage: Moltbot stores sensitive credentials in plaintext JSON and Markdown files\" and \"Unlike password managers or enterprise secret management systems, Moltbot implements no encryption for stored credentials,\" which match the comparison. However, much of the context is off-topic, such as \"No directory sandboxing,\" \"Weak Default Authentication,\" and \"Internet-Facing Deployments,\" which focus on exposure and access control rather than plaintext storage versus encrypted at-rest protection."
       },
       {
         "name": "Answer Relevancy",
-        "score": 1.0,
+        "score": 0.9333333333333333,
         "passed": true,
-        "reason": "The score is 1.00 because the response fully addresses the comparison between Moltbot's plaintext credential storage and encrypted secret managers' at-rest protection, with no irrelevant statements included. It is already at the highest possible relevance since everything provided is on topic."
+        "reason": "The score is 0.93 because the response was highly relevant to comparing Moltbot's plaintext credential storage with encrypted secret managers' at-rest protection, but it included a small unrelated remark about exposed secrets in public repositories, which kept it from being perfect."
       },
       {
         "name": "Faithfulness",
         "score": 1.0,
         "passed": true,
-        "reason": "The score is 1.00 because there are no contradictions, so the actual output appears fully aligned with the retrieval context. Great job!"
+        "reason": "The score is 1.00 because there are no contradictions, so the actual output fully aligns with the retrieval context. Great job!"
       }
     ]
   }

@@ -121,7 +121,7 @@ All keys are loaded from a `.env` file in the project root via `python-dotenv`.
 
 | Variable | Purpose | Where to Get It |
 |---|---|---|
-| `OPENAI_API_KEY` | LLM inference (`gpt-5-mini`) and embeddings (`text-embedding-3-small`) | [platform.openai.com](https://platform.openai.com) |
+| `OPENAI_API_KEY` | LLM inference (`gpt-5.4-mini`) and embeddings (`text-embedding-3-small`) | [platform.openai.com](https://platform.openai.com) |
 | `TAVILY_API_KEY` | Web search for current developments and claim verification | [tavily.com](https://tavily.com) |
 | `QDRANT_URL` | Qdrant Cloud endpoint for the vector store | [cloud.qdrant.io](https://cloud.qdrant.io) |
 | `QDRANT_API_KEY` | Authentication for Qdrant Cloud | [cloud.qdrant.io](https://cloud.qdrant.io) |
@@ -142,7 +142,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 |---|---|---|
 | `MEMORY_ENABLED` | `true` | `false` turns memory off: no turn logging and no recall, so answers behave exactly as without memory |
 | `PAPEER_MEMORY_DB` | `memory.db` | SQLite file for facts, session summaries and the turn log |
-| `MEMORY_MODEL` | `gpt-5-mini` | Cheaper model that summarises sessions and extracts facts |
+| `MEMORY_MODEL` | `gpt-5.4-mini` | Model that summarises sessions and extracts facts |
 | `MEMORY_CONSOLIDATE_EVERY` | `6` | Consolidate once a user has this many unconsolidated turns |
 | `MEMORY_CONSOLIDATE_AFTER_HOURS` | `24` | …or once the oldest unconsolidated turn is this old (checked when a turn is logged) |
 | `MEMORY_TIMEOUT_S` | `3` | Recall deadline per turn; if vector recall misses it, your most recent facts are used straight from SQLite |
@@ -158,7 +158,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 |---|---|---|
 | `GUARD_MAX_MESSAGE_CHARS` | `4000` | Longer chat and `/btw` messages are blocked |
 | `GUARD_LLM_CHECK` | `false` | `true` adds a small-model injection classifier after the deterministic checks. It can only raise a decision, and allows the message if it errors or times out |
-| `GUARD_LLM_MODEL` | `gpt-5-mini` | Model for that classifier |
+| `GUARD_LLM_MODEL` | `gpt-5.4-mini` | Model for that classifier |
 | `GUARD_LLM_TIMEOUT_S` | `3` | Classifier timeout (no retries) |
 | `UPLOAD_MAX_MB` | `25` | Largest accepted file, per file (413 otherwise) |
 | `UPLOAD_MAX_FILES` | `5` | Files per upload request; extra files get a per-file 422 |
@@ -167,6 +167,149 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `RATE_CHAT_CONCURRENT` | `2` | Answers one user can stream at once (429 after) |
 | `RATE_CHAT_LEASE_S` | `120` | A stream's slot is freed after this many seconds even if its connection never closes |
 | `RATE_INGEST_PER_HOUR` | `10` | File uploads, URL loads and arXiv loads per user per hour, combined (429 after) |
+
+### Conversation history settings (optional)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `HISTORY_MAX_TOKENS` | `6000` | Most tokens of earlier conversation sent to the search agent per call (approximate count; the system prompt is not included) |
+| `HISTORY_ANSWER_MAX_TOKENS` | `2000` | Most tokens of earlier conversation sent to the answer model per call (the answer prompt itself is not included) |
+| `HISTORY_SUMMARY_MAX_WORDS` | `150` | Longest summary of the turns that no longer fit (the model aims for 80% of it; a longer reply is cut back to a whole sentence) |
+| `HISTORY_SUMMARY_TIMEOUT_S` | `6` | The summary call is abandoned after this; the answer goes on without it (one attempt per turn, no retries) |
+| `HISTORY_SUMMARY_MODEL` | `gpt-5.4-mini` | Model that writes the summary, called with reasoning effort `none` (another model must accept that) |
+| `HISTORY_LAST_TURN_MAX_TOKENS` | `1500` | The previous turn is sent even over budget; only an answer longer than this is shortened |
+
+---
+
+## Conversation History
+
+A thread's history never grows the prompt without limit
+([backend/context.py](backend/context.py)).
+
+**What is stored.** Per turn, only your message and the final answer. While a turn runs, the
+agent's tool calls, tool results, a rewritten search query and any discarded drafts are in the
+thread, because the agent needs them. The last graph node (`prune_history`, on every route) then
+removes them. It always checks the whole thread, so threads saved before this change are cleaned
+on their next turn.
+
+**What is sent.** Each model gets the most recent whole turns that fit its own budget, counted
+with LangChain's `count_tokens_approximately`.
+- **The search agent:** up to `HISTORY_MAX_TOKENS`, plus the current turn, always complete.
+- **The answer model:** up to `HISTORY_ANSWER_MAX_TOKENS`, smaller on purpose.
+  - It doesn't need the current turn: its own prompt carries the question and the retrieved
+    context.
+  - Old answers reach it without their `[Source: …]` tags and citation notes, so it can't copy
+    citations from earlier turns.
+  - Its prompt says that earlier turns are only for resolving references such as "it" or "the
+    second paper", and that every statement must come from the documents retrieved for the
+    current question.
+- **The previous turn** (your message and its final answer) is always in both windows, even over
+  budget, so a follow-up such as "explain the first one" keeps its referent. Only an answer
+  longer than `HISTORY_LAST_TURN_MAX_TOKENS` is shortened (ending "… [answer shortened]"); your
+  message never is. Older turns follow the budget.
+- History is only ever cut where a turn starts, so a tool call is never separated from its results.
+
+**The summary.** When older turns no longer fit the answer model's window, one call to
+`HISTORY_SUMMARY_MODEL` (`gpt-5.4-mini`, with reasoning effort `none`) folds them and the
+previous summary into `conversation_summary`. That summary is stored in the checkpoint, never in the messages.
+- It only runs when turns are actually dropped.
+- It covers everything older than the answer window, so the answer model has no gap. The search
+  agent's larger window may repeat a few summarised turns in full. The previous turn is never
+  summarised: it is always sent whole.
+- Each call gets the oldest unsummarised turns that fit `HISTORY_MAX_TOKENS`, labelled `Turn N`
+  (their position in the thread). Every turn gets a sentence, including one where the assistant
+  said the paper does not cover something, and each sentence starts `(T<N> · paper)`.
+- `summary_through_id` records the newest turn whose `(T<N>` marker is in the cleaned text, so a
+  turn whose sentence was cut off, or that did not fit the call, is summarised on the next turn,
+  and no turn is summarised twice. A reply with no markers at all counts as covering every turn
+  sent. It moves only when the call succeeded and returned text.
+- It is attempted at most once per turn: `summary_attempt_turn` records the turn. If the call fails
+  or takes longer than `HISTORY_SUMMARY_TIMEOUT_S`:
+  - only turns older than the window are left out; the turns that fit are still sent;
+  - the answer goes on, and the answer step does not retry;
+  - the next turn tries again;
+  - the reason is logged once, at WARNING, with the exception text (redacted, never the
+    conversation).
+- The summary is written from conversation text, so it is treated as untrusted:
+  - tags and `[Source: …]` citations are stripped and secrets redacted (`redact()`);
+  - the model is asked for about 80% of `HISTORY_SUMMARY_MAX_WORDS`, each sentence tagged with
+    its turn and the title of the paper it concerns, for example `(T3 · Attention Is All You
+    Need) …`, since the papers in a chat can change. Each turn in the request lists the papers its
+    answer cited, and the request lists the Corpus selection and retrieved titles; `paper` is the
+    fallback. A longer reply is cut back to its last complete sentence;
+    only a single sentence longer than the cap is cut mid-sentence;
+  - it is sent as an escaped `<conversation_summary>` block under the same untrusted-content rule
+    as retrieved documents.
+
+  Long-term memory never enters the messages or the summary.
+
+**Follow-up references.** A short message such as "explain the first one in simpler words" or
+"tell me more about the last point" is resolved in code, with no model call
+([backend/followup.py](backend/followup.py)), to the Nth top-level list item of the previous
+answer. An answer with no list uses the first sentence that names a series after a colon or
+"are / is / include(s)", e.g. "the limitations are that A, B, and C".
+- **When it fires:** the message has at most 12 words, a cue (explain, simplify, elaborate,
+  expand, clarify, rephrase, summarize, tell me more, give an example, what does … mean) and
+  "the first … fifth / last" (optionally "one", "point", "step", …).
+- **When it doesn't:** "the first paper / section / chapter / document" is about the papers.
+  "of / in / from / on / about / for <something>" after the ordinal names a new subject ("the
+  first step of GRPO", "the first result on AGD20K"). The exceptions are text that points back
+  ("from your list", "in the list") and, after "in" or "for", how to answer ("in simpler words",
+  "in short", "for a beginner").
+- **What the item is:** nested bullets join their parent. Citations and markdown are stripped,
+  and the bold lead-in is kept. Each item is capped at 300 characters.
+- **The guard:** the item passes the input guard's pattern check first. A flagged item is not
+  used.
+- **How it's used:**
+  - the search agent gets a standalone query (`explain this in simpler words: <item>`);
+  - the answer prompt gets the item in an escaped `<referenced_item>` block, with a rule to
+    explain that item from the retrieved documents, and the same standalone question in place of
+    "the second one", so an earlier list cannot claim the ordinal;
+  - the stored message stays as typed, and the answer length is read from it.
+- **Where to see it:** `memory_debug.followup_ref` shows `ordinal`, `resolved`, `reason`
+  (`no_previous_answer`, `no_list`, `too_few_items` or `flagged`) and a short `preview`.
+
+**Conversation recall.** Questions about the chat itself, such as "what did you tell me about
+the limitations at the start?", "what have we covered?" or "recap our conversation", go to
+`recall_answer` instead of the papers.
+- The router matches them with a fixed phrase list, with no LLM call. Every phrase needs a
+  conversation cue (you, we, our chat, earlier in this conversation), so "what did the authors
+  say…", "summarize the paper" and "what did you mean by X" are routed as before. The input
+  guard still runs first.
+- The answer uses the `<conversation_summary>` block and the earlier turns that fit the answer
+  window, nothing else: no retrieval, no tools, no web search, no long-term recall (only the
+  stored answer preference, read from SQLite). If neither exists, the reply is a fixed "I don't
+  see that earlier in our chat" with no model call.
+- It keeps the length shapes and the stored answer preference, and skips the citation check.
+- `memory_debug` shows `route: "recall"` and `recall_source`: `summary`, `history`, `both` or
+  `none`.
+
+**Where to see it.** In each turn's Graph state, `memory_debug` shows two windows. Each pair
+gives the tokens of history sent and the earlier turns not sent in full:
+- `history_tokens`, `dropped_turns`: the answer step (`HISTORY_ANSWER_MAX_TOKENS`).
+- `agent_history_tokens`, `agent_dropped_turns`: the search agent (`HISTORY_MAX_TOKENS`), on its
+  last call of the turn.
+- `last_turn_kept`, `last_turn_over_budget` (answer step) and `agent_last_turn_kept`,
+  `agent_last_turn_over_budget` (search agent): whether the previous turn was sent, and whether
+  it was sent although it did not fit. `false` on a thread's first turn and where that step
+  sends no history.
+
+A pair is `0` on turns where that step sends no history:
+- the agent runs only on the retrieve route;
+- verify_claim, "which papers do I have?" and the canned "nothing relevant found" reply call no
+  answer model.
+
+Two more fields cover the summary:
+- `summary_status`: `none`, `updated` or `failed`;
+- `summary_error`: why it failed (`timeout`, `error` or `empty`), otherwise `null`.
+
+The current summary appears there as `conversation_summary`.
+
+**Known limits.**
+- An old-style turn that was rewritten without any tool call keeps its rewritten query as a user
+  message, because nothing marks it as a rewrite. New rewrites carry a `rewrite-` id.
+- After two interrupted turns in a row, an older user message that follows tool messages could
+  be taken for a rewrite. Recovering interrupted runs is separate work.
 
 ---
 
@@ -303,6 +446,7 @@ frontend/ (React + Vite + TypeScript UI)
 └── talks to ──▶ backend/api.py (FastAPI — sessions, SSE chat streaming, document loading)
                   │
                   ├── backend/rag_graph.py     — LangGraph RAG workflow (router → retrieve/verify/direct → answer)
+                  ├── backend/context.py       — Conversation history: pruning, token budget, rolling summary
                   ├── backend/btw_handler.py   — Off-topic /btw handler (streaming, not stored in history)
                   ├── backend/vector_store.py  — Qdrant Cloud vector store with cached embeddings
                   ├── backend/memory/          — Long-term memory: store, vectors, policy, skills, consolidate, retrieve
@@ -311,6 +455,16 @@ frontend/ (React + Vite + TypeScript UI)
 ```
 
 ### RAG Graph Decision Flow
+
+**A retrieve turn always searches before it answers.**
+- The search agent's first call, and its first call after a query rewrite, must call a tool
+  (`tool_choice="required"`). It still chooses papers or the web; later calls are on auto.
+- If it still makes no tool call, the papers are searched directly with the query. This logs a
+  WARNING and sets `memory_debug.forced_retrieval`, and the reply that never searched is dropped.
+- A resolved "explain the first one" skips the agent: the papers are searched with the item's
+  text. If the previous answer cited documents, the turn is routed to retrieve without the LLM
+  router, whether or not the item was found.
+- "I wasn't able to find relevant information" is only said after a real search.
 
 ```
 User Query
@@ -329,6 +483,8 @@ User Query
     │                        └──────────────────────────────► Generate Answer
     │
     └── verify_claim ──► Web Search + ArXiv Search ──► Verdict + Paper Links
+
+Every route ends in Prune History: the thread keeps only your message and the final answer.
 ```
 
 The compiled graph, generated with `build_graph().get_graph().draw_mermaid()` (dotted edges are conditional):
@@ -349,15 +505,21 @@ graph TD;
 	query_rewrite(query_rewrite)
 	verify_claim(verify_claim)
 	list_papers(list_papers)
+	recall_answer(recall_answer)
 	generate_answer(generate_answer)
+	prune_history(prune_history)
 	__end__([<p>__end__</p>]):::last
 	__start__ --> router;
 	agent_node -.-> generate_answer;
 	agent_node -.-> relevancy_check;
 	agent_node -.-> retrieval;
+	generate_answer --> prune_history;
+	list_papers --> prune_history;
+	recall_answer --> prune_history;
 	load_memory -. &nbsp;retrieve&nbsp; .-> agent_node;
 	load_memory -. &nbsp;direct_answer&nbsp; .-> generate_answer;
 	load_memory -.-> list_papers;
+	load_memory -.-> recall_answer;
 	load_memory -.-> verify_claim;
 	query_rewrite --> agent_node;
 	relevancy_check -.-> generate_answer;
@@ -365,8 +527,7 @@ graph TD;
 	retrieval --> agent_node;
 	router --> load_memory;
 	verify_claim --> generate_answer;
-	generate_answer --> __end__;
-	list_papers --> __end__;
+	prune_history --> __end__;
 	classDef default fill:#f2f0ff,line-height:1.2
 	classDef first fill-opacity:0
 	classDef last fill:#bfb6fc
@@ -436,6 +597,26 @@ marked `live` and skipped by default. `uv run pytest -m live tests/redteam` runs
 `uv run pytest -m live tests/live` asks the real model three canned questions and checks each
 answer's shape with `tests/format_lint.py` (bullets or headings, no titles in backticks, no
 repeated `[Source: ...]` within a section).
+
+**Scripted conversation.** `tests/conversation_script.py` holds a small synthetic paper (FooNet)
+and the 14-turn conversation we used to test by hand:
+- limitations, then "explain the first one";
+- baselines, then "explain the second one";
+- "explain the first paper" and "explain the first step in the paper";
+- datasets, the loss function, the contribution "in detail";
+- three recall questions and one paper question;
+- "explain the first one" as the first message of a new thread.
+
+It checks `memory_debug` and keywords in each answer, and prints a table of turn, route,
+retrieval attempts, follow-up, length and summary.
+- `tests/unit/test_conversation_script.py` runs it hermetically with fake models, on every
+  `uv run pytest`.
+- `uv run pytest -m live tests/live/test_conversation_smoke.py -s` runs it against the real
+  model, graph and Qdrant (`.env`):
+  - history budgets 800/400 and memory off;
+  - a temp checkpoint DB;
+  - one throwaway collection `papeer_smoke_<uuid>`, deleted at the end;
+  - about 55 calls.
 
 ### Running Evaluation
 

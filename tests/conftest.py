@@ -19,17 +19,17 @@ os.environ["TAVILY_API_KEY"] = "tvly-test-dummy"
 # Default memory DB outside the repo. Each test still gets its own (see the
 # memory_db fixture); this only catches a background thread that outlives it.
 os.environ["PAPEER_MEMORY_DB"] = os.path.join(tempfile.mkdtemp(prefix="papeer-test-"), "memory.db")
-# Memory and guardrail settings: drop whatever the shell provides, then pin
+# Memory, guardrail and history settings: drop whatever the shell provides, then pin
 # the documented defaults. Being set, they also stop load_dotenv() in the
 # backend from bringing back a developer's .env values, so every run sees one
 # config.
-_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_", "RATE_")
+_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_", "RATE_", "HISTORY_")
 for _name in [name for name in os.environ if name.startswith(_PINNED_PREFIXES)]:
     del os.environ[_name]
 os.environ.update({
     "GUARD_MAX_MESSAGE_CHARS": "4000",
     "GUARD_LLM_CHECK": "false",
-    "GUARD_LLM_MODEL": "gpt-5-mini",
+    "GUARD_LLM_MODEL": "gpt-5.4-mini",
     "GUARD_LLM_TIMEOUT_S": "3",
     "UPLOAD_MAX_MB": "25",
     "UPLOAD_MAX_FILES": "5",
@@ -39,7 +39,7 @@ os.environ.update({
     "RATE_CHAT_CONCURRENT": "2",
     "RATE_CHAT_LEASE_S": "120",
     "MEMORY_ENABLED": "true",
-    "MEMORY_MODEL": "gpt-5-mini",
+    "MEMORY_MODEL": "gpt-5.4-mini",
     "MEMORY_CONSOLIDATE_EVERY": "6",
     "MEMORY_CONSOLIDATE_AFTER_HOURS": "24",
     "MEMORY_TIMEOUT_S": "3",
@@ -48,6 +48,12 @@ os.environ.update({
     "MEMORY_TURN_LOG_MAX_DAYS": "30",
     "MEMORY_QDRANT_TIMEOUT_S": "2",
     "MEMORY_EMBED_TIMEOUT_S": "2",
+    "HISTORY_MAX_TOKENS": "6000",
+    "HISTORY_ANSWER_MAX_TOKENS": "2000",
+    "HISTORY_SUMMARY_MAX_WORDS": "150",
+    "HISTORY_SUMMARY_TIMEOUT_S": "6",
+    "HISTORY_SUMMARY_MODEL": "gpt-5.4-mini",
+    "HISTORY_LAST_TURN_MAX_TOKENS": "1500",
 })
 
 import pytest  # noqa: E402

@@ -23,6 +23,7 @@ import httpx
 from langchain_openai import ChatOpenAI
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
+from backend.guardrails.output import describe_error
 from backend.memory import (
     MEMORY_CONSOLIDATE_AFTER_HOURS,
     MEMORY_CONSOLIDATE_EVERY,
@@ -204,13 +205,16 @@ def consolidate_user(user_id: str, *, client=None, embeddings=None, llm=None) ->
                     user_id, session_id, turns, client=client, embeddings=embeddings, llm=llm
                 ):
                     committed += 1
-            except Exception:
-                logger.exception("memory consolidation failed for session %s", session_id)
+            except Exception as e:
+                # The turns stay pending and are tried again on a later trigger.
+                logger.error("memory consolidation failed for session %s: %s", session_id, describe_error(e))
+                logger.debug("memory consolidation traceback", exc_info=True)
         if committed:
             _prune_turn_log()
         return committed
-    except Exception:
-        logger.exception("memory consolidation failed for user %s", user_id)
+    except Exception as e:
+        logger.error("memory consolidation failed for user %s: %s", user_id, describe_error(e))
+        logger.debug("memory consolidation traceback", exc_info=True)
         return 0
     finally:
         lock.release()
