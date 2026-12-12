@@ -30,6 +30,12 @@ FIRES = [
     ("expand on the first one of those", "first"),
     ("clarify the fourth step", "fourth"),
     ("summarize the fifth result", "fifth"),
+    ("explain the first one from your list", "first"),
+    ("explain the second point in plain English", "second"),
+    ("explain the last one in short", "last"),
+    ("explain the first limitation for a beginner", "first"),
+    ("tell me more about the third item in the list", "third"),
+    ("clarify the second one on that list", "second"),
 ]
 
 DOES_NOT_FIRE = [
@@ -37,6 +43,11 @@ DOES_NOT_FIRE = [
     "what is the first step of GRPO?",
     "explain the first section of the paper",
     "explain the first step of GRPO",
+    "explain the first step in the paper",
+    "explain the first stage from the method section",
+    "explain the first result on AGD20K",
+    "elaborate on the second baseline about robustness",
+    "explain the first one for image segmentation",
     "summarize the second document",
     "explain the first chapter",
     "first, explain the method",

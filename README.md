@@ -250,8 +250,11 @@ answer.
 - **When it fires:** the message has at most 12 words, a cue (explain, simplify, elaborate,
   expand, clarify, rephrase, summarize, tell me more, give an example, what does … mean) and
   "the first … fifth / last" (optionally "one", "point", "step", …).
-- **When it doesn't:** "the first paper / section / chapter / document" is about the papers, and
-  "the first step of GRPO" is a new question.
+- **When it doesn't:** "the first paper / section / chapter / document" is about the papers.
+  "of / in / from / on / about / for <something>" after the ordinal names a new subject ("the
+  first step of GRPO", "the first result on AGD20K"). The exceptions are text that points back
+  ("from your list", "in the list") and, after "in" or "for", how to answer ("in simpler words",
+  "in short", "for a beginner").
 - **What the item is:** nested bullets join their parent. Citations and markdown are stripped,
   and the bold lead-in is kept. Each item is capped at 300 characters.
 - **The guard:** the item passes the input guard's pattern check first. A flagged item is not

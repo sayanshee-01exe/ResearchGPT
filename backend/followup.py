@@ -34,10 +34,21 @@ _ORDINAL_RE = re.compile(
     re.IGNORECASE,
 )
 _CORPUS_NOUN_RE = re.compile(r"\s+(?:paper|section|chapter|document)s?\b", re.IGNORECASE)
-_OF_RE = re.compile(r"\s+of\s+", re.IGNORECASE)
+# "the first step of GRPO", "the first result on AGD20K": a preposition after
+# the ordinal names a new subject, unless what follows points back at the
+# answer, or (after "in" / "for") says how to answer: "in simpler words".
+_QUALIFIER_RE = re.compile(r"\s+(?P<prep>of|in|from|on|about|for)\s+", re.IGNORECASE)
 _POINTS_BACK_RE = re.compile(
     r"(?:your|those|these|them|that|this|the\s+(?:list|answer|above))\b", re.IGNORECASE
 )
+_MANNER_RE = re.compile(
+    r"(?:(?:simpler|simple|plain|easy|easier|everyday|layman'?s|other|fewer|few)\s+"
+    r"(?:words|terms|english|language)|short|brief|detail|more\s+detail|depth"
+    r"|one\s+(?:line|sentence)|a\s+(?:sentence|nutshell|few\s+words)"
+    r"|me|us|a\s+(?:beginner|layman|non-expert|non-specialist|newcomer)|beginners)\b",
+    re.IGNORECASE,
+)
+_MANNER_PREPS = {"in", "for"}
 
 REFERENCED_ITEM_RULE = (
     "The user's message refers to one item of your previous answer, given in "
@@ -56,9 +67,12 @@ def _match(message: str) -> re.Match | None:
         rest = text[match.end():]
         if _CORPUS_NOUN_RE.match(rest):
             continue
-        of = _OF_RE.match(rest)
-        if of and not _POINTS_BACK_RE.match(rest[of.end():]):
-            continue
+        qualifier = _QUALIFIER_RE.match(rest)
+        if qualifier:
+            target = rest[qualifier.end():]
+            manner = qualifier["prep"].lower() in _MANNER_PREPS and _MANNER_RE.match(target)
+            if not (_POINTS_BACK_RE.match(target) or manner):
+                continue
         return match
     return None
 
