@@ -5,10 +5,13 @@ and a rewrite turn fails the relevancy check once, so the thread sees tool
 calls, tool results, a rewritten query and agent drafts before the answer.
 """
 
+import logging
 import threading
 import time
 import uuid
 
+import httpx
+import openai
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.documents import Document
@@ -42,13 +45,14 @@ class Model:
 
     def __init__(self):
         self.answer_inputs = []
+        self.words = 150  # answer length, in filler words
 
     def invoke(self, messages):
         if messages[0]["content"] == rag_graph.QUERY_REWRITE_SYSTEM:
             return AIMessage(content=REWRITE)
         self.answer_inputs.append(messages)
         n = len(self.answer_inputs)
-        return AIMessage(content=f"Answer {n}: " + "detail " * 150 + "[Source: Paper A]")
+        return AIMessage(content=f"Answer {n}: " + "detail " * self.words + "[Source: Paper A]")
 
 
 class Relevancy:
@@ -294,6 +298,7 @@ def test_failing_summary_leaves_the_answer_intact_and_retries(wm, monkeypatch, s
     wm.summarizer.behaviour = fail
     values, i = run_until_dropped(wm)
     assert values["memory_debug"]["summary_status"] == "failed"
+    assert values["memory_debug"]["summary_error"] == "error"
     assert len(wm.summarizer.requests) == 1  # once in the search step, not again for the answer
     assert values["summary_attempt_turn"] == values["turn_start_id"]
     assert values["answer"].startswith("Answer") and values["messages"][-1].content == values["answer"]
@@ -324,7 +329,8 @@ def test_summary_timeout_does_not_block_the_answer(wm, monkeypatch, small):
             if values["memory_debug"]["dropped_turns"]:
                 break
         assert time.monotonic() - started < 2
-        assert values["memory_debug"]["summary_status"] == "timeout"
+        assert values["memory_debug"]["summary_status"] == "failed"
+        assert values["memory_debug"]["summary_error"] == "timeout"
         assert len(wm.summarizer.requests) - before == 1  # not retried by the answer step
         assert values["answer"].startswith("Answer")
         assert not values.get("conversation_summary")
@@ -406,3 +412,113 @@ def test_answer_window_has_its_own_smaller_budget(wm, monkeypatch):
     assert agent_turns == 7 and answer_turns < agent_turns
     assert count_tokens_approximately(history_part(wm.model.answer_inputs[-1], answer=True)) <= ANSWER_BUDGET
     assert values["memory_debug"]["history_tokens"] <= ANSWER_BUDGET
+
+
+# ── Why a summary failed ─────────────────────────────────────────────────────
+
+def raise_(error):
+    def behaviour(request, n):
+        raise error
+    return behaviour
+
+
+def hang_until(release):
+    def behaviour(request, n):
+        release.wait(5)
+        return AIMessage(content="too late")
+    return behaviour
+
+
+CASES = {
+    "caller timeout": ("timeout", "no reply within 0.2s"),
+    "client timeout": ("timeout", "APITimeoutError"),
+    "error": ("error", "RuntimeError: model down"),
+    "empty": ("empty", "no usable text"),
+    "only markup": ("empty", "no usable text"),
+}
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_summary_failure_reason_is_recorded_and_the_answer_goes_on(wm, monkeypatch, small, caplog, case):
+    monkeypatch.setattr(context, "HISTORY_SUMMARY_TIMEOUT_S", 0.2)
+    release = threading.Event()
+    wm.summarizer.behaviour = {
+        "caller timeout": hang_until(release),
+        "client timeout": raise_(openai.APITimeoutError(request=httpx.Request("POST", "https://example.invalid"))),
+        "error": raise_(RuntimeError("model down sk-abcdefghijklmnopqrstuvwx1234")),
+        "empty": lambda request, n: AIMessage(content=""),
+        "only markup": lambda request, n: AIMessage(content="<user_memory></user_memory>"),
+    }[case]
+    expected_error, log_text = CASES[case]
+    try:
+        for i in range(30):
+            caplog.clear()
+            started, before = time.monotonic(), len(wm.summarizer.requests)
+            with caplog.at_level(logging.WARNING, logger="backend.context"):
+                values = wm.run(question(i))
+            if values["memory_debug"]["dropped_turns"]:
+                break
+    finally:
+        release.set()
+    debug = values["memory_debug"]
+    assert (debug["summary_status"], debug["summary_error"]) == ("failed", expected_error)
+    assert time.monotonic() - started < 2  # bounded, never blocks the answer
+    assert values["answer"].startswith("Answer")
+    assert shape(values["messages"][-2:]) == [("HumanMessage", question(i)), ("AIMessage", values["answer"])]
+    assert debug["history_tokens"] > 0  # the turns that fit are still sent
+    assert len(wm.summarizer.requests) - before == 1  # one attempt this turn
+    warnings = [r.getMessage() for r in caplog.records if r.name == "backend.context"]
+    assert len(warnings) == 1 and log_text in warnings[0]
+    assert "sk-abcdefghijklmnopqrstuvwx1234" not in warnings[0]  # exception text, redacted
+    assert question(0).strip() not in warnings[0]  # never the conversation
+
+
+def test_successful_turn_has_no_summary_error(wm, small):
+    values, _ = run_until_dropped(wm)
+    assert values["memory_debug"]["summary_status"] == "updated"
+    assert values["memory_debug"]["summary_error"] is None
+
+
+def test_newest_turn_reaches_the_answer_when_the_summary_fails(wm, monkeypatch):
+    """The real turn-6 case through the graph: 5 ordinary turns, a failing
+    summary, a 400-token answer budget."""
+    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", 800)
+    monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", 400)
+    wm.summarizer.behaviour = raise_(RuntimeError("model down"))
+    for i in range(5):
+        wm.run(f"What does the paper say about topic {i} here?", route="direct_answer")
+    values = wm.run("and how was it evaluated?", route="direct_answer")
+    debug = values["memory_debug"]
+    assert (debug["summary_status"], debug["summary_error"]) == ("failed", "error")
+    assert debug["history_tokens"] > 0 and debug["dropped_turns"] < 5
+    history = wm.model.answer_inputs[-1][1:-1]
+    assert any(m.content == "What does the paper say about topic 4 here?" for m in history)
+
+
+def test_agent_resolves_the_first_one_when_the_summary_fails(wm, monkeypatch):
+    """A real thread at HISTORY_MAX_TOKENS=800: the summary failed, the agent
+    got no history, and searched for "simplified explanation of the first
+    concept or item in the document" instead of resolving "the first one".
+    Answers here are a realistic DEFAULT length (about 300 words)."""
+    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", 800)
+    monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", 400)
+    wm.summarizer.behaviour = raise_(RuntimeError("model down"))
+    wm.model.words = 300
+    for i in range(4):
+        wm.run(f"What does the paper say about topic {i}?")
+    listing = ("The paper compares two retrievers.\n1. **Dense passage retrieval**: dual encoders.\n"
+               "2. **BM25**: sparse term matching.\n" + "detail " * 280)
+    monkeypatch.setattr(wm.model, "invoke", lambda messages, real=wm.model.invoke: (
+        AIMessage(content=listing) if messages[-1]["content"].endswith("Which retrievers are compared?")
+        else real(messages)))
+    wm.run("Which retrievers are compared?")
+
+    wm.agent.inputs.clear()
+    values = wm.run("explain the first one in simpler words")
+    assert values["memory_debug"]["summary_status"] == "failed"
+    first_call = wm.agent.inputs[0][1:]  # after the system message
+    assert first_call[-1].content == "explain the first one in simpler words"
+    assert any("Dense passage retrieval" in m.content for m in first_call[:-1])  # the previous answer
+    assert count_tokens_approximately(first_call) <= 800
+    older_turns = sum(isinstance(m, HumanMessage) for m in first_call) - 1
+    assert 0 < older_turns < 5  # the newest turns that fit, not all of them

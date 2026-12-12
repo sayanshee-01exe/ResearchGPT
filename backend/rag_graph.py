@@ -756,7 +756,9 @@ def prune_history_node(state: RAGState) -> dict:
     debug = dict(state.get("memory_debug") or {})
     # Shown in Graph state on every turn; 0 when no model got history
     # (list_papers, verify_claim).
-    for key, default in (("history_tokens", 0), ("dropped_turns", 0), ("summary_status", "none")):
+    for key, default in (
+        ("history_tokens", 0), ("dropped_turns", 0), ("summary_status", "none"), ("summary_error", None),
+    ):
         debug.setdefault(key, default)
     return {
         "messages": prune_removals(state.get("messages") or [], state.get("turn_start_id")),

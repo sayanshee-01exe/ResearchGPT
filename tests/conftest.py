@@ -51,7 +51,7 @@ os.environ.update({
     "HISTORY_MAX_TOKENS": "6000",
     "HISTORY_ANSWER_MAX_TOKENS": "2000",
     "HISTORY_SUMMARY_MAX_WORDS": "150",
-    "HISTORY_SUMMARY_TIMEOUT_S": "2",
+    "HISTORY_SUMMARY_TIMEOUT_S": "6",
 })
 
 import pytest  # noqa: E402

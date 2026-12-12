@@ -175,7 +175,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `HISTORY_MAX_TOKENS` | `6000` | Most tokens of earlier conversation sent to the search agent per call (approximate count; the system prompt is not included) |
 | `HISTORY_ANSWER_MAX_TOKENS` | `2000` | Most tokens of earlier conversation sent to the answer model per call (the answer prompt itself is not included) |
 | `HISTORY_SUMMARY_MAX_WORDS` | `150` | Longest summary of the turns that no longer fit |
-| `HISTORY_SUMMARY_TIMEOUT_S` | `2` | The summary call is abandoned after this; the answer goes on without it (no retries) |
+| `HISTORY_SUMMARY_TIMEOUT_S` | `6` | The summary call (`gpt-5-mini` at minimal reasoning effort) is abandoned after this; the answer goes on without it (one attempt per turn, no retries) |
 
 ---
 
@@ -204,17 +204,19 @@ with LangChain's `count_tokens_approximately`.
 - History is only ever cut where a turn starts, so a tool call is never separated from its results.
 
 **The summary.** When older turns no longer fit the answer model's window, one call to
-`gpt-5-mini` (the session-naming model) folds them and the previous summary into
-`conversation_summary`. That summary is stored in the checkpoint, never in the messages.
+`gpt-5-mini` (the session-naming model, at minimal reasoning effort) folds them and the previous
+summary into `conversation_summary`. That summary is stored in the checkpoint, never in the messages.
 - It only runs when turns are actually dropped.
 - It covers everything older than the answer window, so the answer model has no gap. The search
   agent's larger window may repeat a few summarised turns in full.
 - `summary_through_id` records the newest turn the summary covers, so no turn is summarised twice.
 - It is attempted at most once per turn: `summary_attempt_turn` records the turn. If the call fails
   or takes longer than `HISTORY_SUMMARY_TIMEOUT_S`:
-  - those turns are simply left out and the answer goes on;
-  - the answer step does not retry;
-  - the next turn tries again.
+  - only turns older than the window are left out; the turns that fit are still sent;
+  - the answer goes on, and the answer step does not retry;
+  - the next turn tries again;
+  - the reason is logged once, at WARNING, with the exception text (redacted, never the
+    conversation).
 - The summary is written from conversation text, so it is treated as untrusted:
   - tags and `[Source: …]` citations are stripped and secrets redacted (`redact()`), and it is
     capped at `HISTORY_SUMMARY_MAX_WORDS`;
@@ -226,7 +228,8 @@ with LangChain's `count_tokens_approximately`.
 **Where to see it.** In each turn's Graph state, `memory_debug` shows:
 - `history_tokens`: tokens of history sent on the last model call that got history;
 - `dropped_turns`: earlier turns not sent in full;
-- `summary_status`: `none`, `updated`, `failed` or `timeout`.
+- `summary_status`: `none`, `updated` or `failed`;
+- `summary_error`: why it failed (`timeout`, `error` or `empty`), otherwise `null`.
 
 Both numbers are `0` on turns where no model gets history (verify_claim, "which papers do I
 have?"). The current summary appears there as `conversation_summary`.

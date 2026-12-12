@@ -207,10 +207,10 @@ def test_cuts_never_split_tool_calls_from_their_results(seed):
     if include_current:
         assert history.messages[-current_len:] == messages[-current_len:]
     current_tokens = count_tokens_approximately(messages[-current_len:]) if include_current else 0
-    if history.tokens > max_tokens:  # only this turn itself can push it over
+    if history.tokens > max_tokens:  # only this turn (and the summary) can push it over
         older = [m for m in history.messages[: len(history.messages) - (current_len if include_current else 0)]
                  if not isinstance(m, SystemMessage)]
-        assert older == [] and current_tokens + context.SUMMARY_RESERVE_TOKENS >= max_tokens
+        assert older == []
 
 
 # ── Summary text ─────────────────────────────────────────────────────────────
@@ -297,10 +297,12 @@ def test_summary_covers_what_the_answer_window_drops_with_no_gap(monkeypatch, bu
     answer_sent, answer_debug = step(state, monkeypatch, for_answer=True)
     assert len(summarizer.requests) == 1 and state["conversation_summary"] == "Summary 1"
     assert agent_debug["history_tokens"] <= 4000 and answer_debug["history_tokens"] <= 1500
-    # The answer window starts right after the last summarised turn.
+    # No gap: the answer window starts at or before the turn after the last
+    # summarised one (a summary shorter than the longest allowed leaves room
+    # for an overlap).
     covered = int(next(m.content for m in state["messages"] if m.id == state["summary_through_id"]).split()[1])
     first_answer_turn = next(m for m in answer_sent if isinstance(m, HumanMessage))
-    assert first_answer_turn.content.startswith(f"question {covered + 1} ")
+    assert int(first_answer_turn.content.split()[1]) <= covered + 1
     assert f"question {covered} " in summarizer.requests[0]
     # The agent's larger window may repeat summarised turns in full.
     agent_humans = [m for m in agent_sent if isinstance(m, HumanMessage)][:-1]  # without "current"
@@ -326,3 +328,39 @@ def test_summary_is_attempted_at_most_once_per_turn(monkeypatch, budgets, fail):
         state["turn_start_id"], state["memory_debug"] = state["messages"][-1].id, {}
         step(state, monkeypatch, for_answer=False)
         assert len(summarizer.requests) == 2
+
+
+# ── A failed summary never shrinks the window ───────────────────────────────
+
+def short_turns(n):
+    """Ordinary turns: a ~15-token question and a ~170-token answer."""
+    messages = []
+    for i in range(n):
+        messages += [HumanMessage(f"What does the paper say about topic {i} here?"), AIMessage(f"answer {i} " + "verb " * 130)]
+    return messages
+
+
+def test_failed_summary_keeps_the_turns_that_fit(monkeypatch):
+    """Turn 6 of a real thread at HISTORY_MAX_TOKENS=800,
+    HISTORY_ANSWER_MAX_TOKENS=400: the summary failed and the answer got no
+    history at all, because room for a summary that did not exist was still
+    kept back."""
+    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", 800)
+    monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", 400)
+    monkeypatch.setattr(context, "summary_llm", StubSummarizer(fail=True))
+    messages = ids(short_turns(5) + [HumanMessage("turn six")])
+    state = {"messages": messages, "turn_start_id": messages[-1].id, "memory_debug": {}}
+    agent_sent, agent_debug = step(state, monkeypatch, for_answer=False)
+    answer_sent, answer_debug = step(state, monkeypatch, for_answer=True)
+    assert answer_debug["summary_status"] == "failed" and answer_debug["summary_error"] == "error"
+    assert answer_debug["history_tokens"] > 0 and answer_debug["dropped_turns"] < 5
+    assert "answer 4 " in answer_sent[-1].content  # the newest earlier turn is sent
+    assert 0 < answer_debug["history_tokens"] <= 400
+    assert agent_debug["history_tokens"] <= 800 and agent_debug["dropped_turns"] < answer_debug["dropped_turns"]
+    assert not any(isinstance(m, SystemMessage) for m in answer_sent)  # no summary to send
+
+
+def test_summary_client_is_minimal_effort_and_bounded():
+    llm = context.summary_llm
+    assert llm.model_name == "gpt-5-mini" and llm.reasoning_effort == "minimal"
+    assert llm.request_timeout == context.HISTORY_SUMMARY_TIMEOUT_S == 6 and llm.max_retries == 0

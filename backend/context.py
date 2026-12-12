@@ -32,6 +32,7 @@ from langchain_core.messages import (
     trim_messages,
 )
 from langchain_core.messages.utils import count_tokens_approximately
+import openai
 from langchain_openai import ChatOpenAI
 
 from backend.guardrails.output import CITATION_RE, UNCITED_NOTE, UNVERIFIED_NOTE, redact
@@ -43,7 +44,7 @@ logger = logging.getLogger(__name__)
 HISTORY_MAX_TOKENS = int(os.environ.get("HISTORY_MAX_TOKENS", "6000"))  # search agent
 HISTORY_ANSWER_MAX_TOKENS = int(os.environ.get("HISTORY_ANSWER_MAX_TOKENS", "2000"))  # answer model
 HISTORY_SUMMARY_MAX_WORDS = int(os.environ.get("HISTORY_SUMMARY_MAX_WORDS", "150"))
-HISTORY_SUMMARY_TIMEOUT_S = float(os.environ.get("HISTORY_SUMMARY_TIMEOUT_S", "2"))
+HISTORY_SUMMARY_TIMEOUT_S = float(os.environ.get("HISTORY_SUMMARY_TIMEOUT_S", "6"))
 
 # query_rewrite_node gives its "user" message an id with this prefix, so it is
 # known to be a rewrite without guessing.
@@ -138,8 +139,8 @@ def summary_message(summary: str) -> SystemMessage:
     )
 
 
-# Room kept for a summary of the longest allowed length whenever older turns
-# have to go, so the summary written for them still fits the budget.
+# A summary of the longest allowed length. Used only to decide which turns the
+# summary must cover; a window is cut around the summary actually sent.
 SUMMARY_RESERVE_TOKENS = count_tokens_approximately(
     [summary_message("word " * HISTORY_SUMMARY_MAX_WORDS)]
 )
@@ -210,13 +211,16 @@ def build_history(
     turn_start_id: str | None = None,
     include_current: bool = True,
     strip_old_citations: bool = False,
+    summary_reserve: int | None = None,
 ) -> History:
     """The most recent whole turns that fit max_tokens, after the summary.
 
     This turn is always kept whole (or left out, when the caller's own prompt
-    carries it). The summary is sent only when some older turn is left out.
-    Cuts fall only at a HumanMessage, so a tool-call message never loses its
-    tool results.
+    carries it). The summary is sent only when some older turn is left out,
+    and only the summary actually sent takes room: with no summary (none yet,
+    or it just failed) the whole budget goes to recent turns.
+    summary_reserve overrides that room. Cuts fall only at a HumanMessage, so
+    a tool-call message never loses its tool results.
     """
     start = _current_start(messages, turn_start_id)
     current = messages[start:] if include_current else []
@@ -229,7 +233,8 @@ def build_history(
         kept, head = prior, []
     else:
         head = [summary_message(summary)] if summary else []
-        budget = max_tokens - count_tokens_approximately(current) - SUMMARY_RESERVE_TOKENS
+        reserve = count_tokens_approximately(head) if summary_reserve is None else summary_reserve
+        budget = max_tokens - count_tokens_approximately(current) - reserve
         kept = (
             trim_messages(
                 prior,
@@ -261,10 +266,16 @@ def build_history(
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 
-# The same small model as session naming (api._rename_llm). Bounded twice:
-# the client gives up after the timeout, and the caller stops waiting.
+# The same small model as session naming (api._rename_llm). It is a reasoning
+# model; minimal effort is enough for a summary and keeps it fast. Bounded
+# twice: the client gives up after the timeout, and the caller stops waiting.
 SUMMARY_MODEL = "gpt-5-mini"
-summary_llm = ChatOpenAI(model=SUMMARY_MODEL, timeout=HISTORY_SUMMARY_TIMEOUT_S, max_retries=0)
+summary_llm = ChatOpenAI(
+    model=SUMMARY_MODEL,
+    reasoning_effort="minimal",
+    timeout=HISTORY_SUMMARY_TIMEOUT_S,
+    max_retries=0,
+)
 _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="history-summary")
 
 SUMMARY_SYSTEM = (
@@ -318,6 +329,17 @@ def summarize(old_summary: str, turns: list[list[BaseMessage]]) -> str:
     return clean_summary(future.result(timeout=HISTORY_SUMMARY_TIMEOUT_S).content)
 
 
+def _summary_failure(error: Exception | None) -> tuple[str, str]:
+    """(summary_error, log text). Either timeout counts: the caller's wait or
+    the client's own, which usually fires first."""
+    if error is None:
+        return "empty", "the model returned no usable text"
+    if isinstance(error, (TimeoutError, openai.APITimeoutError)):
+        return "timeout", f"no reply within {HISTORY_SUMMARY_TIMEOUT_S:g}s ({type(error).__name__})"
+    # Exception text only (never the conversation), redacted and bounded.
+    return "error", redact(f"{type(error).__name__}: {error}")[:300]
+
+
 def _not_summarised(dropped: list[list[BaseMessage]], covered: str | None) -> list[list[BaseMessage]]:
     """The dropped turns newer than the one the summary covers up to. Whole
     turns are never deleted, so a covered id not among the dropped turns is
@@ -341,32 +363,42 @@ def prepare_history(state: dict, *, for_answer: bool) -> tuple[list[BaseMessage]
     summarised turns in full. It is attempted at most once per turn
     (summary_attempt_turn): a failure or timeout leaves those turns out, is
     not retried by a later step of the same turn, and does not move the
-    summary on, so the next turn tries again. Never fails the answer.
+    summary on, so the next turn tries again. A failed summary never shrinks
+    the window: the turns that fit are still sent. Never fails the answer.
     """
     messages = state.get("messages") or []
     summary = state.get("conversation_summary") or ""
     turn_id = state.get("turn_start_id")
     attempted = turn_id is not None and state.get("summary_attempt_turn") == turn_id
     updates: dict = {}
-    # memory_debug is reset every turn, so this is only an earlier step's status.
-    status = (state.get("memory_debug") or {}).get("summary_status", "none") if attempted else "none"
+    # memory_debug is reset every turn, so these are only an earlier step's.
+    earlier = (state.get("memory_debug") or {}) if attempted else {}
+    status = earlier.get("summary_status", "none")
+    error = earlier.get("summary_error")
 
     if not attempted:
+        # Which turns a summary must cover: those that would not fit beside a
+        # summary of the longest allowed length.
         answer_view = build_history(
             messages, summary, HISTORY_ANSWER_MAX_TOKENS,
             turn_start_id=turn_id, include_current=False, strip_old_citations=True,
+            summary_reserve=SUMMARY_RESERVE_TOKENS,
         )
         pending = _not_summarised(answer_view.dropped, state.get("summary_through_id"))
         if pending:
             updates["summary_attempt_turn"] = turn_id
+            new_summary, failure = "", None
             try:
                 new_summary = summarize(summary, pending)
-                status = "updated" if new_summary else "failed"
-            except TimeoutError:
-                status = "timeout"
-            except Exception as e:  # never the conversation text in the log
-                logger.warning("conversation summary failed: %s", type(e).__name__)
+            except Exception as e:
+                failure = e
+            if new_summary:
+                status = "updated"
+            else:
                 status = "failed"
+                error, detail = _summary_failure(failure)
+                # Once per turn, as the call is.
+                logger.warning("conversation summary failed (%s): %s", error, detail)
             if status == "updated":
                 summary = new_summary
                 updates["conversation_summary"] = new_summary
@@ -384,5 +416,6 @@ def prepare_history(state: dict, *, for_answer: bool) -> tuple[list[BaseMessage]
         "history_tokens": history.tokens,
         "dropped_turns": history.dropped_turns,
         "summary_status": status,
+        "summary_error": error,
     }
     return history.messages, updates, debug
