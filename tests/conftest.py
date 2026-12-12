@@ -23,7 +23,7 @@ os.environ["PAPEER_MEMORY_DB"] = os.path.join(tempfile.mkdtemp(prefix="papeer-te
 # the documented defaults. Being set, they also stop load_dotenv() in the
 # backend from bringing back a developer's .env values, so every run sees one
 # config.
-_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_", "RATE_", "HISTORY_")
+_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_", "RATE_", "HISTORY_", "THREAD_LOCK_")
 for _name in [name for name in os.environ if name.startswith(_PINNED_PREFIXES)]:
     del os.environ[_name]
 os.environ.update({
@@ -54,6 +54,7 @@ os.environ.update({
     "HISTORY_SUMMARY_TIMEOUT_S": "6",
     "HISTORY_SUMMARY_MODEL": "gpt-5.4-mini",
     "HISTORY_LAST_TURN_MAX_TOKENS": "1500",
+    "THREAD_LOCK_TTL_S": "300",
 })
 
 import pytest  # noqa: E402
@@ -75,9 +76,13 @@ def _fresh_rate_limits():
     """Rate-limit state is process-wide; no test may inherit another's."""
     from backend.guardrails import ratelimit
 
+    from backend.thread_lock import thread_locks
+
     ratelimit.reset_all()
+    thread_locks.reset()
     yield
     ratelimit.reset_all()
+    thread_locks.reset()
 
 
 @pytest.fixture(autouse=True)

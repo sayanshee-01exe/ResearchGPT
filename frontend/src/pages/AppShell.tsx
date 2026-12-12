@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   RateLimitError,
+  ThreadBusyError,
   createSession,
   deleteSession,
   getSessionMessages,
@@ -10,7 +11,7 @@ import {
 } from "../api";
 import ConfirmDialog from "../components/ConfirmDialog";
 import Composer from "../components/Composer";
-import type { SendOptions } from "../components/Composer";
+import type { SendOptions, SendResult } from "../components/Composer";
 import HistoryView from "../components/HistoryView";
 import MemoryView from "../components/MemoryView";
 import PlaceholderView from "../components/PlaceholderView";
@@ -145,8 +146,11 @@ export default function AppShell() {
     });
   };
 
-  const handleSend = async (text: string, options: SendOptions = { deep: false, corpus: [] }) => {
-    if (!activeSessionId) return;
+  const handleSend = async (
+    text: string,
+    options: SendOptions = { deep: false, corpus: [] }
+  ): Promise<SendResult> => {
+    if (!activeSessionId) return {};
     const sessionId = activeSessionId;
     const isBtw = text.toLowerCase().startsWith("/btw");
 
@@ -186,6 +190,14 @@ export default function AppShell() {
             }));
           } else if (event.type === "blocked") {
             updateLastMessage(sessionId, (m) => ({ ...m, content: event.message, stage: undefined }));
+          } else if (event.type === "error") {
+            // The turn failed on the server; the next message repairs the thread.
+            updateLastMessage(sessionId, (m) => ({
+              ...m,
+              content: event.message,
+              pending: false,
+              stage: undefined,
+            }));
           } else {
             updateLastMessage(sessionId, (m, list) => ({
               ...m,
@@ -206,6 +218,14 @@ export default function AppShell() {
         }
       }
     } catch (e) {
+      if (e instanceof ThreadBusyError) {
+        // Not sent: drop this question and its pending answer, keep the typed text.
+        setMessagesBySession((prev) => ({
+          ...prev,
+          [sessionId]: (prev[sessionId] ?? []).slice(0, -2),
+        }));
+        return { busy: e.message };
+      }
       updateLastMessage(sessionId, (m) => ({
         ...m,
         content:
@@ -218,6 +238,7 @@ export default function AppShell() {
     } finally {
       setIsStreaming(false);
     }
+    return {};
   };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;

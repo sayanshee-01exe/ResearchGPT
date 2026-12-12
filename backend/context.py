@@ -52,6 +52,9 @@ HISTORY_LAST_TURN_MAX_TOKENS = int(os.environ.get("HISTORY_LAST_TURN_MAX_TOKENS"
 # query_rewrite_node gives its "user" message an id with this prefix, so it is
 # known to be a rewrite without guessing.
 REWRITE_ID_PREFIX = "rewrite-"
+# backend/recovery.py answers an interrupted turn with a note whose id has
+# this prefix; it is not an answer to summarise or to resolve "the first one" in.
+INTERRUPTED_ID_PREFIX = "interrupted-"
 
 
 def _is_tool_message(message: BaseMessage) -> bool:
@@ -64,6 +67,10 @@ def _is_answer(message: BaseMessage) -> bool:
 
 def _is_marked_rewrite(message: BaseMessage) -> bool:
     return isinstance(message, HumanMessage) and (message.id or "").startswith(REWRITE_ID_PREFIX)
+
+
+def is_interrupted_marker(message: BaseMessage) -> bool:
+    return isinstance(message, AIMessage) and (message.id or "").startswith(INTERRUPTED_ID_PREFIX)
 
 
 def prune_removals(messages: list[BaseMessage], turn_start_id: str | None) -> list[RemoveMessage]:
@@ -408,13 +415,16 @@ def _label(number: int, turn: list[BaseMessage]) -> str:
 
 def _transcript(turns: list[list[BaseMessage]], first_number: int = 1) -> str:
     """The turns as text, each labelled 'Turn N' with its position in the
-    thread (first_number is the first one's) and the papers it cited."""
+    thread (first_number is the first one's) and the papers it cited. A turn
+    answered by the interrupted note (backend/recovery.py) is left out: the
+    question was never answered, and the user is asked to repeat it."""
     return "\n\n".join(
         f"{_label(number, turn)}\n" + "\n".join(
             f"{'User' if isinstance(m, HumanMessage) else 'Assistant'}: {strip_citations(m.content)}"
             for m in _shown(turn)
         )
         for number, turn in enumerate(turns, first_number)
+        if not any(is_interrupted_marker(m) for m in turn)
     )
 
 

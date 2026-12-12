@@ -49,6 +49,9 @@ class RAGState(MessagesState):
     original_query: str
     # Id of this turn's user message (set by router_node); pruning keeps it.
     turn_start_id: str | None
+    # The API repaired an interrupted previous turn before this one
+    # (backend/recovery.py); shown as memory_debug.recovered_interrupted.
+    recovered_interrupted: bool
     # Rolling summary of older turns that no longer fit the history budget,
     # and the id of the newest turn it covers (backend/context.py). Kept
     # across turns; never part of messages.
@@ -964,6 +967,7 @@ def prune_history_node(state: RAGState) -> dict:
     ):
         debug.setdefault(key, default)
     debug["followup_ref"] = followup.debug_view(state.get("followup_ref"))
+    debug["recovered_interrupted"] = bool(state.get("recovered_interrupted"))
     return {
         "messages": prune_removals(state.get("messages") or [], state.get("turn_start_id")),
         "memory_debug": debug,

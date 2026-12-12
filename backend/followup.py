@@ -11,7 +11,7 @@ import re
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
-from backend.context import strip_citations
+from backend.context import is_interrupted_marker, strip_citations
 from backend.guardrails.output import CITATION_RE
 from backend.guardrails.input_guard import deterministic_check
 from backend.guardrails.untrusted import _escape_text
@@ -90,9 +90,10 @@ def detect(message: str) -> str | None:
 def previous_answer(messages: list[BaseMessage]) -> str | None:
     """The previous turn's final answer. messages ends with this turn's user
     message; an earlier user message with no answer after it (an interrupted
-    turn) means there is none."""
+    turn) means there is none, and so does the note that answers one after
+    recovery (backend/recovery.py)."""
     for message in reversed(messages[:-1]):
-        if isinstance(message, HumanMessage):
+        if isinstance(message, HumanMessage) or is_interrupted_marker(message):
             return None
         if isinstance(message, AIMessage) and not message.tool_calls and isinstance(message.content, str) \
                 and message.content.strip():

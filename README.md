@@ -167,6 +167,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `RATE_CHAT_CONCURRENT` | `2` | Answers one user can stream at once (429 after) |
 | `RATE_CHAT_LEASE_S` | `120` | A stream's slot is freed after this many seconds even if its connection never closes |
 | `RATE_INGEST_PER_HOUR` | `10` | File uploads, URL loads and arXiv loads per user per hour, combined (429 after) |
+| `THREAD_LOCK_TTL_S` | `300` | A chat thread's lock is taken over after this many seconds with no streamed event (an idle timeout, not a limit on answer length) |
 
 ### Conversation history settings (optional)
 
@@ -435,6 +436,33 @@ so the input guard cannot be probed at full speed. The counters live in the API 
 they reset on restart, and with several workers or replicas each keeps its own, so the real limit
 is multiplied. **Move them to Redis (or another shared store) before running more than one
 worker.** Login and signup are not rate limited yet.
+
+**One request per thread.** A chat request holds its thread's lock
+([backend/thread_lock.py](backend/thread_lock.py)) until its stream has stopped: it finished,
+failed or the client went away, and the graph step that was running has returned. A second chat
+request or a delete on the same thread gets 409 `{"code": "thread_busy", "message": "This chat
+is still answering. Please wait a moment."}` at once; nothing queues, and the app keeps the typed
+text. `/btw` and uploads do not take the lock: neither writes the thread's history.
+- Every streamed event renews the lock, so `THREAD_LOCK_TTL_S` only frees a holder that has gone
+  silent (a leaked lock); the takeover logs a WARNING.
+- **Known limit:** the lock does not stop the old turn. A graph step that hangs past the TTL and
+  then returns can still write to the checkpoint after another request took the thread over.
+- The lock is per process. With several workers two requests on one thread can run at once, and
+  recovery in one worker could take another worker's live turn for an interrupted one. **Run one
+  worker until the lock is shared** (planned: a Postgres advisory lock behind the same interface).
+
+**Interrupted turns.** A turn that dies midway (an error, a disconnect, a restart) leaves its
+question and partial messages in the checkpoint, such as a tool call with no result, which OpenAI
+rejects on every later turn. The next request on the thread repairs it first, with no model call
+([backend/recovery.py](backend/recovery.py)): the partial messages go, and the question is
+answered by a note, "That request was interrupted before I could answer. Please ask it again."
+If the answer had already been written and only the clean-up was lost, that answer is kept.
+- The note is not logged to long-term memory, not summarised, and "explain the first one" never
+  resolves against it.
+- Until the repair, `GET /messages` already shows the note (nothing is written), except while the
+  thread is locked: then the turn is live.
+- The repaired turn sets `memory_debug.recovered_interrupted`. An error inside a turn ends the
+  stream with an `error` event; the details go to the log (redacted), never to the user.
 
 ---
 

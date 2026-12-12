@@ -9,9 +9,14 @@ export interface SendOptions {
   corpus: string[];
 }
 
+/** busy: the chat was still answering, so nothing was sent (HTTP 409). */
+export interface SendResult {
+  busy?: string;
+}
+
 interface Props {
   sessionId: string | null;
-  onSend: (text: string, options: SendOptions) => void;
+  onSend: (text: string, options: SendOptions) => Promise<SendResult>;
   isStreaming: boolean;
 }
 
@@ -19,6 +24,7 @@ type Panel = "attachments" | "corpus" | "filter" | null;
 
 export default function Composer({ sessionId, onSend, isStreaming }: Props) {
   const [input, setInput] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel>(null);
   const [deep, setDeep] = useState(false);
   const [corpus, setCorpus] = useState<string[]>([]);
@@ -32,15 +38,21 @@ export default function Composer({ sessionId, onSend, isStreaming }: Props) {
 
   const isBtw = input.trim().toLowerCase().startsWith("/btw");
 
-  const submit = () => {
+  const submit = async () => {
     const text = input.trim();
     if (!text || isStreaming) return;
-    onSend(text, { deep, corpus });
+    setNotice(null);
     setInput("");
     setPanel(null);
     requestAnimationFrame(() => {
       if (textareaRef.current) textareaRef.current.style.height = "auto";
     });
+    const result = await onSend(text, { deep, corpus });
+    if (result.busy) {
+      // Nothing was sent: give the text back, unless the user already typed more.
+      setInput((current) => current || text);
+      setNotice(result.busy);
+    }
   };
 
   const togglePanel = (next: Panel) => setPanel((current) => (current === next ? null : next));
@@ -66,6 +78,16 @@ export default function Composer({ sessionId, onSend, isStreaming }: Props) {
             background: "var(--bg-elevated)",
           }}
         >
+          {notice && (
+            <p
+              data-testid="composer-notice"
+              role="status"
+              className="mb-1.5 px-1 text-xs text-[var(--text-muted)]"
+            >
+              {notice}
+            </p>
+          )}
+
           {/* ── Input ── */}
           <div className="flex items-end gap-2">
             {isBtw && <TerminalIcon className="mb-2 h-4 w-4 shrink-0 text-[var(--accent)]" />}
@@ -75,13 +97,14 @@ export default function Composer({ sessionId, onSend, isStreaming }: Props) {
               value={input}
               onChange={(e) => {
                 setInput(e.target.value);
+                setNotice(null);
                 e.target.style.height = "auto";
                 e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
               }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
-                  submit();
+                  void submit();
                 }
               }}
               rows={1}
@@ -199,7 +222,7 @@ export default function Composer({ sessionId, onSend, isStreaming }: Props) {
 
               <button
                 data-testid="composer-send"
-                onClick={submit}
+                onClick={() => void submit()}
                 disabled={!input.trim() || isStreaming}
                 aria-label="Send message"
                 className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full transition-opacity disabled:cursor-not-allowed disabled:opacity-30"
