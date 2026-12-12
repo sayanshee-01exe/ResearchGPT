@@ -370,16 +370,18 @@ def retrieve_from_vectorstore(
     k: int,
     session_id: Annotated[str, InjectedState("session_id")],
     current_docs: Annotated[list, InjectedState("retrieved_docs")],
-    deep: Annotated[bool, InjectedState("deep")],
-    corpus: Annotated[list, InjectedState("corpus")],
+    state: Annotated[dict, InjectedState],
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> list:
     """Search the uploaded research paper vector store for relevant passages."""
+    # The whole state, not InjectedState("deep") / ("corpus"): those raise
+    # KeyError when a caller (evaluate.py) leaves the fields out. The
+    # defaults are the API's.
     docs = vs_search(
         query=query,
         session_id=session_id,
-        k=resolve_k(deep=deep, requested=k),
-        titles=corpus,
+        k=resolve_k(deep=bool(state.get("deep", False)), requested=k),
+        titles=state.get("corpus") or [],
     )
     if not docs:
         return [ToolMessage(content="No relevant documents found in the vector store.", tool_call_id=tool_call_id)]

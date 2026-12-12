@@ -217,3 +217,20 @@ def test_unresolved_reference_to_a_cited_answer_is_still_retrieved(g):
     assert values["memory_debug"]["followup_ref"]["resolved"] is False
     assert g.router_calls == []
     assert values["route"] == "retrieve" and values["retrieval_attempts"] >= 1
+
+
+def test_retrieval_tool_defaults_deep_and_corpus_when_the_state_lacks_them(monkeypatch):
+    """evaluate.py's state has neither field: the tool raised KeyError: 'deep'."""
+    calls = []
+    monkeypatch.setattr(rag_graph, "vs_search", lambda **kw: calls.append(kw) or [])
+    call = {"name": "retrieve_from_vectorstore", "args": {"query": "q", "k": 4}, "id": "c1", "type": "tool_call"}
+    state = {"messages": [AIMessage(content="", tool_calls=[call])], "session_id": "s1", "retrieved_docs": []}
+    from langgraph.graph import END, START, StateGraph
+    graph = StateGraph(rag_graph.RAGState)
+    graph.add_node("retrieval", rag_graph.base_tool_node)
+    graph.add_edge(START, "retrieval")
+    graph.add_edge("retrieval", END)
+    out = graph.compile().invoke(state)
+    assert calls == [{"query": "q", "session_id": "s1", "k": rag_graph.resolve_k(deep=False, requested=4),
+                      "titles": []}]
+    assert out["messages"][-1].content == "No relevant documents found in the vector store."
