@@ -681,6 +681,8 @@ def test_second_one_puts_the_second_item_in_the_search_and_the_answer_prompt(wm,
     # The item replaces the ordinal, so an earlier list cannot claim "the second one".
     assert prompt.endswith("Question: explain this in simpler words: Beta: sparse retrieval with BM25 term weights.")
     assert "Explain THAT item" in system
+    assert ("Cite the retrieved document that supports your explanation with [Source: Title]. If no "
+            "retrieved document supports it, say so instead of explaining from memory.") in system
 
     assert values["memory_debug"]["followup_ref"] == {
         "ordinal": "second", "resolved": True, "reason": None,
