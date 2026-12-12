@@ -157,7 +157,13 @@ def router_node(state: RAGState) -> dict:
     ref = followup.resolve(query, state["messages"])
     resolved = bool(ref and ref["resolved"])
     update = {
-        "route": _route(state, query, llm_query=ref["standalone"] if resolved else None),
+        "route": _route(
+            state, query,
+            llm_query=ref["standalone"] if resolved else None,
+            # Explaining an item of an answer drawn from the papers is a
+            # paper question; the LLM router could send it to direct_answer.
+            from_papers=resolved and ref["grounded"],
+        ),
         "original_query": query,
         "turn_start_id": getattr(last, "id", None),
         "followup_ref": ref,
@@ -169,10 +175,11 @@ def router_node(state: RAGState) -> dict:
     return update
 
 
-def _route(state: RAGState, query: str, llm_query: str | None = None) -> str:
+def _route(state: RAGState, query: str, llm_query: str | None = None, from_papers: bool = False) -> str:
     """llm_query: what the LLM router classifies (a resolved follow-up's
     standalone query). The rules below always read the user's own message:
-    item text must not trigger them."""
+    item text must not trigger them. from_papers: a resolved follow-up on a
+    cited answer, retrieved like a Corpus question."""
     # About the conversation, not the papers: first, so neither a Corpus
     # selection nor the LLM router sends it to retrieval.
     if _RECALL_QUESTION_RE.search(query or ""):
@@ -189,7 +196,7 @@ def _route(state: RAGState, query: str, llm_query: str | None = None) -> str:
     # papers. Letting the LLM router pick `direct_answer` here would bypass
     # retrieval entirely and answer from general knowledge instead — which is
     # how deselected papers used to leak back into answers.
-    if [c for c in (state.get("corpus") or []) if c and c.strip()]:
+    if from_papers or [c for c in (state.get("corpus") or []) if c and c.strip()]:
         return "retrieve"
 
     decision: RouterDecision = router_chain.invoke({"query": llm_query or query})
@@ -417,6 +424,11 @@ def web_search(
 
 RETRIEVAL_TOOLS = [retrieve_from_vectorstore, web_search]
 retrieval_llm = llm.bind_tools(RETRIEVAL_TOOLS, parallel_tool_calls=False)
+# The first call of a search (and the first after a rewrite) must search: on
+# "auto" the agent sometimes answered from history with no tool call, and the
+# turn ended in "nothing relevant found" without ever looking. It still picks
+# which tool.
+retrieval_llm_required = llm.bind_tools(RETRIEVAL_TOOLS, parallel_tool_calls=False, tool_choice="required")
 base_tool_node = ToolNode(RETRIEVAL_TOOLS)
 
 RETRIEVE_SYSTEM = (
@@ -466,18 +478,46 @@ QUERY_REWRITE_SYSTEM = (
 
 # ── Nodes ─────────────────────────────────────────────────────────────────────
 
+def _search_papers(state: RAGState, query: str) -> dict:
+    """Paper search without the agent: the retrieval tool's search, as one
+    attempt. A failed search is logged and counts as an attempt that found
+    nothing, so the turn ends in the usual "nothing found" reply."""
+    try:
+        docs = vs_search(
+            query=query,
+            session_id=state["session_id"],
+            k=resolve_k(deep=bool(state.get("deep"))),
+            titles=state.get("corpus"),
+        )
+    except Exception:
+        logger.exception("direct paper search failed")
+        docs = []
+    return {
+        "retrieved_docs": merge_docs(state.get("retrieved_docs") or [], docs),
+        "retrieval_attempts": state.get("retrieval_attempts", 0) + 1,
+    }
+
+
 def agent_node(state: RAGState) -> dict:
     current_attempts = state.get("retrieval_attempts", 0)
+    first = current_attempts == 0
+    ref = state.get("followup_ref") or {}
+    if first and ref.get("resolved") and not state.get("rewrite_count"):
+        # "explain the first one": the item is the search query; no agent
+        # call. A failed relevancy check still goes on to rewrite and agent.
+        return _search_papers(state, ref["item"])
     # Once at the cap, use plain LLM so the agent cannot emit more tool calls.
     # This prevents orphaned tool_call IDs from entering the persisted message history.
     # retrieval llm --> tool call --> tool result
     # llm --> no tools are bounded --> tool call
-    lm = llm if current_attempts >= MAX_RETRIEVAL_ATTEMPTS else retrieval_llm
+    if current_attempts >= MAX_RETRIEVAL_ATTEMPTS:
+        lm = llm
+    else:
+        lm = retrieval_llm_required if first else retrieval_llm
     hint = state.get("memory_hint") or ""
     system = f"{RETRIEVE_SYSTEM}\n\n{MEMORY_HINT_PREFIX}{hint}" if hint else RETRIEVE_SYSTEM
     # This turn whole (it holds the tool results), older turns within the budget.
     history, updates, history_debug = prepare_history(state, for_answer=False)
-    ref = state.get("followup_ref") or {}
     if ref.get("resolved"):
         # Search for the item the user meant, not "the first one" (this copy
         # only; the stored message is unchanged).
@@ -487,10 +527,18 @@ def agent_node(state: RAGState) -> dict:
         ]
     messages = [{"role": "system", "content": system}] + history
     response = lm.invoke(messages)
-    updates["messages"] = [response]
+    forced = first and not getattr(response, "tool_calls", None)
+    if forced:
+        # Safety net: tool_choice="required" should make this impossible.
+        # Search the papers anyway and drop the reply, which never searched.
+        logger.warning("search agent made no tool call on its first attempt; searching the papers directly")
+        updates.update(_search_papers(state, state["query"]))
+    else:
+        updates["messages"] = [response]
     # The agent's own window; history_tokens/dropped_turns are the answer step's.
     updates["memory_debug"] = {
         **(state.get("memory_debug") or {}),
+        **({"forced_retrieval": True} if forced else {}),
         "agent_history_tokens": history_debug["history_tokens"],
         "agent_dropped_turns": history_debug["dropped_turns"],
         "agent_last_turn_kept": history_debug["last_turn_kept"],
@@ -676,7 +724,12 @@ def generate_answer_node(state: RAGState) -> dict:
     question = _latest_user_message(state) if reference else query
 
     if route == "retrieve":
-        if state.get("is_relevant") is False and state.get("rewrite_count", 0) >= 1:
+        searched = state.get("retrieval_attempts", 0) >= 1
+        if not searched:
+            # Cannot happen with tool_choice="required" and the safety net;
+            # never tell the user nothing was found without looking.
+            logger.error("answering a retrieve turn with no search attempt")
+        if searched and state.get("is_relevant") is False and state.get("rewrite_count", 0) >= 1:
             answer = (
                 "I wasn't able to find relevant information in the uploaded papers "
                 "to answer your question. You may want to rephrase your question "
@@ -894,6 +947,7 @@ def prune_history_node(state: RAGState) -> dict:
         ("last_turn_kept", False), ("last_turn_over_budget", False),
         ("agent_last_turn_kept", False), ("agent_last_turn_over_budget", False),
         ("summary_status", "none"), ("summary_error", None),
+        ("forced_retrieval", False),
     ):
         debug.setdefault(key, default)
     debug["followup_ref"] = followup.debug_view(state.get("followup_ref"))

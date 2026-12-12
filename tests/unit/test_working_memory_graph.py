@@ -85,10 +85,12 @@ def wm(tmp_path, monkeypatch):
     graph = rag_graph.build_graph(db_path=str(tmp_path / "cp.db"))
     agent, model, relevancy, summarizer = Agent(), Model(), Relevancy(), Summarizer()
     monkeypatch.setattr(rag_graph, "retrieval_llm", agent)
+    monkeypatch.setattr(rag_graph, "retrieval_llm_required", agent)
     monkeypatch.setattr(rag_graph, "llm", model)
     monkeypatch.setattr(rag_graph, "relevancy_llm", relevancy)
     monkeypatch.setattr(context, "summary_llm", summarizer)
-    monkeypatch.setattr(rag_graph, "vs_search", lambda **k: [
+    searches = []  # the query of every paper search, tool or direct
+    monkeypatch.setattr(rag_graph, "vs_search", lambda **k: searches.append(k["query"]) or [
         Document(page_content="chunk text", metadata={"title": "Paper A"})])
     monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id: ["Paper A"])
     monkeypatch.setattr(memory, "MEMORY_ENABLED", True)
@@ -103,7 +105,7 @@ def wm(tmp_path, monkeypatch):
         pass
 
     wm = WM()
-    wm.graph, wm.agent, wm.model, wm.summarizer = graph, agent, model, summarizer
+    wm.graph, wm.agent, wm.model, wm.summarizer, wm.searches = graph, agent, model, summarizer, searches
 
     def run(message, *, route="retrieve", rewrite=False, thread="t1"):
         routes[message] = route
@@ -499,7 +501,8 @@ def test_agent_resolves_the_first_one_when_the_summary_fails(wm, monkeypatch):
     """A real thread at HISTORY_MAX_TOKENS=800: the summary failed, the agent
     got no history, and searched for "simplified explanation of the first
     concept or item in the document" instead of resolving "the first one".
-    Answers here are a realistic DEFAULT length (about 300 words)."""
+    Now the item is the search query, whatever the summary did. Answers here
+    are a realistic DEFAULT length (about 300 words)."""
     monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", 800)
     monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", 400)
     wm.summarizer.behaviour = raise_(RuntimeError("model down"))
@@ -514,15 +517,15 @@ def test_agent_resolves_the_first_one_when_the_summary_fails(wm, monkeypatch):
     wm.run("Which retrievers are compared?")
 
     wm.agent.inputs.clear()
+    wm.searches.clear()
     values = wm.run("explain the first one in simpler words")
     assert values["memory_debug"]["summary_status"] == "failed"
-    first_call = wm.agent.inputs[0][1:]  # after the system message
-    # The resolved item, not "the first one" (backend/followup.py).
-    assert first_call[-1].content == "explain this in simpler words: Dense passage retrieval: dual encoders."
-    assert any("Dense passage retrieval" in m.content for m in first_call[:-1])  # the previous answer
-    assert count_tokens_approximately(first_call) <= 800
-    older_turns = sum(isinstance(m, HumanMessage) for m in first_call) - 1
-    assert 0 < older_turns < 5  # the newest turns that fit, not all of them
+    # Resolved in code: the paper search is for the item itself, and the
+    # agent is not asked to guess what "the first one" is.
+    assert wm.searches == ["Dense passage retrieval: dual encoders."]
+    assert wm.agent.inputs == []
+    assert values["retrieval_attempts"] == 1
+
 
 
 def test_both_windows_are_reported_after_a_turn_that_does_not_fit(wm, small):
@@ -618,7 +621,9 @@ def test_follow_up_sees_the_previous_answer_at_small_budgets(wm, monkeypatch):
     wm.run("what are the limitations of this paper?")
 
     wm.agent.inputs.clear()
-    values = wm.run("explain the first one in simpler words")
+    # Not an ordinal (that is resolved in code and skips the agent): the
+    # referent is only in the previous turn, so both windows need it.
+    values = wm.run("explain that in simpler words")
     debug = values["memory_debug"]
     assert debug["summary_status"] in ("updated", "none")
     # The answer model: the previous answer, citations stripped.
@@ -665,10 +670,10 @@ def test_second_one_puts_the_second_item_in_the_search_and_the_answer_prompt(wm,
     message = "explain the second one in simpler words"
     values = wm.run(message)
 
-    query = wm.agent.inputs[0][-1]
-    assert isinstance(query, HumanMessage)
-    assert "Beta: sparse retrieval with BM25 term weights" in query.content
-    assert "Alpha" not in query.content and "Gamma" not in query.content
+    # The paper search is for the second item; the agent is not called.
+    assert wm.searches[-1] == "Beta: sparse retrieval with BM25 term weights."
+    assert wm.agent.inputs == []
+    assert values["route"] == "retrieve" and values["retrieval_attempts"] == 1
 
     system, prompt = wm.model.answer_inputs[-1][0]["content"], wm.model.answer_inputs[-1][-1]["content"]
     block = prompt.split("<referenced_item>\n", 1)[1].split("\n</referenced_item>", 1)[0]

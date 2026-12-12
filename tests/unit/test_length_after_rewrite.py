@@ -2,9 +2,10 @@
 
 Runs the real compiled graph (router -> load_memory -> agent -> relevancy
 check -> query_rewrite -> agent -> relevancy check -> generate_answer) with
-every model stubbed. The agent answers without calling a tool, exactly as in
-the real ".env" turn, so the relevancy check fails and the query is
-rewritten once before the canned "no relevant information" answer.
+every model stubbed. The agent answers without calling a tool, as in the real
+".env" turn; the safety net then searches the papers, which find nothing, so
+the relevancy check fails and the query is rewritten once before the canned
+"no relevant information" answer.
 """
 
 import pytest
@@ -39,6 +40,8 @@ def run_turn(tmp_path, monkeypatch):
     graph = rag_graph.build_graph(db_path=str(tmp_path / "cp.db"))
     monkeypatch.setattr(memory, "MEMORY_ENABLED", True)
     monkeypatch.setattr(rag_graph, "retrieval_llm", AgentAnswersWithoutTools())
+    monkeypatch.setattr(rag_graph, "retrieval_llm_required", AgentAnswersWithoutTools())
+    monkeypatch.setattr(rag_graph, "vs_search", lambda **k: [])
 
     def run(message, *, stored, rewrite, corpus=("Paper A",), thread="t1", route="retrieve"):
         llm = StubLLM(rewrite)

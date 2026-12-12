@@ -496,7 +496,8 @@ def test_load_memory_returns_hint(monkeypatch):
 
 
 def agent_state(hint=None):
-    state = {"messages": [HumanMessage(content="suggest papers")], "retrieval_attempts": 0}
+    state = {"messages": [HumanMessage(content="suggest papers")], "retrieval_attempts": 0,
+             "query": "suggest papers", "session_id": "s"}
     if hint is not None:
         state["memory_hint"] = hint
     return state
@@ -506,6 +507,8 @@ def agent_state(hint=None):
 def test_agent_prompt_unchanged_without_hint(monkeypatch, hint):
     llm = RecordingLLM()
     monkeypatch.setattr(rag_graph, "retrieval_llm", llm)
+    monkeypatch.setattr(rag_graph, "retrieval_llm_required", llm)
+    monkeypatch.setattr(rag_graph, "vs_search", lambda **k: [])  # its reply has no tool call
     rag_graph.agent_node(agent_state(hint))
     assert llm.messages[0] == {"role": "system", "content": rag_graph.RETRIEVE_SYSTEM}
     assert llm.messages[1:] == agent_state()["messages"]
@@ -514,6 +517,8 @@ def test_agent_prompt_unchanged_without_hint(monkeypatch, hint):
 def test_agent_prompt_carries_hint_in_system_message(monkeypatch):
     llm = RecordingLLM()
     monkeypatch.setattr(rag_graph, "retrieval_llm", llm)
+    monkeypatch.setattr(rag_graph, "retrieval_llm_required", llm)
+    monkeypatch.setattr(rag_graph, "vs_search", lambda **k: [])  # its reply has no tool call
     rag_graph.agent_node(agent_state("Works on robotics."))
     system = llm.messages[0]
     assert system["role"] == "system"

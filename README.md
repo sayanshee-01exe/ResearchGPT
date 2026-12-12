@@ -454,6 +454,16 @@ frontend/ (React + Vite + TypeScript UI)
 
 ### RAG Graph Decision Flow
 
+**A retrieve turn always searches before it answers.**
+- The search agent's first call, and its first call after a query rewrite, must call a tool
+  (`tool_choice="required"`). It still chooses papers or the web; later calls are on auto.
+- If it still makes no tool call, the papers are searched directly with the query. This logs a
+  WARNING and sets `memory_debug.forced_retrieval`, and the reply that never searched is dropped.
+- A resolved "explain the first one" skips the agent: the papers are searched with the item's
+  text. If the previous answer cited documents, it is routed to retrieve without the LLM
+  router.
+- "I wasn't able to find relevant information" is only said after a real search.
+
 ```
 User Query
     │

@@ -131,7 +131,7 @@ def test_standalone_query_replaces_the_ordinal_with_the_item():
 def test_unresolved_when_the_previous_answer_has_no_such_item(answer, message, reason):
     ref = followup.resolve(message, thread(answer, message))
     assert ref == {"ordinal": message.split()[2], "resolved": False, "reason": reason,
-                   "item": "", "standalone": "", "preview": ""}
+                   "item": "", "standalone": "", "preview": "", "grounded": False}
 
 
 def test_no_previous_answer_at_all_is_unresolved():

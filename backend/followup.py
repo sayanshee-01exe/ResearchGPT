@@ -12,6 +12,7 @@ import re
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from backend.context import strip_citations
+from backend.guardrails.output import CITATION_RE
 from backend.guardrails.input_guard import deterministic_check
 from backend.guardrails.untrusted import _escape_text
 
@@ -143,13 +144,14 @@ def referenced_item_block(item: str) -> str:
 
 def resolve(message: str, messages: list[BaseMessage]) -> dict | None:
     """None when the message makes no ordinal reference. Otherwise
-    {ordinal, resolved, reason, item, standalone, preview}; reason says why
+    {ordinal, resolved, reason, item, standalone, preview, grounded}; reason says why
     it did not resolve (no_previous_answer, no_list, too_few_items, flagged)."""
     match = _match(message)
     if not match:
         return None
     ordinal = match["ordinal"].lower()
-    unresolved = {"ordinal": ordinal, "resolved": False, "item": "", "standalone": "", "preview": ""}
+    unresolved = {"ordinal": ordinal, "resolved": False, "item": "", "standalone": "", "preview": "",
+                  "grounded": False}
     answer = previous_answer(messages)
     if answer is None:
         return {**unresolved, "reason": "no_previous_answer"}
@@ -171,6 +173,8 @@ def resolve(message: str, messages: list[BaseMessage]) -> dict | None:
         "item": item,
         "standalone": f"{standalone}: {_escape_text(item)}",
         "preview": item[:PREVIEW_CHARS],
+        # The previous answer cited documents: a paper question.
+        "grounded": bool(CITATION_RE.search(answer)),
     }
 
 
