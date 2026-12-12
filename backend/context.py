@@ -333,6 +333,11 @@ def prepare_history(state: dict, *, include_current: bool) -> tuple[list[BaseMes
             covered = history.newly_dropped[-1][0].id
             updates = {"conversation_summary": new_summary, "summary_through_id": covered}
             history = build(new_summary, covered)
+    else:
+        # Nothing new to summarise: keep what an earlier call this turn did
+        # (memory_debug is reset every turn), so the answer step does not
+        # hide the agent's update.
+        status = (state.get("memory_debug") or {}).get("summary_status", "none")
     debug = {
         "history_tokens": history.tokens,
         "dropped_turns": history.dropped_turns,
