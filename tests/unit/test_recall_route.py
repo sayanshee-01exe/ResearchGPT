@@ -159,19 +159,16 @@ def test_empty_context_gives_the_static_message_with_no_model_call(model):
     assert values["messages"][-1].content == rag_graph.RECALL_EMPTY_ANSWER
 
 
-@pytest.mark.parametrize("case, expected", [
-    ("history", "history"),
-    ("summary", "summary"),
-])
-def test_recall_source(model, case, expected):
-    if case == "history":
-        s = state([turn("what are the limitations?", "Small data.")])
-    else:
-        # The only earlier turn is too long for the window: just the summary is sent.
-        s = state([turn("what are the limitations?", long_answer())], summary=SUMMARY)
-    values = rag_graph.recall_answer_node(s)
-    assert values["memory_debug"]["recall_source"] == expected
-    assert len(model.calls) == 1
+@pytest.mark.parametrize("answer", ["Small data.", long_answer()], ids=["short", "huge"])
+def test_recall_source_is_history_when_only_the_previous_turn_exists(model, answer):
+    # Even far over budget the previous turn is sent (shortened), and with no
+    # older turn left out the summary is not.
+    values = rag_graph.recall_answer_node(
+        state([turn("what are the limitations?", answer)], summary=SUMMARY))
+    assert values["memory_debug"]["recall_source"] == "history"
+    (messages,) = model.calls
+    assert any(isinstance(m, HumanMessage) and m.content == "what are the limitations?" for m in messages)
+    assert not any(isinstance(m, SystemMessage) for m in messages)
 
 
 def test_stored_answer_preference_is_the_last_instruction(model):
@@ -261,5 +258,5 @@ def test_summary_prompt_aims_below_the_cap_and_tags_each_point_with_its_paper():
     assert context.SUMMARY_TARGET_WORDS == target
     assert f"about {target} words" in context.SUMMARY_SYSTEM
     assert f"never more than {context.HISTORY_SUMMARY_MAX_WORDS}" in context.SUMMARY_SYSTEM
-    assert "paper it concerns in parentheses" in context.SUMMARY_SYSTEM
-    assert "(general)" in context.SUMMARY_SYSTEM
+    assert "'(T<N> · <paper>)'" in context.SUMMARY_SYSTEM
+    assert "'general'" in context.SUMMARY_SYSTEM

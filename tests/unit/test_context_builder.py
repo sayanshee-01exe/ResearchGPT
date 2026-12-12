@@ -10,7 +10,7 @@ from langchain_core.messages.utils import count_tokens_approximately
 from langgraph.graph.message import add_messages
 
 from backend import context
-from backend.context import build_history, clean_summary, prune_removals, summary_message
+from backend.context import build_history, clean_summary, prune_removals, split_turns, summary_message
 
 
 def ids(messages):
@@ -137,8 +137,12 @@ def test_this_turn_is_kept_whole_even_over_budget():
     current = [HumanMessage("big " * 3000), *tool_round(3)]
     messages = ids(long_thread(3) + current)
     history = build_history(messages, "", 1000, turn_start_id=messages[-len(current)].id)
-    assert shape(history.messages) == shape(messages[-len(current):])
-    assert history.dropped_turns == 3
+    # This turn whole, and the previous turn's question and answer (the floor);
+    # the two older turns go.
+    previous = messages[: -len(current)]
+    assert shape(history.messages) == shape([previous[-4], previous[-1]] + current)
+    assert history.dropped_turns == 2
+    assert history.last_turn_kept and history.last_turn_over_budget
 
 
 def test_answer_prompt_gets_older_turns_only():
@@ -207,10 +211,14 @@ def test_cuts_never_split_tool_calls_from_their_results(seed):
     if include_current:
         assert history.messages[-current_len:] == messages[-current_len:]
     current_tokens = count_tokens_approximately(messages[-current_len:]) if include_current else 0
-    if history.tokens > max_tokens:  # only this turn (and the summary) can push it over
+    if history.tokens > max_tokens:  # only this turn, the previous turn and the summary can
         older = [m for m in history.messages[: len(history.messages) - (current_len if include_current else 0)]
                  if not isinstance(m, SystemMessage)]
-        assert older == []
+        previous = split_turns(messages[:-current_len])[-1:]
+        # Nothing but the previous turn's user message and final answer.
+        assert [type(m).__name__ for m in older] in ([], ["HumanMessage"], ["HumanMessage", "AIMessage"])
+        if older:
+            assert older[0] is previous[0][0] and history.last_turn_over_budget
 
 
 # ── Summary text ─────────────────────────────────────────────────────────────
@@ -289,7 +297,7 @@ def turn_state(turns):
     return {"messages": messages, "turn_start_id": messages[-1].id, "memory_debug": {}}
 
 
-def test_summary_covers_what_the_answer_window_drops_with_no_gap(monkeypatch, budgets):
+def test_summary_covers_every_dropped_turn_oldest_first_and_closes_the_gap(monkeypatch, budgets):
     summarizer = StubSummarizer()
     monkeypatch.setattr(context, "summary_llm", summarizer)
     state = turn_state(12)
@@ -297,18 +305,30 @@ def test_summary_covers_what_the_answer_window_drops_with_no_gap(monkeypatch, bu
     answer_sent, answer_debug = step(state, monkeypatch, for_answer=True)
     assert len(summarizer.requests) == 1 and state["conversation_summary"] == "Summary 1"
     assert agent_debug["history_tokens"] <= 4000 and answer_debug["history_tokens"] <= 1500
-    # No gap: the answer window starts at or before the turn after the last
-    # summarised one (a summary shorter than the longest allowed leaves room
-    # for an overlap).
-    covered = int(next(m.content for m in state["messages"] if m.id == state["summary_through_id"]).split()[1])
-    first_answer_turn = next(m for m in answer_sent if isinstance(m, HumanMessage))
-    assert int(first_answer_turn.content.split()[1]) <= covered + 1
-    assert f"question {covered} " in summarizer.requests[0]
-    # The agent's larger window may repeat summarised turns in full.
-    agent_humans = [m for m in agent_sent if isinstance(m, HumanMessage)][:-1]  # without "current"
-    agent_questions = [m.content.split()[1] for m in agent_humans]
-    assert int(agent_questions[0]) <= covered < int(agent_questions[-1])
     assert agent_debug["dropped_turns"] < answer_debug["dropped_turns"]
+
+    def covered():
+        return int(next(m.content for m in state["messages"] if m.id == state["summary_through_id"]).split()[1])
+
+    def first_answer_turn(sent):
+        return int(next(m for m in sent if isinstance(m, HumanMessage)).content.split()[1])
+
+    # A long thread's first summary is bounded: it takes the oldest turns, so
+    # none is skipped, and the id points at the newest turn it was sent.
+    assert "question 0 " in summarizer.requests[0]
+    assert f"question {covered()} " in summarizer.requests[0]
+    assert f"question {covered() + 1} " not in summarizer.requests[0]
+    # Each later turn continues from there until it meets the answer window.
+    for _ in range(6):
+        if first_answer_turn(answer_sent) <= covered() + 1:
+            break
+        state["messages"] = add_messages(state["messages"], [AIMessage("ok"), HumanMessage("current")])
+        state["turn_start_id"] = state["messages"][-1].id
+        before = covered()
+        answer_sent, _ = step(state, monkeypatch, for_answer=True)
+        assert f"question {before + 1} " in summarizer.requests[-1]
+        assert f"question {before} " not in summarizer.requests[-1]
+    assert first_answer_turn(answer_sent) <= covered() + 1
 
 
 @pytest.mark.parametrize("fail", [True, False])
@@ -364,3 +384,171 @@ def test_summary_client_is_no_reasoning_and_bounded():
     llm = context.summary_llm
     assert llm.model_name == "gpt-5.4-mini" and llm.reasoning_effort == "none"
     assert llm.request_timeout == context.HISTORY_SUMMARY_TIMEOUT_S == 6 and llm.max_retries == 0
+
+
+# ── The previous turn is always sent ─────────────────────────────────────────
+
+PREVIOUS_ANSWER = "1. **Small data**: few examples. 2. **Cost**: slow training. " + "detail " * 300
+
+
+def floor_thread():
+    """An older turn, the previous turn (a limitations answer), and this turn."""
+    return ids([
+        HumanMessage("what is the method?"), AIMessage("A two-stage method. " + "verb " * 200),
+        HumanMessage("what are the limitations?"), AIMessage(PREVIOUS_ANSWER + "[Source: Paper A]"),
+        HumanMessage("explain the first one in simpler words"),
+    ])
+
+
+@pytest.mark.parametrize("include_current", [True, False])
+def test_previous_turn_is_kept_verbatim_even_over_budget(include_current):
+    messages = floor_thread()
+    history = build_history(messages, "", 50, turn_start_id=messages[-1].id, include_current=include_current)
+    older = history.messages[:-1] if include_current else history.messages
+    assert shape(older) == shape(messages[2:4])  # verbatim; the older turn still goes
+    assert history.dropped_turns == 1
+    assert history.last_turn_kept and history.last_turn_over_budget
+    assert history.tokens > 50
+
+
+class FixedSummary:
+    def __init__(self, text="(T1 · Paper A) The assistant described a two-stage method."):
+        self.text, self.requests = text, []
+
+    def invoke(self, request):
+        self.requests.append(request)
+        if isinstance(self.text, Exception):
+            raise self.text
+        return AIMessage(content=self.text)
+
+
+@pytest.mark.parametrize("for_answer", [True, False])
+def test_previous_turn_is_in_both_windows(monkeypatch, for_answer):
+    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", 50)
+    monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", 50)
+    monkeypatch.setattr(context, "summary_llm", FixedSummary())
+    messages = floor_thread()
+    state = {"messages": messages, "turn_start_id": messages[-1].id, "memory_debug": {}}
+    history, updates, debug = context.prepare_history(state, for_answer=for_answer)
+    sent = [m.content for m in history]
+    assert "what are the limitations?" in sent
+    assert any(c.startswith("1. **Small data**") for c in sent)
+    assert "what is the method?" not in sent  # older turns follow the budget
+    assert debug["last_turn_kept"] and debug["last_turn_over_budget"]
+    # The summary covers the older turn only.
+    assert updates["summary_through_id"] == messages[0].id
+    (request,) = context.summary_llm.requests
+    assert "what is the method?" in request[1]["content"]
+    assert "what are the limitations?" not in request[1]["content"]
+
+
+def test_huge_previous_answer_is_shortened_not_dropped():
+    messages = ids([HumanMessage("summarise everything"), AIMessage("start " + "word " * 20000),
+                    HumanMessage("and the first point?")])
+    history = build_history(messages, "", 100, turn_start_id=messages[-1].id, include_current=False)
+    human, answer = history.messages
+    assert human.content == "summarise everything"  # never cut
+    assert answer.content.startswith("start word") and answer.content.endswith(context.SHORTENED_MARK)
+    assert count_tokens_approximately([answer]) <= context.HISTORY_LAST_TURN_MAX_TOKENS
+    assert history.last_turn_over_budget
+
+
+def test_previous_turn_within_budget_is_not_over_budget_or_shortened():
+    messages = floor_thread()
+    history = build_history(messages, "", 60000, turn_start_id=messages[-1].id)
+    assert history.messages == messages
+    assert history.last_turn_kept and not history.last_turn_over_budget
+    first = ids([HumanMessage("hello")])
+    assert not build_history(first, "", 50, turn_start_id=first[-1].id).last_turn_kept
+
+
+# ── The summary: a sentence per turn, markers decide summary_through_id ──────
+
+def numbered_thread(n):
+    messages = []
+    for i in range(1, n + 1):
+        messages += [HumanMessage(f"question {i}"), AIMessage(f"answer {i}")]
+    return ids(messages + [HumanMessage("now")])
+
+
+def test_summary_prompt_requires_a_sentence_for_every_turn_even_not_covered():
+    assert "Every new turn (labelled 'Turn N') gets at least one complete sentence" in context.SUMMARY_SYSTEM
+    assert "does not cover something" in context.SUMMARY_SYSTEM
+    assert "Limitations: the paper states none explicitly" in context.SUMMARY_SYSTEM
+    assert "rather than leave a turn out" in context.SUMMARY_SYSTEM
+    turns = split_turns(numbered_thread(3)[:-1])
+    transcript = context._transcript(turns[1:], 2)
+    assert transcript.startswith("Turn 2:\nUser: question 2") and "Turn 3:\nUser: question 3" in transcript
+
+
+@pytest.fixture
+def tiny(monkeypatch):
+    """Every turn but the previous one is left out of the answer window, so
+    turns 1 to n-1 are for the summary."""
+    monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", 30)
+
+
+def summary_state(messages, through=None, summary=""):
+    return {"messages": messages, "turn_start_id": messages[-1].id, "memory_debug": {},
+            "summary_through_id": through, "conversation_summary": summary}
+
+
+@pytest.mark.parametrize("reply", [RuntimeError("model down"), ""])
+def test_summary_through_id_does_not_advance_on_failure_or_empty_reply(monkeypatch, tiny, reply):
+    monkeypatch.setattr(context, "summary_llm", FixedSummary(reply))
+    messages = numbered_thread(6)  # turns 1-5 summarisable, 6 kept by the floor
+    _, updates, debug = context.prepare_history(
+        summary_state(messages, through=messages[2].id, summary="(T1 · A) Old. (T2 · A) Old."),
+        for_answer=True)
+    assert debug["summary_status"] == "failed"
+    assert "summary_through_id" not in updates and "conversation_summary" not in updates
+
+
+def test_trimmed_turn_is_not_counted_as_covered_and_is_sent_again(monkeypatch, tiny):
+    turn_start = lambda m, n: m[2 * (n - 1)].id  # noqa: E731  id of turn n
+    messages = numbered_thread(6)
+    # Covers T3 and T4; the T5 sentence runs past the cap and is trimmed off.
+    reply = "(T3 · A) Point three. (T4 · A) Point four. (T5 · A) Point five " + "goes on " * 200 + "end."
+    monkeypatch.setattr(context, "summary_llm", FixedSummary(reply))
+    _, updates, _ = context.prepare_history(
+        summary_state(messages, through=turn_start(messages, 2)), for_answer=True)
+    request = context.summary_llm.requests[0][1]["content"]
+    assert "Turn 3:" in request and "Turn 5:" in request and "Turn 2:" not in request
+    assert "T5" not in updates["conversation_summary"]
+    assert updates["summary_through_id"] == turn_start(messages, 4)
+
+    # Next turn: T5 is sent again (with T6, now older than the kept previous turn).
+    messages = ids(list(messages) + [AIMessage("answer now"), HumanMessage("next")])
+    monkeypatch.setattr(context, "summary_llm", FixedSummary("(T5 · A) Five. (T6 · A) Six."))
+    _, updates, _ = context.prepare_history(
+        summary_state(messages, through=turn_start(messages, 4), summary="(T3 · A) Three. (T4 · A) Four."),
+        for_answer=True)
+    request = context.summary_llm.requests[0][1]["content"]
+    assert "Turn 5:" in request and "Turn 4:" not in request
+    assert updates["summary_through_id"] == turn_start(messages, 6)
+
+
+def test_summary_without_markers_falls_back_to_the_newest_turn_sent(monkeypatch, tiny):
+    messages = numbered_thread(6)
+    monkeypatch.setattr(context, "summary_llm", FixedSummary("The user asked five questions."))
+    _, updates, _ = context.prepare_history(summary_state(messages), for_answer=True)
+    assert updates["summary_through_id"] == messages[8].id  # turn 5; turn 6 is kept whole
+
+
+def test_markers_for_no_new_turn_store_the_text_but_do_not_advance(monkeypatch, tiny):
+    messages = numbered_thread(6)
+    monkeypatch.setattr(context, "summary_llm", FixedSummary("(T1 · A) Only the first turn."))
+    _, updates, _ = context.prepare_history(
+        summary_state(messages, through=messages[2].id, summary="(T1 · A) Old."), for_answer=True)
+    assert updates["conversation_summary"] == "(T1 · A) Only the first turn."
+    assert "summary_through_id" not in updates
+
+
+def test_bounded_summary_input_sends_the_oldest_turns_and_points_at_the_newest_sent(monkeypatch, tiny):
+    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", 30)  # room for two short turns
+    messages = numbered_thread(6)
+    monkeypatch.setattr(context, "summary_llm", FixedSummary("(T1 · A) One. (T2 · A) Two."))
+    _, updates, _ = context.prepare_history(summary_state(messages), for_answer=True)
+    request = context.summary_llm.requests[0][1]["content"]
+    assert "Turn 1:" in request and "Turn 2:" in request and "Turn 3:" not in request
+    assert updates["summary_through_id"] == messages[2].id  # turn 2; 3-5 wait for the next turn

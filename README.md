@@ -177,6 +177,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `HISTORY_SUMMARY_MAX_WORDS` | `150` | Longest summary of the turns that no longer fit (the model aims for 80% of it; a longer reply is cut back to a whole sentence) |
 | `HISTORY_SUMMARY_TIMEOUT_S` | `6` | The summary call is abandoned after this; the answer goes on without it (one attempt per turn, no retries) |
 | `HISTORY_SUMMARY_MODEL` | `gpt-5.4-mini` | Model that writes the summary, called with reasoning effort `none` (another model must accept that) |
+| `HISTORY_LAST_TURN_MAX_TOKENS` | `1500` | The previous turn is sent even over budget; only an answer longer than this is shortened |
 
 ---
 
@@ -202,6 +203,10 @@ with LangChain's `count_tokens_approximately`.
   - Its prompt says that earlier turns are only for resolving references such as "it" or "the
     second paper", and that every statement must come from the documents retrieved for the
     current question.
+- **The previous turn** (your message and its final answer) is always in both windows, even over
+  budget, so a follow-up such as "explain the first one" keeps its referent. Only an answer
+  longer than `HISTORY_LAST_TURN_MAX_TOKENS` is shortened (ending "… [answer shortened]"); your
+  message never is. Older turns follow the budget.
 - History is only ever cut where a turn starts, so a tool call is never separated from its results.
 
 **The summary.** When older turns no longer fit the answer model's window, one call to
@@ -209,8 +214,15 @@ with LangChain's `count_tokens_approximately`.
 previous summary into `conversation_summary`. That summary is stored in the checkpoint, never in the messages.
 - It only runs when turns are actually dropped.
 - It covers everything older than the answer window, so the answer model has no gap. The search
-  agent's larger window may repeat a few summarised turns in full.
-- `summary_through_id` records the newest turn the summary covers, so no turn is summarised twice.
+  agent's larger window may repeat a few summarised turns in full. The previous turn is never
+  summarised: it is always sent whole.
+- Each call gets the oldest unsummarised turns that fit `HISTORY_MAX_TOKENS`, labelled `Turn N`
+  (their position in the thread). Every turn gets a sentence, including one where the assistant
+  said the paper does not cover something, and each sentence starts `(T<N> · paper)`.
+- `summary_through_id` records the newest turn whose `(T<N>` marker is in the cleaned text, so a
+  turn whose sentence was cut off, or that did not fit the call, is summarised on the next turn,
+  and no turn is summarised twice. A reply with no markers at all counts as covering every turn
+  sent. It moves only when the call succeeded and returned text.
 - It is attempted at most once per turn: `summary_attempt_turn` records the turn. If the call fails
   or takes longer than `HISTORY_SUMMARY_TIMEOUT_S`:
   - only turns older than the window are left out; the turns that fit are still sent;
@@ -220,8 +232,8 @@ previous summary into `conversation_summary`. That summary is stored in the chec
     conversation).
 - The summary is written from conversation text, so it is treated as untrusted:
   - tags and `[Source: …]` citations are stripped and secrets redacted (`redact()`);
-  - the model is asked for about 80% of `HISTORY_SUMMARY_MAX_WORDS`, one sentence per point,
-    each tagged with the paper it concerns, for example `(Attention Is All You Need) …`, since
+  - the model is asked for about 80% of `HISTORY_SUMMARY_MAX_WORDS`, each sentence tagged with
+    its turn and the paper it concerns, for example `(T3 · Attention Is All You Need) …`, since
     the papers in a chat can change. A longer reply is cut back to its last complete sentence;
     only a single sentence longer than the cap is cut mid-sentence;
   - it is sent as an escaped `<conversation_summary>` block under the same untrusted-content rule
@@ -249,6 +261,10 @@ gives the tokens of history sent and the earlier turns not sent in full:
 - `history_tokens`, `dropped_turns`: the answer step (`HISTORY_ANSWER_MAX_TOKENS`).
 - `agent_history_tokens`, `agent_dropped_turns`: the search agent (`HISTORY_MAX_TOKENS`), on its
   last call of the turn.
+- `last_turn_kept`, `last_turn_over_budget` (answer step) and `agent_last_turn_kept`,
+  `agent_last_turn_over_budget` (search agent): whether the previous turn was sent, and whether
+  it was sent although it did not fit. `false` on a thread's first turn and where that step
+  sends no history.
 
 A pair is `0` on turns where that step sends no history:
 - the agent runs only on the retrieve route;

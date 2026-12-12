@@ -87,8 +87,10 @@ def test_a_rejected_request_is_logged_with_the_api_message(sent, caplog, monkeyp
     sent.response = httpx.Response(400, json={"error": {
         "message": "Unsupported parameter: 'example'.", "type": "invalid_request_error",
         "param": "example", "code": "unsupported_parameter"}})
-    monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", 1)  # the earlier turn must go
-    messages = add_messages([], [m for turn in turns() for m in turn] + [HumanMessage("now")])
+    monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", 1)  # the older turn must go
+    # The previous turn is always kept, so an older one is what gets summarised.
+    messages = add_messages([], [m for turn in turns() for m in turn]
+                            + [HumanMessage("And BM25?"), AIMessage("Sparse term matching."), HumanMessage("now")])
     state = {"messages": messages, "turn_start_id": messages[-1].id, "memory_debug": {}}
     with caplog.at_level(logging.WARNING, logger="backend.context"):
         _, _, debug = context.prepare_history(state, for_answer=True)

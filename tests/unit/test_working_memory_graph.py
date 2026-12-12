@@ -595,3 +595,46 @@ def test_recall_turn_answers_from_the_conversation_without_retrieval(wm, monkeyp
     assert [type(m).__name__ for m in values["messages"]] == ["HumanMessage", "AIMessage"] * 3
     assert values["messages"][-2].content == message
     assert values["messages"][-1].content == values["answer"]
+
+
+# ── The previous turn is always sent ─────────────────────────────────────────
+
+def test_follow_up_sees_the_previous_answer_at_small_budgets(wm, monkeypatch):
+    """Thread 52269f31's turn 6: at 800/400 every earlier turn used to be
+    dropped from both windows, so "the first one" had no referent."""
+    monkeypatch.setattr(context, "HISTORY_MAX_TOKENS", 800)
+    monkeypatch.setattr(context, "HISTORY_ANSWER_MAX_TOKENS", 400)
+    wm.model.words = 300
+    for i in range(4):
+        wm.run(f"What does the paper say about topic {i}?")
+    limitations = ("The paper states no explicit limitations, only implied ones:\n"
+                   "1. **Small data**: few labelled examples.\n2. **Cost**: slow training.\n"
+                   + "detail " * 280)
+    monkeypatch.setattr(wm.model, "invoke", lambda messages, real=wm.model.invoke: (
+        AIMessage(content=limitations + " [Source: Paper A]")
+        if messages[-1]["content"].endswith("what are the limitations of this paper?")
+        else real(messages)))
+    wm.run("what are the limitations of this paper?")
+
+    wm.agent.inputs.clear()
+    values = wm.run("explain the first one in simpler words")
+    debug = values["memory_debug"]
+    assert debug["summary_status"] in ("updated", "none")
+    # The answer model: the previous answer, citations stripped.
+    answer_history = wm.model.answer_inputs[-1][1:-1]
+    assert any(isinstance(m, AIMessage) and m.content.startswith("The paper states no explicit limitations")
+               and "[Source:" not in m.content for m in answer_history)
+    assert any(m.content == "what are the limitations of this paper?" for m in answer_history)
+    # The search agent, on its first call.
+    agent_first = wm.agent.inputs[0][1:]
+    assert any(isinstance(m, AIMessage) and m.content.startswith("The paper states no explicit limitations")
+               for m in agent_first)
+    assert debug["last_turn_kept"] and debug["agent_last_turn_kept"]
+    assert debug["last_turn_over_budget"]  # about 400 tokens against a 400 budget with a summary
+    assert isinstance(debug["agent_last_turn_over_budget"], bool)
+
+
+def test_first_turn_has_no_previous_turn(wm):
+    debug = wm.run("hello there")["memory_debug"]
+    assert debug["last_turn_kept"] is False and debug["agent_last_turn_kept"] is False
+    assert debug["last_turn_over_budget"] is False and debug["agent_last_turn_over_budget"] is False

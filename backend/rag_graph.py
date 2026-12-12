@@ -467,6 +467,8 @@ def agent_node(state: RAGState) -> dict:
         **(state.get("memory_debug") or {}),
         "agent_history_tokens": history_debug["history_tokens"],
         "agent_dropped_turns": history_debug["dropped_turns"],
+        "agent_last_turn_kept": history_debug["last_turn_kept"],
+        "agent_last_turn_over_budget": history_debug["last_turn_over_budget"],
         "summary_status": history_debug["summary_status"],
         "summary_error": history_debug["summary_error"],
     }
@@ -854,6 +856,8 @@ def prune_history_node(state: RAGState) -> dict:
     for key, default in (
         ("history_tokens", 0), ("dropped_turns", 0),
         ("agent_history_tokens", 0), ("agent_dropped_turns", 0),
+        ("last_turn_kept", False), ("last_turn_over_budget", False),
+        ("agent_last_turn_kept", False), ("agent_last_turn_over_budget", False),
         ("summary_status", "none"), ("summary_error", None),
     ):
         debug.setdefault(key, default)
