@@ -49,6 +49,11 @@ class RAGState(MessagesState):
     original_query: str
     # Id of this turn's user message (set by router_node); pruning keeps it.
     turn_start_id: str | None
+    # Rolling summary of older turns that no longer fit the history budget,
+    # and the id of the newest turn it covers (backend/context.py). Kept
+    # across turns; never part of messages.
+    conversation_summary: str
+    summary_through_id: str | None
     route: str | None
     retrieved_docs: list[Document]
     retrieval_attempts: int
