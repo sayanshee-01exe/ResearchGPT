@@ -4,9 +4,11 @@ import os
 import tempfile
 import threading
 import uuid
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 
+import anyio
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -39,10 +41,19 @@ from backend.memory.consolidate import (
 )
 from backend.paper_loader import load_arxiv, load_document, load_webpage
 from backend.rag_graph import build_graph
+from backend.recovery import recover_thread, repaired_view
+from backend.thread_lock import BUSY_BODY, ThreadBusy, holding, thread_locks
 from backend.vector_store import add_paper, count_chunks, delete_session_vectors, list_papers
 
 app = FastAPI(title="ResearchGPT API")
 logger = logging.getLogger(__name__)
+
+
+@app.exception_handler(ThreadBusy)
+async def thread_busy(request: Request, exc: ThreadBusy) -> JSONResponse:
+    """Another request is answering (or deleting) this thread. Not queued."""
+    return JSONResponse(status_code=409, content=BUSY_BODY)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -292,23 +303,66 @@ def ingest_rate_limit(user: dict = Depends(get_current_user)) -> None:
         )
 
 
-def _holding_slot(slot: ChatSlot, make_response) -> StreamingResponse:
-    """Build a streaming response that gives the slot back when its stream
-    ends, fails or the client disconnects, or at once if building it fails.
-    A stream that never starts is covered by the slot's lease expiry."""
+class ClosingStreamingResponse(StreamingResponse):
+    """Closes its body iterator however the stream ends. When the client goes
+    away (ASGI 2.4: OSError on send) Starlette leaves the iterator suspended,
+    so the clean-up in it would wait for garbage collection."""
+
+    async def stream_response(self, send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
+async def _in_thread(events: Iterator[str]) -> AsyncIterator[str]:
+    """A sync event generator, one step at a time in a worker thread, closed
+    however iteration ends. A cancelled step is waited for (run_sync is not
+    cancellable), so once this has closed, the graph has stopped writing.
+    Starlette's iterate_in_threadpool never closes the generator."""
+    done = object()
+    try:
+        while True:
+            event = await anyio.to_thread.run_sync(next, events, done)
+            if event is done:
+                return
+            yield event
+    finally:
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(events.close)
+
+
+def _holding(
+    make_response: Callable[[], StreamingResponse],
+    releases: tuple[Callable[[], None], ...],
+    renew: Callable[[], None] | None = None,
+) -> StreamingResponse:
+    """A streaming response that runs `releases` once its stream has stopped:
+    done, failed, cancelled or the client gone; at once if building it fails.
+    `renew` runs on every event, so a lock's expiry is an idle timeout. A
+    stream that never starts is covered by the leases' expiry."""
+    def release_all() -> None:
+        for release in releases:
+            release()
+
     try:
         response = make_response()
     except BaseException:
-        slot.release()
+        release_all()
         raise
     body = response.body_iterator
 
     async def released_at_end():
         try:
             async for chunk in body:
+                if renew is not None:
+                    renew()
                 yield chunk
         finally:
-            slot.release()
+            with anyio.CancelScope(shield=True):
+                await body.aclose()  # the graph has stopped before the lock goes
+            release_all()
 
     response.body_iterator = released_at_end()
     return response
@@ -379,8 +433,14 @@ def create_session(user: dict = Depends(get_current_user)):
 
 @app.delete("/api/sessions/{session_id}")
 def delete_session(session_id: str, user: dict = Depends(get_current_user)):
-    """Remove a thread along with its embeddings and its conversation history."""
+    """Remove a thread along with its embeddings and its conversation history.
+    Not while it is answering: 409, like a second chat request."""
     _require_owned_session(session_id, user)
+    with holding(thread_locks, session_id):
+        return _delete_session(session_id, user)
+
+
+def _delete_session(session_id: str, user: dict) -> dict:
 
     # Drop the vectors first. If Qdrant refuses, keep the session so the user
     # can retry — deleting the record first would orphan the collection with
@@ -436,9 +496,15 @@ def get_session_messages(session_id: str, user: dict = Depends(get_current_user)
         return []
     if not state or not state.values:
         return []
+    messages = state.values.get("messages", [])
+    if not thread_locks.is_busy(session_id):
+        # A turn that never finished shows the note it will get on the next
+        # request (backend/recovery.py); nothing is written here. A locked
+        # thread is answering: its unanswered question is live, not lost.
+        messages = repaired_view(messages, state.values.get("answer"))
     chats = []
     turn = 0
-    for msg in state.values.get("messages", []):
+    for msg in messages:
         type_name = type(msg).__name__
         content = msg.content if isinstance(msg.content, str) else str(msg.content)
         if type_name == "HumanMessage":
@@ -475,22 +541,42 @@ def chat(
     user: dict = Depends(get_current_user),
     slot: ChatSlot = Depends(chat_rate_limit),
 ):
-    return _holding_slot(slot, lambda: _chat_response(session_id, req, user))
+    # One request per thread: a second one gets 409 at once (backend/thread_lock.py).
+    try:
+        session = _require_owned_session(session_id, user)
+        token = thread_locks.acquire(session_id)
+        if token is None:
+            raise ThreadBusy(session_id)
+    except BaseException:
+        slot.release()
+        raise
+    return _holding(
+        lambda: _chat_response(session_id, session, req, user),
+        releases=(lambda: thread_locks.release(session_id, token), slot.release),
+        renew=lambda: thread_locks.renew(session_id, token),
+    )
 
 
-def _chat_response(session_id: str, req: ChatRequest, user: dict) -> StreamingResponse:
-    is_first_message = not _require_owned_session(session_id, user).get("is_named")
+TURN_FAILED_MESSAGE = "Something went wrong while answering. Please ask again."
+
+
+def _chat_response(session_id: str, session: dict, req: ChatRequest, user: dict) -> StreamingResponse:
+    is_first_message = not session.get("is_named")
     decision = check_input(req.message)
     guard_debug = _guard(decision, user["id"], "chat")
     if decision.blocked:
         # Never reaches the graph, the session-naming model or memory.
-        return StreamingResponse(
+        return ClosingStreamingResponse(
             _blocked_stream(decision, guard_debug, session_name=None),
             media_type="text/event-stream",
         )
     message = decision.text
 
-    def event_stream():
+    def turn_events():
+        config = {"configurable": {"thread_id": session_id}}
+        # Holding the thread's lock, so a turn that looks unfinished really
+        # was interrupted: repair it before this turn reads the history.
+        recovered = recover_thread(graph, config)
         input_state = {
             "messages": [HumanMessage(content=message)],
             "session_id": session_id,
@@ -515,8 +601,8 @@ def _chat_response(session_id: str, req: ChatRequest, user: dict) -> StreamingRe
             # Reset every turn, like the memory fields.
             "guard_flagged": decision.flagged,
             "guard_debug": guard_debug if decision.flagged else {},
+            "recovered_interrupted": recovered,
         }
-        config = {"configurable": {"thread_id": session_id}}
 
         response_text = ""  # raw model text, for de-duplicating the stream
         redactor = StreamRedactor()
@@ -596,7 +682,19 @@ def _chat_response(session_id: str, req: ChatRequest, user: dict) -> StreamingRe
             "session_name": session_name,
         })
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    def event_stream():
+        """The turn's events; a failure inside it (OpenAI, Qdrant, the
+        checkpoint) ends the stream with an error event, never its text.
+        Nothing is logged to memory, and the next request repairs the thread.
+        A closed stream (client gone) raises GeneratorExit, not caught here."""
+        try:
+            yield from turn_events()
+        except Exception as e:
+            logger.error("chat turn failed for session %s: %s", session_id, describe_error(e))
+            logger.debug("chat turn failure traceback", exc_info=True)
+            yield _sse({"type": "error", "message": TURN_FAILED_MESSAGE})
+
+    return ClosingStreamingResponse(_in_thread(event_stream()), media_type="text/event-stream")
 
 
 # ── /btw side channel (streaming) ───────────────────────────────────────────
@@ -607,14 +705,14 @@ def btw(
     user: dict = Depends(get_current_user),
     slot: ChatSlot = Depends(chat_rate_limit),
 ):
-    return _holding_slot(slot, lambda: _btw_response(req, user))
+    return _holding(lambda: _btw_response(req, user), releases=(slot.release,))
 
 
 def _btw_response(req: BtwRequest, user: dict) -> StreamingResponse:
     decision = check_input(req.message)
     guard_debug = _guard(decision, user["id"], "btw")
     if decision.blocked:
-        return StreamingResponse(_blocked_stream(decision, guard_debug), media_type="text/event-stream")
+        return ClosingStreamingResponse(_blocked_stream(decision, guard_debug), media_type="text/event-stream")
 
     def event_stream():
         query = decision.text.strip()
@@ -626,7 +724,7 @@ def _btw_response(req: BtwRequest, user: dict) -> StreamingResponse:
             yield _sse({"type": "token", "content": chunk})
         yield _sse({"type": "done"})
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return ClosingStreamingResponse(event_stream(), media_type="text/event-stream")
 
 
 # ── Documents ────────────────────────────────────────────────────────────────
