@@ -113,14 +113,67 @@ def _plain(text: str) -> str:
     return text
 
 
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
+# Where an inline series starts: after a colon, or after "are / is / include(s)
+# (that)" in its first part ("the limitations are that A, B, and C").
+_LEAD_IN_RE = re.compile(r"\b(?:are|is|were|was|include|includes|including)\b(?:\s+that)?\s+", re.IGNORECASE)
+_LAST_JOIN_RE = re.compile(r"^(?:and|or)\s+", re.IGNORECASE)
+
+
+def _top_level_commas(sentence: str) -> list[str]:
+    """Split at commas outside parentheses and brackets."""
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(sentence):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append(sentence[start:i])
+            start = i + 1
+    parts.append(sentence[start:])
+    return [p.strip() for p in parts]
+
+
+def inline_items(answer: str) -> list[str]:
+    """The items of the first sentence that names a series in prose, as in
+    "the limitations are that A, B, and C" or "three groups: A, B and C".
+    The real model often answers an enumeration that way, with no list."""
+    for sentence in _SENTENCE_RE.split(strip_citations(answer).strip()):
+        parts = _top_level_commas(sentence.strip().rstrip(".!?"))
+        if len(parts) < 2:
+            continue
+        last = parts[-1]
+        if _LAST_JOIN_RE.match(last):  # "A, B, and C"
+            tail = [_LAST_JOIN_RE.sub("", last)]
+        else:  # "A, B and C"
+            head, sep, end = last.rpartition(" and ")
+            if not sep:
+                continue
+            tail = [head, end]
+        first = parts[0]
+        if ":" in first:
+            first = first.split(":", 1)[1]
+        else:
+            leads = list(_LEAD_IN_RE.finditer(first))
+            if not leads:
+                continue  # "However, X and Y" is not a series
+            first = first[leads[-1].end():]
+        items = [first, *parts[1:-1], *tail]
+        if len(items) >= 2 and all(i.strip() for i in items):
+            return [_plain(i) for i in items]
+    return []
+
+
 def list_items(answer: str) -> list[str]:
     """Top-level list items in order: nested bullets and indented lines join
-    their parent; headings and paragraphs are not items. Plain text, at most
+    their parent; headings and paragraphs are not items. With no list lines,
+    the items of a series written in prose (inline_items). Plain text, at most
     ITEM_MAX_CHARS each."""
     lines = strip_citations(answer).splitlines()
     found = [(len(m["indent"].expandtabs(4)), i) for i, line in enumerate(lines) if (m := _ITEM_RE.match(line))]
     if not found:
-        return []
+        return inline_items(answer)
     top = min(indent for indent, _ in found)
     items: list[list[str]] = []
     open_item = False
@@ -155,6 +208,8 @@ def resolve(message: str, messages: list[BaseMessage]) -> dict | None:
     answer = previous_answer(messages)
     if answer is None:
         return {**unresolved, "reason": "no_previous_answer"}
+    # The previous answer cited documents: a paper question, resolved or not.
+    unresolved["grounded"] = bool(CITATION_RE.search(answer))
     items = list_items(answer)
     if not items:
         return {**unresolved, "reason": "no_list"}
@@ -173,8 +228,7 @@ def resolve(message: str, messages: list[BaseMessage]) -> dict | None:
         "item": item,
         "standalone": f"{standalone}: {_escape_text(item)}",
         "preview": item[:PREVIEW_CHARS],
-        # The previous answer cited documents: a paper question.
-        "grounded": bool(CITATION_RE.search(answer)),
+        "grounded": unresolved["grounded"],
     }
 
 

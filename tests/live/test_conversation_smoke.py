@@ -53,9 +53,12 @@ def test_scripted_conversation_live():
 
     records = out["records"]
     failed = check(records)
-    report = table(records, failed) + f"\nmodel calls: {out['calls']}"
+    # Every turn's answer, for diagnosis: a failure often lies in the turn before.
+    saved = Path(work) / "conversation.json"
+    saved.write_text(json.dumps(out, indent=2))
+    report = table(records, failed) + f"\nmodel calls: {out['calls']}\nall answers: {saved}"
     print("\n" + report)
     for r in records:
-        if r["turn"] in failed:
+        if r["turn"] in failed or r["turn"] + 1 in failed:
             print(f"\n--- turn {r['turn']}: {r['message']}\n{r['answer'][:800]}")
     assert not failed, "\n" + report

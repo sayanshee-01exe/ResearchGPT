@@ -162,8 +162,9 @@ def router_node(state: RAGState) -> dict:
             state, query,
             llm_query=ref["standalone"] if resolved else None,
             # Explaining an item of an answer drawn from the papers is a
-            # paper question; the LLM router could send it to direct_answer.
-            from_papers=resolved and ref["grounded"],
+            # paper question, even when the item could not be found; the LLM
+            # router sent "explain the first one" to direct_answer.
+            from_papers=bool(ref and ref["grounded"]),
         ),
         "original_query": query,
         "turn_start_id": getattr(last, "id", None),
@@ -457,6 +458,12 @@ RETRIEVE_SYSTEM = (
 
 # ── Relevancy check ───────────────────────────────────────────────────────────
 
+# Whole chunks (the loader cuts at 1000 characters, plus overlap): a chunk
+# often holds several sections, and judging by its first 300 characters
+# called a baselines or future-work chunk off-topic, so the turn ended in
+# "not found" although the answer had been retrieved.
+RELEVANCY_CHUNK_CHARS = 1200
+
 RELEVANCY_CHECK_SYSTEM = (
     "You are evaluating whether retrieved document chunks are relevant enough "
     "to answer a user's question about research papers.\n\n"
@@ -557,7 +564,7 @@ def relevancy_check_node(state: RAGState) -> dict:
     docs = state.get("retrieved_docs") or []
     if not docs:
         return {"is_relevant": False}
-    doc_snippets = wrap_documents(docs[:3], max_chars=300)
+    doc_snippets = wrap_documents(docs[:3], max_chars=RELEVANCY_CHUNK_CHARS)
     prompt = (
         f"Question: {query}\n\nRetrieved chunks:\n{doc_snippets}\n\n"
         "Are these chunks relevant to answering the question?"

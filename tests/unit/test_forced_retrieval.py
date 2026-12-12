@@ -195,3 +195,25 @@ def test_follow_up_whose_search_fails_relevancy_goes_on_to_the_agent(g):
     assert g.required.calls == 1  # after the rewrite the agent searches
     assert values["rewrite_count"] == 1
     assert stored_shape(values) == ["HumanMessage", "AIMessage"] * 2
+
+
+def test_relevancy_check_sees_the_whole_chunk(monkeypatch):
+    """The answer can sit past the first 300 characters of a multi-section chunk."""
+    seen = []
+    monkeypatch.setattr(rag_graph, "relevancy_llm", type("R", (), {"invoke": staticmethod(
+        lambda m: seen.append(m[1]["content"]) or RelevancyDecision(is_relevant=True, reason="stub"))})())
+    chunk = Document(page_content="## Loss function\n" + "focal term " * 60 + "\n## Baselines\n- **Torchbearer agents**",
+                     metadata={"title": "Paper A"})
+    assert chunk.page_content.index("Torchbearer") > 600
+    rag_graph.relevancy_check_node({"query": "Torchbearer agents", "retrieved_docs": [chunk]})
+    assert "Torchbearer agents" in seen[0]
+
+
+def test_unresolved_reference_to_a_cited_answer_is_still_retrieved(g):
+    """Live smoke run, round 1: the item was not found, and the LLM router sent
+    "explain the first one" to direct_answer, which never searches."""
+    previous_turn(g, "It is a single fact with no series to pick from. [Source: Paper A]")
+    values = g.run("explain the first one in simpler words")
+    assert values["memory_debug"]["followup_ref"]["resolved"] is False
+    assert g.router_calls == []
+    assert values["route"] == "retrieve" and values["retrieval_attempts"] >= 1

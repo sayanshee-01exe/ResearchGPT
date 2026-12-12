@@ -246,7 +246,8 @@ previous summary into `conversation_summary`. That summary is stored in the chec
 **Follow-up references.** A short message such as "explain the first one in simpler words" or
 "tell me more about the last point" is resolved in code, with no model call
 ([backend/followup.py](backend/followup.py)), to the Nth top-level list item of the previous
-answer.
+answer. An answer with no list uses the first sentence that names a series after a colon or
+"are / is / include(s)", e.g. "the limitations are that A, B, and C".
 - **When it fires:** the message has at most 12 words, a cue (explain, simplify, elaborate,
   expand, clarify, rephrase, summarize, tell me more, give an example, what does … mean) and
   "the first … fifth / last" (optionally "one", "point", "step", …).
@@ -460,8 +461,8 @@ frontend/ (React + Vite + TypeScript UI)
 - If it still makes no tool call, the papers are searched directly with the query. This logs a
   WARNING and sets `memory_debug.forced_retrieval`, and the reply that never searched is dropped.
 - A resolved "explain the first one" skips the agent: the papers are searched with the item's
-  text. If the previous answer cited documents, it is routed to retrieve without the LLM
-  router.
+  text. If the previous answer cited documents, the turn is routed to retrieve without the LLM
+  router, whether or not the item was found.
 - "I wasn't able to find relevant information" is only said after a real search.
 
 ```

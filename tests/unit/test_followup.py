@@ -131,7 +131,9 @@ def test_standalone_query_replaces_the_ordinal_with_the_item():
 def test_unresolved_when_the_previous_answer_has_no_such_item(answer, message, reason):
     ref = followup.resolve(message, thread(answer, message))
     assert ref == {"ordinal": message.split()[2], "resolved": False, "reason": reason,
-                   "item": "", "standalone": "", "preview": "", "grounded": False}
+                   "item": "", "standalone": "", "preview": "",
+                   # Unresolved or not, a cited previous answer marks a paper question.
+                   "grounded": "[Source:" in answer}
 
 
 def test_no_previous_answer_at_all_is_unresolved():
@@ -209,3 +211,61 @@ def test_known_papers_come_from_the_corpus_and_retrieved_documents():
         Document(page_content="x", metadata={"title": "Paper B"}),
         Document(page_content="y", metadata={"title": "Paper A"})]}
     assert context._known_papers(state) == ["Paper A", "Paper B"]
+
+
+# ── Series written in prose (the real model's answers in the live smoke run) ─
+
+LIVE_LIMITATIONS = (
+    "The paper’s main limitations are that it only handles 2D images, the two-stage training "
+    "doubles the training budget, and it uses a closed vocabulary with fixed object categories. "
+    "[Source: foonet_smoke_paper]"
+)
+LIVE_BASELINES = (
+    "It compares against three baseline groups: **Glimmer family** models (`Glimmer-7B`, "
+    "`Glimmer-13B`), **Torchbearer agents** (`Torchbearer-R1`), and **Atlas grounders** "
+    "(`AtlasGround`, `AtlasPoint`). [Source: foonet_smoke_paper]"
+)
+
+
+def test_prose_series_after_are_that():
+    assert followup.list_items(LIVE_LIMITATIONS) == [
+        "it only handles 2D images",
+        "the two-stage training doubles the training budget",
+        "it uses a closed vocabulary with fixed object categories",
+    ]
+
+
+def test_prose_series_after_a_colon_keeps_parenthesised_commas_inside_items():
+    assert followup.list_items(LIVE_BASELINES) == [
+        "Glimmer family models (Glimmer-7B, Glimmer-13B)",
+        "Torchbearer agents (Torchbearer-R1)",
+        "Atlas grounders (AtlasGround, AtlasPoint)",
+    ]
+
+
+def test_prose_series_without_the_final_comma():
+    assert followup.list_items("It is evaluated on four datasets: KiteBench, MarrowSet, PebbleParts and "
+                               "QuillAff-20K.") == ["KiteBench", "MarrowSet", "PebbleParts", "QuillAff-20K"]
+
+
+@pytest.mark.parametrize("answer", [
+    "However, dense and sparse retrieval differ.",
+    "Dense passage retrieval uses two encoders; nothing more to list.",
+    "In short, it works.",
+])
+def test_prose_without_a_series_has_no_items(answer):
+    assert followup.list_items(answer) == []
+
+
+def test_live_follow_ups_resolve_to_the_right_inline_item():
+    ref = followup.resolve("explain the first one in simpler words",
+                           thread(LIVE_LIMITATIONS, "explain the first one in simpler words"))
+    assert ref["resolved"] and ref["item"] == "it only handles 2D images" and ref["grounded"]
+    ref = followup.resolve("explain the second one in simpler words",
+                           thread(LIVE_BASELINES, "explain the second one in simpler words"))
+    assert ref["resolved"] and ref["item"].startswith("Torchbearer agents")
+
+
+def test_an_unresolved_reference_still_knows_the_answer_was_cited():
+    ref = followup.resolve("explain the fourth one", thread(LIVE_LIMITATIONS, "explain the fourth one"))
+    assert ref["resolved"] is False and ref["reason"] == "too_few_items" and ref["grounded"] is True
