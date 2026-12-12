@@ -16,6 +16,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from backend import context, memory, paper_loader, rag_graph
+from backend.guardrails.output import UNCITED_NOTE
 from backend.models import RelevancyDecision, RouterDecision
 from tests.conversation_script import PAPER, PAPER_TITLE, check, first_line, run_conversation, table
 
@@ -80,7 +81,9 @@ class AnswerModel:
             return AIMessage(content=self.recall(messages[1:-1], last))
         item = re.search(r"<referenced_item>\n(.*?)\n</referenced_item>", last, re.S)
         if item:
-            return AIMessage(content=f"In simpler words: {item[1]}")
+            # Cites the paper when it has documents, as the answer rule asks.
+            cite = f" [Source: {PAPER_TITLE}]" if _document_bodies(last) else ""
+            return AIMessage(content=f"In simpler words: {item[1]}{cite}")
         bodies = _document_bodies(last)
         if bodies:
             question = last.rsplit("Question: ", 1)[-1]
@@ -180,3 +183,15 @@ def test_the_checks_catch_a_broken_run(conversation):
             r["retrieval_attempts"], r["answer"] = 0, "I wasn't able to find relevant information."
     failed = check(records)
     assert set(failed) == {2, 7, 13}
+
+
+def test_the_checks_catch_an_uncited_follow_up(conversation):
+    """Live smoke runs: turn 4 explained the right item from no cited source."""
+    invoke, _ = conversation
+    records = run_conversation(invoke)
+    for r in records:
+        if r["turn"] == 2:
+            r["answer"] = re.sub(r"\s*\[Source:[^\]]*\]", "", r["answer"])
+        if r["turn"] == 4:
+            r["answer"] += " [Source: foonet_smoke_paper]\n\n" + UNCITED_NOTE
+    assert check(records) == {2: ["no [Source: …] citation"], 4: ["uncited-source note"]}

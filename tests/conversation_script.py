@@ -9,6 +9,8 @@ memory_debug and keywords in the answer, never exact wording.
 import re
 from collections.abc import Callable
 
+from backend.guardrails.output import CITATION_RE, UNCITED_NOTE
+
 PAPER_TITLE = "foonet_smoke_paper"  # the loader titles a file by its name
 
 PAPER = """# FooNet: Two-Stage Affordance Grounding for Compact Vision-Language Models
@@ -132,6 +134,10 @@ def check(records: list[dict]) -> dict[int, list[str]]:
         if r["turn"] in PAPER_TURNS:
             expect(r["turn"], r["retrieval_attempts"] >= 1, "no retrieval attempt")
             expect(r["turn"], NOT_FOUND not in r["answer"], "'not found' answer")
+            if r["route"] == "retrieve":
+                # Follow-ups too: an explanation must come from a cited paper.
+                expect(r["turn"], bool(CITATION_RE.search(r["answer"])), "no [Source: …] citation")
+                expect(r["turn"], UNCITED_NOTE not in r["answer"], "uncited-source note")
 
     ref = by_turn[2]["followup_ref"] or {}
     expect(2, ref.get("resolved") is True, "followup not resolved")
