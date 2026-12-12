@@ -258,5 +258,6 @@ def test_summary_prompt_aims_below_the_cap_and_tags_each_point_with_its_paper():
     assert context.SUMMARY_TARGET_WORDS == target
     assert f"about {target} words" in context.SUMMARY_SYSTEM
     assert f"never more than {context.HISTORY_SUMMARY_MAX_WORDS}" in context.SUMMARY_SYSTEM
-    assert "'(T<N> · <paper>)'" in context.SUMMARY_SYSTEM
-    assert "'general'" in context.SUMMARY_SYSTEM
+    assert "'(T<N> · <title>)'" in context.SUMMARY_SYSTEM
+    assert "write 'paper' when neither gives one" in context.SUMMARY_SYSTEM
+    assert "general" not in context.SUMMARY_SYSTEM

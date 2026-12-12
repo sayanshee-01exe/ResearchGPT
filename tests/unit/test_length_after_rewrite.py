@@ -114,8 +114,9 @@ def test_router_captures_the_message_on_every_route(monkeypatch):
         "invoke": staticmethod(lambda _: RouterDecision(route="direct_answer")),
     })())
     assert rag_graph.router_node(state("which papers are loaded?")) == {
-        "route": "list_papers", "original_query": "which papers are loaded?", "turn_start_id": None}
+        "route": "list_papers", "original_query": "which papers are loaded?", "turn_start_id": None,
+        "followup_ref": None}
     assert rag_graph.router_node(state("q in short", ["Paper A"])) == {
-        "route": "retrieve", "original_query": "q in short", "turn_start_id": None}
+        "route": "retrieve", "original_query": "q in short", "turn_start_id": None, "followup_ref": None}
     assert rag_graph.router_node(state("hello")) == {
-        "route": "direct_answer", "original_query": "hello", "turn_start_id": None}
+        "route": "direct_answer", "original_query": "hello", "turn_start_id": None, "followup_ref": None}

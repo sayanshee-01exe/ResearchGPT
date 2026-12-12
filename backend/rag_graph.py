@@ -21,7 +21,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 from tavily import TavilyClient
 
-from backend import memory
+from backend import followup, memory
 from backend.context import REWRITE_ID_PREFIX, prepare_history, prune_removals
 from backend.guardrails.format_check import check_length_limits, decide_length_mode
 from backend.guardrails.output import check_citations, redact
@@ -58,6 +58,9 @@ class RAGState(MessagesState):
     # the search step is not retried by the answer step of the same turn.
     summary_attempt_turn: str | None
     route: str | None
+    # "explain the first one": the item of the previous answer it means
+    # (backend/followup.py), or None. Set by router_node every turn.
+    followup_ref: dict | None
     retrieved_docs: list[Document]
     retrieval_attempts: int
     claim_verdict: str | None
@@ -151,10 +154,25 @@ def router_node(state: RAGState) -> dict:
     # query_rewrite later appends a rewritten "user" message and replaces
     # state["query"], but anything that reads what the user typed (the
     # length request) must read this.
-    return {"route": _route(state, query), "original_query": query, "turn_start_id": getattr(last, "id", None)}
+    ref = followup.resolve(query, state["messages"])
+    resolved = bool(ref and ref["resolved"])
+    update = {
+        "route": _route(state, query, llm_query=ref["standalone"] if resolved else None),
+        "original_query": query,
+        "turn_start_id": getattr(last, "id", None),
+        "followup_ref": ref,
+    }
+    if resolved:
+        # What the search, the relevancy check and a rewrite work from; the
+        # stored message and original_query stay the user's own words.
+        update["query"] = ref["standalone"]
+    return update
 
 
-def _route(state: RAGState, query: str) -> str:
+def _route(state: RAGState, query: str, llm_query: str | None = None) -> str:
+    """llm_query: what the LLM router classifies (a resolved follow-up's
+    standalone query). The rules below always read the user's own message:
+    item text must not trigger them."""
     # About the conversation, not the papers: first, so neither a Corpus
     # selection nor the LLM router sends it to retrieval.
     if _RECALL_QUESTION_RE.search(query or ""):
@@ -174,7 +192,7 @@ def _route(state: RAGState, query: str) -> str:
     if [c for c in (state.get("corpus") or []) if c and c.strip()]:
         return "retrieve"
 
-    decision: RouterDecision = router_chain.invoke({"query": query})
+    decision: RouterDecision = router_chain.invoke({"query": llm_query or query})
     return decision.route
 
 
@@ -459,6 +477,14 @@ def agent_node(state: RAGState) -> dict:
     system = f"{RETRIEVE_SYSTEM}\n\n{MEMORY_HINT_PREFIX}{hint}" if hint else RETRIEVE_SYSTEM
     # This turn whole (it holds the tool results), older turns within the budget.
     history, updates, history_debug = prepare_history(state, for_answer=False)
+    ref = state.get("followup_ref") or {}
+    if ref.get("resolved"):
+        # Search for the item the user meant, not "the first one" (this copy
+        # only; the stored message is unchanged).
+        history = [
+            m.model_copy(update={"content": ref["standalone"]}) if m.id == state.get("turn_start_id") else m
+            for m in history
+        ]
     messages = [{"role": "system", "content": system}] + history
     response = lm.invoke(messages)
     updates["messages"] = [response]
@@ -643,6 +669,11 @@ def generate_answer_node(state: RAGState) -> dict:
     # Earlier turns for the model-written answers; this turn is in the prompt.
     history_updates: dict = {}
     history_debug: dict = {}
+    # A resolved "explain the first one": the item, as untrusted data, and the
+    # user's own words as the question (query holds the standalone search query).
+    ref = state.get("followup_ref") or {}
+    reference = f"{followup.referenced_item_block(ref['item'])}\n\n" if ref.get("resolved") else ""
+    question = _latest_user_message(state) if reference else query
 
     if route == "retrieve":
         if state.get("is_relevant") is False and state.get("rewrite_count", 0) >= 1:
@@ -677,13 +708,15 @@ def generate_answer_node(state: RAGState) -> dict:
                     )
                 prompt = (
                     f"{scope}Answer the question using this context:\n\n{context}\n\n"
-                    f"Question: {query}"
+                    f"{reference}Question: {question}"
                 )
                 history, history_updates, history_debug = prepare_history(state, for_answer=True)
                 memory_block = _memory_block(state)
                 system = f"{ANSWER_STYLE}\n\n{UNTRUSTED_CONTENT_RULE}"
                 if history:
                     system = f"{system}\n\n{HISTORY_USE_RULE} {HISTORY_GROUNDING_RULE}"
+                if reference:
+                    system = f"{system}\n\n{followup.REFERENCED_ITEM_RULE}"
                 if memory_block:
                     system = f"{system}\n\n{memory_block}"
                 # Last, so it is the final instruction and beats the
@@ -724,12 +757,14 @@ def generate_answer_node(state: RAGState) -> dict:
             )
 
     else:  # direct_answer
-        prompt = f"Answer from your knowledge.\n\nQuestion: {query}"
+        prompt = f"Answer from your knowledge.\n\n{reference}Question: {question}"
         # The same shape as retrieve; no citation rules, as there are no documents.
         system = ANSWER_FORMAT
         history, history_updates, history_debug = prepare_history(state, for_answer=True)
         if history:
             system = f"{system}\n\n{HISTORY_USE_RULE}"
+        if reference:
+            system = f"{system}\n\n{followup.REFERENCED_ITEM_RULE}"
         memory_block = _memory_block(state)
         if memory_block:
             system = f"{system}\n\n{memory_block}"
@@ -861,6 +896,7 @@ def prune_history_node(state: RAGState) -> dict:
         ("summary_status", "none"), ("summary_error", None),
     ):
         debug.setdefault(key, default)
+    debug["followup_ref"] = followup.debug_view(state.get("followup_ref"))
     return {
         "messages": prune_removals(state.get("messages") or [], state.get("turn_start_id")),
         "memory_debug": debug,

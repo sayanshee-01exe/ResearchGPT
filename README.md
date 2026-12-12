@@ -233,13 +233,36 @@ previous summary into `conversation_summary`. That summary is stored in the chec
 - The summary is written from conversation text, so it is treated as untrusted:
   - tags and `[Source: …]` citations are stripped and secrets redacted (`redact()`);
   - the model is asked for about 80% of `HISTORY_SUMMARY_MAX_WORDS`, each sentence tagged with
-    its turn and the paper it concerns, for example `(T3 · Attention Is All You Need) …`, since
-    the papers in a chat can change. A longer reply is cut back to its last complete sentence;
+    its turn and the title of the paper it concerns, for example `(T3 · Attention Is All You
+    Need) …`, since the papers in a chat can change. Each turn in the request lists the papers its
+    answer cited, and the request lists the Corpus selection and retrieved titles; `paper` is the
+    fallback. A longer reply is cut back to its last complete sentence;
     only a single sentence longer than the cap is cut mid-sentence;
   - it is sent as an escaped `<conversation_summary>` block under the same untrusted-content rule
     as retrieved documents.
 
   Long-term memory never enters the messages or the summary.
+
+**Follow-up references.** A short message such as "explain the first one in simpler words" or
+"tell me more about the last point" is resolved in code, with no model call
+([backend/followup.py](backend/followup.py)), to the Nth top-level list item of the previous
+answer.
+- **When it fires:** the message has at most 12 words, a cue (explain, simplify, elaborate,
+  expand, clarify, rephrase, summarize, tell me more, give an example, what does … mean) and
+  "the first … fifth / last" (optionally "one", "point", "step", …).
+- **When it doesn't:** "the first paper / section / chapter / document" is about the papers, and
+  "the first step of GRPO" is a new question.
+- **What the item is:** nested bullets join their parent. Citations and markdown are stripped,
+  and the bold lead-in is kept. Each item is capped at 300 characters.
+- **The guard:** the item passes the input guard's pattern check first. A flagged item is not
+  used.
+- **How it's used:**
+  - the search agent gets a standalone query (`explain this in simpler words: <item>`);
+  - the answer prompt gets the item in an escaped `<referenced_item>` block, with a rule to
+    explain that item from the retrieved documents, and the user's own message as the question;
+  - the stored message, and the length request it carries, stay as typed.
+- **Where to see it:** `memory_debug.followup_ref` shows `ordinal`, `resolved`, `reason`
+  (`no_previous_answer`, `no_list`, `too_few_items` or `flagged`) and a short `preview`.
 
 **Conversation recall.** Questions about the chat itself, such as "what did you tell me about
 the limitations at the start?", "what have we covered?" or "recap our conversation", go to
