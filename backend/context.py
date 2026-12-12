@@ -35,7 +35,7 @@ from langchain_core.messages.utils import count_tokens_approximately
 import openai
 from langchain_openai import ChatOpenAI
 
-from backend.guardrails.output import CITATION_RE, UNCITED_NOTE, UNVERIFIED_NOTE, redact
+from backend.guardrails.output import CITATION_RE, UNCITED_NOTE, UNVERIFIED_NOTE, describe_error, redact
 from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE
 
 logger = logging.getLogger(__name__)
@@ -348,9 +348,7 @@ def _summary_failure(error: Exception | None) -> tuple[str, str]:
         return "empty", "the model returned no usable text"
     if isinstance(error, (TimeoutError, openai.APITimeoutError)):
         return "timeout", f"no reply within {HISTORY_SUMMARY_TIMEOUT_S:g}s ({type(error).__name__})"
-    # Exception text only (never the conversation), redacted and bounded.
-    # 600 characters fit an OpenAI error body whole (message, param, code).
-    return "error", redact(f"{type(error).__name__}: {error}")[:600]
+    return "error", describe_error(error)
 
 
 def _not_summarised(dropped: list[list[BaseMessage]], covered: str | None) -> list[list[BaseMessage]]:

@@ -29,7 +29,7 @@ for _name in [name for name in os.environ if name.startswith(_PINNED_PREFIXES)]:
 os.environ.update({
     "GUARD_MAX_MESSAGE_CHARS": "4000",
     "GUARD_LLM_CHECK": "false",
-    "GUARD_LLM_MODEL": "gpt-5-mini",
+    "GUARD_LLM_MODEL": "gpt-5.4-mini",
     "GUARD_LLM_TIMEOUT_S": "3",
     "UPLOAD_MAX_MB": "25",
     "UPLOAD_MAX_FILES": "5",
@@ -39,7 +39,7 @@ os.environ.update({
     "RATE_CHAT_CONCURRENT": "2",
     "RATE_CHAT_LEASE_S": "120",
     "MEMORY_ENABLED": "true",
-    "MEMORY_MODEL": "gpt-5-mini",
+    "MEMORY_MODEL": "gpt-5.4-mini",
     "MEMORY_CONSOLIDATE_EVERY": "6",
     "MEMORY_CONSOLIDATE_AFTER_HOURS": "24",
     "MEMORY_TIMEOUT_S": "3",

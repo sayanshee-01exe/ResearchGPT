@@ -130,6 +130,13 @@ def redact(text: str) -> str:
     return _MARKER_RE.sub(REDACTED, text)
 
 
+def describe_error(error: BaseException, limit: int = 600) -> str:
+    """An exception for a log line: its type and text, redacted and bounded.
+    Exception text only, never conversation text; 600 characters fit an
+    OpenAI error body whole (message, param, code)."""
+    return redact(f"{type(error).__name__}: {error}")[:limit]
+
+
 # ── Streaming ────────────────────────────────────────────────────────────────
 
 STREAM_HOLDBACK_CHARS = 256

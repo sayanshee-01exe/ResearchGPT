@@ -20,7 +20,7 @@ from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
 from backend.btw_handler import handle_btw
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
 from backend.guardrails import ratelimit
-from backend.guardrails.output import StreamRedactor, redact
+from backend.guardrails.output import StreamRedactor, describe_error, redact
 from backend.guardrails.untrusted import scan_chunks
 from backend.guardrails.uploads import (
     UploadRejected,
@@ -70,7 +70,7 @@ async def limit_upload_size(request: Request, call_next):
 
 SESSIONS_FILE = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
 _sessions_lock = threading.Lock()
-_rename_llm = ChatOpenAI(model="gpt-5-mini")
+_rename_llm = ChatOpenAI(model="gpt-5.4-mini")
 graph = build_graph(os.environ.get("PAPEER_CHECKPOINTS_FILE", "checkpoints.db"))
 
 
@@ -111,7 +111,8 @@ def generate_session_name(first_message: str) -> str:
             ]
         )
         return response.content.strip()
-    except Exception:
+    except Exception as e:
+        logger.warning("session naming failed, using 'New Session': %s", describe_error(e))
         return "New Session"
 
 

@@ -24,7 +24,8 @@ def _env_bool(name: str, default: bool) -> bool:
 GUARD_MAX_MESSAGE_CHARS = int(os.environ.get("GUARD_MAX_MESSAGE_CHARS", "4000"))
 # Optional second opinion from a small model. Off by default; fails open.
 GUARD_LLM_CHECK = _env_bool("GUARD_LLM_CHECK", False)
-GUARD_LLM_MODEL = os.environ.get("GUARD_LLM_MODEL", "gpt-5-mini")
+DEFAULT_GUARD_LLM_MODEL = "gpt-5.4-mini"
+GUARD_LLM_MODEL = os.environ.get("GUARD_LLM_MODEL", DEFAULT_GUARD_LLM_MODEL)
 GUARD_LLM_TIMEOUT_S = float(os.environ.get("GUARD_LLM_TIMEOUT_S", "3"))
 
 

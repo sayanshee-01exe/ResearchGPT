@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from backend import guardrails
 from backend.guardrails import patterns
+from backend.guardrails.output import describe_error
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +104,7 @@ def llm_check(text: str, llm=None) -> Decision | None:
             {"role": "user", "content": f"<message>\n{text}\n</message>"},
         ])
     except Exception as e:
-        logger.warning("guard: LLM check failed, allowing (%s)", type(e).__name__)
+        logger.warning("guard: LLM check failed, allowing (%s)", describe_error(e))
         return None
     return Decision(verdict.action, [f"llm:{verdict.reason}"[:200]], text)
 

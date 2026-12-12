@@ -121,7 +121,7 @@ All keys are loaded from a `.env` file in the project root via `python-dotenv`.
 
 | Variable | Purpose | Where to Get It |
 |---|---|---|
-| `OPENAI_API_KEY` | LLM inference (`gpt-5-mini`) and embeddings (`text-embedding-3-small`) | [platform.openai.com](https://platform.openai.com) |
+| `OPENAI_API_KEY` | LLM inference (`gpt-5.4-mini`) and embeddings (`text-embedding-3-small`) | [platform.openai.com](https://platform.openai.com) |
 | `TAVILY_API_KEY` | Web search for current developments and claim verification | [tavily.com](https://tavily.com) |
 | `QDRANT_URL` | Qdrant Cloud endpoint for the vector store | [cloud.qdrant.io](https://cloud.qdrant.io) |
 | `QDRANT_API_KEY` | Authentication for Qdrant Cloud | [cloud.qdrant.io](https://cloud.qdrant.io) |
@@ -142,7 +142,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 |---|---|---|
 | `MEMORY_ENABLED` | `true` | `false` turns memory off: no turn logging and no recall, so answers behave exactly as without memory |
 | `PAPEER_MEMORY_DB` | `memory.db` | SQLite file for facts, session summaries and the turn log |
-| `MEMORY_MODEL` | `gpt-5-mini` | Cheaper model that summarises sessions and extracts facts |
+| `MEMORY_MODEL` | `gpt-5.4-mini` | Model that summarises sessions and extracts facts |
 | `MEMORY_CONSOLIDATE_EVERY` | `6` | Consolidate once a user has this many unconsolidated turns |
 | `MEMORY_CONSOLIDATE_AFTER_HOURS` | `24` | …or once the oldest unconsolidated turn is this old (checked when a turn is logged) |
 | `MEMORY_TIMEOUT_S` | `3` | Recall deadline per turn; if vector recall misses it, your most recent facts are used straight from SQLite |
@@ -158,7 +158,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 |---|---|---|
 | `GUARD_MAX_MESSAGE_CHARS` | `4000` | Longer chat and `/btw` messages are blocked |
 | `GUARD_LLM_CHECK` | `false` | `true` adds a small-model injection classifier after the deterministic checks. It can only raise a decision, and allows the message if it errors or times out |
-| `GUARD_LLM_MODEL` | `gpt-5-mini` | Model for that classifier |
+| `GUARD_LLM_MODEL` | `gpt-5.4-mini` | Model for that classifier |
 | `GUARD_LLM_TIMEOUT_S` | `3` | Classifier timeout (no retries) |
 | `UPLOAD_MAX_MB` | `25` | Largest accepted file, per file (413 otherwise) |
 | `UPLOAD_MAX_FILES` | `5` | Files per upload request; extra files get a per-file 422 |

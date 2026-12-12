@@ -25,7 +25,8 @@ def _env_bool(name: str, default: bool) -> bool:
 # ── Config ───────────────────────────────────────────────────────────────────
 
 MEMORY_ENABLED = _env_bool("MEMORY_ENABLED", True)
-MEMORY_MODEL = os.environ.get("MEMORY_MODEL", "gpt-5-mini")
+DEFAULT_MEMORY_MODEL = "gpt-5.4-mini"
+MEMORY_MODEL = os.environ.get("MEMORY_MODEL", DEFAULT_MEMORY_MODEL)
 MEMORY_CONSOLIDATE_EVERY = int(os.environ.get("MEMORY_CONSOLIDATE_EVERY", "6"))
 MEMORY_CONSOLIDATE_AFTER_HOURS = float(os.environ.get("MEMORY_CONSOLIDATE_AFTER_HOURS", "24"))
 MEMORY_TIMEOUT_S = float(os.environ.get("MEMORY_TIMEOUT_S", "3"))
