@@ -2,6 +2,7 @@ import logging
 import os
 import re
 import sqlite3
+import uuid
 import warnings
 from typing import Annotated
 
@@ -21,6 +22,7 @@ from pydantic import BaseModel, Field
 from tavily import TavilyClient
 
 from backend import memory
+from backend.context import REWRITE_ID_PREFIX, prune_removals
 from backend.guardrails.format_check import check_length_limits, decide_length_mode
 from backend.guardrails.output import check_citations, redact
 from backend.guardrails.titles import clean_web_title
@@ -45,6 +47,8 @@ class RAGState(MessagesState):
     query: str
     # The user's message as typed this turn (set by router_node); query may be rewritten.
     original_query: str
+    # Id of this turn's user message (set by router_node); pruning keeps it.
+    turn_start_id: str | None
     route: str | None
     retrieved_docs: list[Document]
     retrieval_attempts: int
@@ -114,12 +118,13 @@ _COLLECTION_QUESTION_RE = re.compile(
 
 
 def router_node(state: RAGState) -> dict:
-    query = state["messages"][-1].content
+    last = state["messages"][-1]
+    query = last.content
     # The user's own words for this turn, captured once at the entry node:
     # query_rewrite later appends a rewritten "user" message and replaces
     # state["query"], but anything that reads what the user typed (the
     # length request) must read this.
-    return {"route": _route(state, query), "original_query": query}
+    return {"route": _route(state, query), "original_query": query, "turn_start_id": getattr(last, "id", None)}
 
 
 def _route(state: RAGState, query: str) -> str:
@@ -291,10 +296,9 @@ def _available_papers(session_id: str, corpus: list[str] | None) -> str:
 
 def list_papers_node(state: RAGState) -> dict:
     """Answer 'which papers are loaded?' from the collection itself."""
-    return {
-        "answer": _available_papers(state["session_id"], state.get("corpus")),
-        "route": "list_papers",
-    }
+    answer = _available_papers(state["session_id"], state.get("corpus"))
+    # Stored like any answer, so the thread shows it after a reload.
+    return {"answer": answer, "messages": [AIMessage(content=answer)], "route": "list_papers"}
 
 @tool(args_schema=RetrieverInput)
 def retrieve_from_vectorstore(
@@ -450,7 +454,8 @@ def query_rewrite_node(state: RAGState) -> dict:
     ])
     rewritten = response.content.strip()
     return {
-        "messages": [HumanMessage(content=rewritten)],
+        # The id marks it as a rewrite, so pruning removes it after the turn.
+        "messages": [HumanMessage(content=rewritten, id=f"{REWRITE_ID_PREFIX}{uuid.uuid4()}")],
         "query": rewritten,
         "retrieved_docs": [],
         "retrieval_attempts": 0,
@@ -711,6 +716,13 @@ def _with_length_check(state: RAGState, answer: str) -> dict:
     return debug
 
 
+def prune_history_node(state: RAGState) -> dict:
+    """Last node on every route: the thread keeps only each turn's user
+    message and final answer (backend/context.py). Runs after the answer, so
+    the agent has its tool messages for as long as the turn needs them."""
+    return {"messages": prune_removals(state.get("messages") or [], state.get("turn_start_id"))}
+
+
 # ── Graph ─────────────────────────────────────────────────────────────────────
 
 MAX_RETRIEVAL_ATTEMPTS = 3
@@ -754,6 +766,7 @@ def build_graph(db_path: str = "checkpoints.db"):
     graph.add_node("verify_claim", verify_claim_node)
     graph.add_node("list_papers", list_papers_node)
     graph.add_node("generate_answer", generate_answer_node)
+    graph.add_node("prune_history", prune_history_node)
 
     graph.set_entry_point("router")
     graph.add_edge("router", "load_memory")
@@ -768,7 +781,7 @@ def build_graph(db_path: str = "checkpoints.db"):
             "direct_answer": "generate_answer",
         },
     )
-    graph.add_edge("list_papers", END)
+    graph.add_edge("list_papers", "prune_history")
 
     graph.add_conditional_edges(
         "agent_node",
@@ -789,7 +802,8 @@ def build_graph(db_path: str = "checkpoints.db"):
     graph.add_edge("query_rewrite", "agent_node")
 
     graph.add_edge("verify_claim", "generate_answer")
-    graph.add_edge("generate_answer", END)
+    graph.add_edge("generate_answer", "prune_history")
+    graph.add_edge("prune_history", END)
 
     return graph.compile(checkpointer=checkpointer)
 

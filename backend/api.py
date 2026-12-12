@@ -443,6 +443,10 @@ def get_session_messages(session_id: str, user: dict = Depends(get_current_user)
         if type_name == "HumanMessage":
             chats.append({"role": "user", "content": content})
         elif type_name in ("AIMessage", "AIMessageChunk"):
+            # Threads stored before pruning still hold the agent's empty
+            # tool-call messages; they are not answers.
+            if getattr(msg, "tool_calls", None):
+                continue
             turn += 1
             chats.append({"role": "assistant", "content": content, "turn": turn, "graph_state": {}})
     return chats

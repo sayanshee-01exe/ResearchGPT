@@ -69,11 +69,11 @@ def test_typed_length_survives_the_rewrite(run_turn, message, stored, mode, matc
     values, llm = run_turn(message, stored=stored, rewrite="research methodology overview of the paper")
     assert values["rewrite_count"] == 1 and llm.calls == 1  # the turn really was rewritten
     assert values["query"] == "research methodology overview of the paper"
-    # The rewrite is in the thread as a "user" message, as before (the real
-    # .env sequence: user, answer, rewrite, answer, canned reply).
-    assert [type(m).__name__ for m in values["messages"]] == [
-        "HumanMessage", "AIMessage", "HumanMessage", "AIMessage", "AIMessage"]
-    assert values["messages"][2].content == "research methodology overview of the paper"
+    # During the turn the rewrite was a "user" message (the real .env
+    # sequence: user, answer, rewrite, answer, canned reply); once the turn
+    # ends, only the user's message and the final answer are stored.
+    assert [(type(m).__name__, m.content) for m in values["messages"]] == [
+        ("HumanMessage", message), ("AIMessage", values["answer"])]
     debug = values["memory_debug"]
     assert values["original_query"] == message
     assert (debug["length_mode"], debug["length_source"], debug["length_match"]) == (mode, "message", match)
@@ -85,7 +85,7 @@ def test_rewritten_query_is_never_the_source(run_turn):
     message = "What is a .env file used for?"
     values, _ = run_turn(message, stored="short", rewrite=f"{ENV_REWRITE}, explained in detail")
     assert values["rewrite_count"] == 1
-    assert any(m.content.startswith(ENV_REWRITE) for m in values["messages"] if isinstance(m, HumanMessage))
+    assert values["query"].startswith(ENV_REWRITE)
     assert values["original_query"] == message
     debug = values["memory_debug"]
     assert (debug["length_mode"], debug["length_source"], debug["length_match"]) == ("short", "stored", None)
@@ -114,7 +114,8 @@ def test_router_captures_the_message_on_every_route(monkeypatch):
         "invoke": staticmethod(lambda _: RouterDecision(route="direct_answer")),
     })())
     assert rag_graph.router_node(state("which papers are loaded?")) == {
-        "route": "list_papers", "original_query": "which papers are loaded?"}
+        "route": "list_papers", "original_query": "which papers are loaded?", "turn_start_id": None}
     assert rag_graph.router_node(state("q in short", ["Paper A"])) == {
-        "route": "retrieve", "original_query": "q in short"}
-    assert rag_graph.router_node(state("hello")) == {"route": "direct_answer", "original_query": "hello"}
+        "route": "retrieve", "original_query": "q in short", "turn_start_id": None}
+    assert rag_graph.router_node(state("hello")) == {
+        "route": "direct_answer", "original_query": "hello", "turn_start_id": None}
