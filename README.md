@@ -168,6 +168,64 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `RATE_CHAT_LEASE_S` | `120` | A stream's slot is freed after this many seconds even if its connection never closes |
 | `RATE_INGEST_PER_HOUR` | `10` | File uploads, URL loads and arXiv loads per user per hour, combined (429 after) |
 
+### Conversation history settings (optional)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `HISTORY_MAX_TOKENS` | `6000` | Most tokens of earlier conversation sent to a model per call (approximate count; the system prompt and the answer prompt are not included) |
+| `HISTORY_SUMMARY_MAX_WORDS` | `150` | Longest summary of the turns that no longer fit |
+| `HISTORY_SUMMARY_TIMEOUT_S` | `2` | The summary call is abandoned after this; the answer goes on without it (no retries) |
+
+---
+
+## Conversation History
+
+A thread's history never grows the prompt without limit
+([backend/context.py](backend/context.py)).
+
+**What is stored.** Per turn, only your message and the final answer. While a turn runs, the
+agent's tool calls, tool results, a rewritten search query and any discarded drafts are in the
+thread, because the agent needs them. The last graph node (`prune_history`, on every route) then
+removes them. It always checks the whole thread, so threads saved before this change are cleaned
+on their next turn.
+
+**What is sent.** The search agent and the answer model get the most recent whole turns that fit
+`HISTORY_MAX_TOKENS`, counted with LangChain's `count_tokens_approximately`.
+- The agent also gets the current turn, always complete.
+- The answer model doesn't need the current turn: its own prompt carries the question and the
+  retrieved context.
+- History is only ever cut where a turn starts, so a tool call is never separated from its results.
+
+**The summary.** When older turns no longer fit, one call to `gpt-5-mini` (the session-naming
+model) folds them and the previous summary into `conversation_summary`. That summary is stored
+in the checkpoint, never in the messages.
+- It only runs when turns are actually dropped.
+- `summary_through_id` records the newest turn the summary covers, so no turn is summarised twice
+  and turns in the summary are never sent again.
+- If the call fails or takes longer than `HISTORY_SUMMARY_TIMEOUT_S`, those turns are simply left
+  out and the answer goes on. A later turn tries again.
+- The summary is written from conversation text, so it is treated as untrusted:
+  - tags are stripped and secrets redacted (`redact()`), and it is capped at
+    `HISTORY_SUMMARY_MAX_WORDS`;
+  - it is sent as an escaped `<conversation_summary>` block under the same untrusted-content rule
+    as retrieved documents.
+
+  Long-term memory never enters the messages or the summary.
+
+**Where to see it.** In each turn's Graph state, `memory_debug` shows:
+- `history_tokens`: tokens of history sent on the last model call that got history;
+- `dropped_turns`: earlier turns not sent in full;
+- `summary_status`: `none`, `updated`, `failed` or `timeout`.
+
+Both numbers are `0` on turns where no model gets history (verify_claim, "which papers do I
+have?"). The current summary appears there as `conversation_summary`.
+
+**Known limits.**
+- An old-style turn that was rewritten without any tool call keeps its rewritten query as a user
+  message, because nothing marks it as a rewrite. New rewrites carry a `rewrite-` id.
+- After two interrupted turns in a row, an older user message that follows tool messages could
+  be taken for a rewrite. Recovering interrupted runs is separate work.
+
 ---
 
 ## Long-term Memory
@@ -303,6 +361,7 @@ frontend/ (React + Vite + TypeScript UI)
 └── talks to ──▶ backend/api.py (FastAPI — sessions, SSE chat streaming, document loading)
                   │
                   ├── backend/rag_graph.py     — LangGraph RAG workflow (router → retrieve/verify/direct → answer)
+                  ├── backend/context.py       — Conversation history: pruning, token budget, rolling summary
                   ├── backend/btw_handler.py   — Off-topic /btw handler (streaming, not stored in history)
                   ├── backend/vector_store.py  — Qdrant Cloud vector store with cached embeddings
                   ├── backend/memory/          — Long-term memory: store, vectors, policy, skills, consolidate, retrieve
@@ -329,6 +388,8 @@ User Query
     │                        └──────────────────────────────► Generate Answer
     │
     └── verify_claim ──► Web Search + ArXiv Search ──► Verdict + Paper Links
+
+Every route ends in Prune History: the thread keeps only your message and the final answer.
 ```
 
 The compiled graph, generated with `build_graph().get_graph().draw_mermaid()` (dotted edges are conditional):
@@ -350,11 +411,14 @@ graph TD;
 	verify_claim(verify_claim)
 	list_papers(list_papers)
 	generate_answer(generate_answer)
+	prune_history(prune_history)
 	__end__([<p>__end__</p>]):::last
 	__start__ --> router;
 	agent_node -.-> generate_answer;
 	agent_node -.-> relevancy_check;
 	agent_node -.-> retrieval;
+	generate_answer --> prune_history;
+	list_papers --> prune_history;
 	load_memory -. &nbsp;retrieve&nbsp; .-> agent_node;
 	load_memory -. &nbsp;direct_answer&nbsp; .-> generate_answer;
 	load_memory -.-> list_papers;
@@ -365,8 +429,7 @@ graph TD;
 	retrieval --> agent_node;
 	router --> load_memory;
 	verify_claim --> generate_answer;
-	generate_answer --> __end__;
-	list_papers --> __end__;
+	prune_history --> __end__;
 	classDef default fill:#f2f0ff,line-height:1.2
 	classDef first fill-opacity:0
 	classDef last fill:#bfb6fc
