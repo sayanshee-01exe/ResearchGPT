@@ -11,18 +11,19 @@ rewritten; a new PR adds a line at the top of the Changelog and its full entry b
 
 ## System map
 
-Current architecture, after PR C2b:
+Current architecture, after PR C2c:
 
 1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events.
 2. **Accounts**: `users.json` and JWT login; chat records live in `sessions.json` (file lock, atomic saves).
 3. **A chat turn**: input guard, rate limit, chat lock, then the LangGraph graph (`backend/rag_graph.py`).
 4. **Graph**: router, load_memory, then retrieve (agent + tools) / direct / verify claim / recall, then answer, then prune_history.
-5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat.
+5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
 6. **Chat history**: LangGraph checkpoints in SQLite, or Postgres with `DATABASE_URL` (`backend/checkpointer.py`).
 7. **Working memory** (`backend/context.py`, `backend/followup.py`): token budgets, rolling summary, "the first one" resolution.
 8. **Long-term memory** (`backend/memory/`): facts, session summaries and skills in SQLite + Qdrant, consolidated in the background.
 9. **Safety**: guardrails (untrusted content, citation check, redaction, upload limits); the chat lock with guarded checkpoint writes; repair of interrupted turns.
-10. **Operations**: maintenance CLI (prune, expire), bounded shutdown, Docker image, Railway; per-process limits still need one host.
+10. **Operations**: maintenance CLI (prune, expire; with SQLite it refuses `--apply` while the API holds the shared maintenance lock), shutdown bounded by one deadline, `/api/health` (liveness) and `/api/ready` (readiness), Docker image, Railway; per-process limits still need one host.
+11. **Deletes**: mark first, then papers, checkpoint and memory; any failed part keeps the chat marked and hidden (502) until a retry finishes it.
 
 ---
 
@@ -30,6 +31,7 @@ Current architecture, after PR C2b:
 
 | Term | Meaning |
 |---|---|
+| Abandoned execution | A turn that got its lock but never started; releasing it marks it done so it can never start later. |
 | Advisory lock | A lock in Postgres that means nothing to the data itself; apps agree to respect it. `pg_try_advisory_lock(key)` takes it without waiting. |
 | Atomic save | Write a temp file, then rename it over the old one, so a reader sees the old file or the new one, never half. |
 | Backoff | Wait longer between each retry (0.5 s, 1 s, 2 s) so a struggling service gets room to recover. |
@@ -41,6 +43,7 @@ Current architecture, after PR C2b:
 | Connection pooler | A proxy in front of Postgres (PgBouncer) that shares server sessions; breaks session-level advisory locks in transaction mode. |
 | Consolidation | Background job that turns logged chat turns into long-term facts and session summaries. |
 | Context window / token budget | The most tokens of history sent to a model call; older turns are dropped or summarised. |
+| Deadline (single) | One absolute end time computed once; every later step waits only for the time left, never a fresh timeout. |
 | Deterministic check | A rule in code (regex, comparison), no model call, so it always gives the same answer. |
 | Draining | Shutdown phase where the server refuses new work (503) and lets running work finish. |
 | Dry run | Show what a command would change without changing anything. |
@@ -55,16 +58,20 @@ Current architecture, after PR C2b:
 | Idempotent | Running it twice has the same effect as once (safe to retry). |
 | Interrupted turn | A turn that died midway, leaving partial messages in the checkpoint. |
 | Lease (lock lease) | Proof that you hold a lock (here a `LockLease` object with a secret token). |
+| Liveness probe | "Is the process alive?" (`/api/health`). Failing it means restart. |
 | Lock loss | A lock you thought you held is gone (connection dropped, server restarted). |
 | Mutation testing | Deliberately break the code (a "mutant") and check that some test fails ("kills" it). |
+| Partial failure | Some parts of a multi-step operation succeeded and some failed; here the record stays marked so a retry can finish it. |
 | Procedural memory | Memory of how to do things (here `skills/*.md` answer recipes). |
 | Prompt injection | Text that tries to make the model follow new instructions (in a message, PDF or web page). |
 | Provenance | Where a piece of data came from; a memory fact must come from the user's own words. |
+| Readiness probe | "Can it serve traffic now?" (`/api/ready`). Failing it means take it out of rotation, not restart. |
 | Recovery | Repairing a checkpoint left by an interrupted turn so the chat works again. |
 | Redaction | Replacing secrets (API keys, tokens) with `[redacted]` before output or logs. |
 | Retry-After | HTTP header telling the client how many seconds to wait before retrying (with 429 or 503). |
 | Rolling summary | A summary that is updated as old turns fall out of the window, never summarising a turn twice. |
 | Semantic memory | Durable facts about the user (field, expertise, answer preference). |
+| Shared / exclusive lock | Many holders may share a lock at once, but an exclusive holder needs it alone (`fcntl.flock` `LOCK_SH` / `LOCK_EX`). |
 | Sliding window limit | At most N events in the last T seconds, counted per user. |
 | SSE | Server-Sent Events: one HTTP response that streams `data: {...}` lines. |
 | Soft delete (mark) | Mark a record as being deleted first, so everything treats it as gone, then remove its data. |
@@ -82,6 +89,7 @@ Current architecture, after PR C2b:
 
 | PR | Date | Title |
 |---|---|---|
+| C2c (branch) | 2026-12-13 | [Lock and recovery hardening](#pr-c2c-lock-and-recovery-hardening) |
 | C2b (branch) | 2026-12-13 | [Postgres advisory thread lock, lock-loss detection, safe shutdown](#pr-c2b-postgres-advisory-thread-lock-lock-loss-detection-safe-shutdown) |
 | #7 | 2026-12-13 | [Postgres checkpointer behind DATABASE_URL (C2)](#pr-7-postgres-checkpointer-behind-database_url-c2) |
 | #6 | 2026-12-13 | [Prune checkpoints and expire idle chats](#pr-6-prune-checkpoints-and-expire-idle-chats) |
@@ -90,6 +98,167 @@ Current architecture, after PR C2b:
 | #3 | 2026-12-11 | [Guardrails and answer format](#pr-3-guardrails-and-answer-format) |
 | #2 | 2026-12-11 | [Memory follow-ups](#pr-2-memory-follow-ups) |
 | #1 | 2026-12-11 | [Long-term memory (semantic, episodic, procedural)](#pr-1-long-term-memory-semantic-episodic-procedural) |
+
+---
+
+## PR C2c: Lock and recovery hardening
+
+### 1. PR name, date, branch, commit
+- Lock and recovery hardening (PR C2c), 2026-12-13, not merged yet.
+- Branch `feature/lock-hardening`, from main `8be022c`. Commit `810c6e8` (code and tests); the docs commit adds this entry.
+
+### 2. The problem it solves
+An external review of main found gaps; each was confirmed in the code first.
+- `release()` checked only the token, so it could free the lock of a turn that was still running.
+- `holding()` ignored `begin()`'s result: a delete or prune could run without a started execution.
+- `close()` closed every lock connection, even running ones, and did not wait for acquisitions in flight. The "is anything running?" check lived outside the lock's mutex, in `api.shutdown()`.
+- Document loads took no lock. Example: two uploads to one chat both passed the chunk budget, then both wrote. A chat deleted during a load could get its Qdrant collection recreated.
+- `GET /messages` returned `[]` on any error, so a broken store looked like an empty chat.
+- Only `/api/health` existed, so nothing told a platform "alive but can't serve".
+- A failed delete unmarked the chat (vectors) or removed the record anyway (checkpoint, memory). `forget_session` deleted SQLite rows before the Qdrant points, so a retry couldn't find them.
+- With SQLite, nothing stopped `maintenance --apply` from running next to the API.
+- Each shutdown step had its own fresh timeout, and one wait (`cleanup_mutex`) was unbounded.
+- The test suite imported `backend.api` with the real `./checkpoints.db` path.
+
+### 3. How it works
+1. **Release rules** (both locks): CREATED → abandon (mark done, so it can never begin) and release. RUNNING or FINISHING → refuse, with one WARNING. DONE → release.
+2. **holding()**: acquire, then begin. If begin returns False or raises: end, release, raise `LockLost`. The block never runs.
+3. **close(deadline)**, in one mutex hold: set draining; wait (bounded) for `_acquiring == 0`; if anything is still acquiring or running, log an ERROR and return False, keeping the connections. Otherwise set `_shut`. Clean-up runs outside the mutex, with every wait bounded by the deadline.
+4. **Ingestion**: `_ingesting()` checks draining and ownership, then holds the chat lock (busy → 409). It checks ownership again under the lock and yields `guard()`, which runs before every write (`write_allowed` + ownership).
+5. **GET /messages**: a database outage → 503 with `Retry-After: 5`; any other error → 500, logged; `[]` only when there is no checkpoint.
+6. **/api/ready**: 503 while draining. With SQLite: open `Path.resolve().as_uri() + "?mode=ro"` and read `sqlite_master`. With Postgres: a pool query.
+7. **Delete**: mark; try papers, checkpoint, memory (collect failures); any failure → keep the mark, `outcome: failed`, ERROR log, 502. Only full success removes the record. `forget_session` deletes Qdrant points first and SQLite rows last.
+8. **Maintenance lock**: `<db realpath>.maint.lock`. The API takes it SHARED before opening SQLite and keeps it until close. `--apply` takes it EXCLUSIVE, non-blocking, before opening SQLite; if it can't, it prints "refused…" and exits 1.
+9. **Shutdown**: `deadline = start + grace + cancel + CLOSE_LOCK_WAIT_S`, computed once. Write wait, store close, lock close, thread stops and finisher joins all use the time left.
+
+```
+acquire ─► execution CREATED ─► begin? ─no/raises─► end + release ─► LockLost (block never runs)
+                                   │yes
+                                   ▼
+                               RUNNING ─► release()? refused (WARNING)
+                                   │ end + writes done
+                                   ▼
+                                 DONE ─► release() ok
+close(deadline): [mutex] draining → wait _acquiring==0 → anything running? → refuse | _shut → clean up within deadline
+API start ─► flock SH  <db>.maint.lock ─► sqlite open        maintenance --apply ─► flock EX|NB ─► busy? exit 1
+```
+
+### 4. Key concepts
+- **Atomic check-and-act**: the "is anything running?" check and "no one may begin now" happen in one mutex hold, so nothing can slip in between.
+- **Abandoned execution**: a turn that never started is marked done when released, so a late `begin()` fails.
+- **Re-validate under the lock**: a check made before taking a lock can be stale; check again once you hold it, and before each write.
+- **Liveness vs readiness**: restart on liveness only; readiness takes an instance out of rotation.
+- **Shared/exclusive file lock**: many API processes share; maintenance needs it alone.
+- **Idempotent partial-failure recovery**: keep the mark, make every part safe to repeat, finish on retry.
+- **Single deadline**: compute the end time once, so the total time is bounded however many steps or locks there are.
+
+### 5. Files changed
+- `backend/thread_lock.py`: `_release_allowed`, `_begin_close`, the `_acquired` condition, `close(deadline)`, deadline-bounded `_cleanup`, `holding()` rewrite.
+- `backend/checkpointer.py`: maintenance lock helpers, `check_ready()`, `close(deadline)`, the shared lock in `make_checkpointer`.
+- `backend/api.py`: single-deadline `shutdown()`, `/api/ready`, GET /messages errors, `_ingesting()` and guarded ingestion, the 502 wording.
+- `backend/sessions_store.py`: `delete_chat` keeps the mark on any failed part.
+- `backend/maintenance.py`: the exclusive lock for SQLite `--apply`; a failed part is reported as failed.
+- `backend/memory/consolidate.py`, `backend/memory/store.py`: idempotent `forget_session`, `session_fact_ids`.
+- `Dockerfile`: a comment on the probes.
+- Tests, new: `test_ingestion_lock.py`, `test_readiness.py`, `test_maintenance_lock_processes.py`, `tests/support/maint_lock_holder.py`, `test_suite_isolation.py`.
+- Tests, extended: `test_thread_lock_contract.py`, `test_postgres_thread_lock_fake.py`, `test_shutdown.py`, `test_sessions_store.py`, `test_memory_consolidate.py`, `test_working_memory_graph.py`; updated for the new semantics: `test_delete_session.py`, `test_memory_api.py`, `test_maintenance.py`, `test_service_unavailable.py`, `test_write_guard.py`, `test_postgres_thread_lock.py`; `tests/conftest.py` (path pin).
+- Docs commit: `README.md`, `.env.example`, this file.
+
+### 6. Design decisions
+- **Chosen**: refuse `release()` of a running turn. **Rejected**: trusting callers (today's callers were safe, but nothing enforced it).
+- **Chosen**: `close()` decides inside the lock's mutex. **Rejected**: the check in `api.shutdown()` (a CREATED turn could begin between check and close).
+- **Chosen**: ingestion answers 409 when the chat is busy. **Rejected**: queueing (the app never queues; the user retries), and a separate budget lock (the chat lock already serialises).
+- **Chosen**: a failed delete keeps the chat hidden (404) and answers 502. **Rejected**: unmarking (the chat comes back half deleted) and removing the record anyway (orphaned data with no retry path).
+- **Chosen**: `fcntl.flock` shared/exclusive next to the database, path canonicalised. **Rejected**: SQLite's own locking (it does not cover a whole maintenance run) and a PID file (stale after a crash; a flock is freed by the OS).
+- **Chosen**: one deadline, plus close-only clean-up at shutdown. **Rejected**: per-step timeouts (they add up with the number of locks) and `pg_terminate_backend` (closing the connection frees the lock anyway).
+- **Chosen**: pin the test data paths in conftest with plain assignments. **Rejected**: `setdefault` (a shell value would win).
+
+### 7. Failure modes and honest limits
+- **No write fencing (A5)**: a checkpoint write admitted just before a loss was noticed can still land. Documented, not fixed here.
+- **Operational change**: with SQLite, `maintenance --apply` refuses while the API runs; on Railway, stop the app or use Postgres. Dry runs always work.
+- A failed delete stays hidden until a maintenance run finishes it, and with SQLite that run needs the API stopped.
+- An upload while the chat is answering gets 409; the user retries after the answer.
+- A lock whose clean-up is still blocked at the shutdown deadline is left to the process exit (ERROR logged). Postgres frees it then.
+- `flock` is Unix-only and not reliable on network filesystems; the database must be on a local disk (it already had to be).
+- **Known test gaps**:
+  - No real-Postgres test shows the write guard refusing a write; that is covered with the in-process lock and the fake driver only.
+  - In the real-Postgres lock-kill test, the heartbeat's own detection is masked by the staleness rule: either one flags the loss, so that test can't tell which did.
+  - The e2e delete specs that really delete were not run, because the e2e server would reach the Qdrant in `.env` and `./memory.db`.
+  - Part C's summary-failure and token-budget cases are covered by existing tests; three new tests were added.
+- **Out of scope**: Postgres checkpoint pruning, moving startup into the app lifespan, write fencing, shared (Redis) rate limits.
+
+### 8. Tests and mutation checks
+- Contract tests on both locks:
+  - release is refused while running or finishing;
+  - releasing a CREATED execution abandons it;
+  - `holding()` gives everything back when begin is refused or raises;
+  - close refuses while a turn runs.
+- Fake-driver tests: close waits for an acquisition in flight, which is then refused; an acquire after close opens no connection; four holders with one stuck still finish by the deadline; an API shutdown with four held locks and one wedged clean-up is bounded.
+- Fake clock: every shutdown step receives the same deadline (1000 + G + C + `CLOSE_LOCK_WAIT_S`).
+- Ingestion: 409 on all three endpoints; a mark between check and lock → 404 with nothing loaded; a lock lost mid-load → 503 with nothing written; a delete mid-load never recreates the collection; the budget race; no `sessions.json` lock during `add_paper`; no chat slot or chat window used.
+- Readiness: a temp file, and a path with a space; missing, garbage and unreadable files; draining; Postgres; health stays 200.
+- Separate OS processes: the API holder blocks `--apply` and the database is unchanged; the dry run is OK; `--apply` runs once the holder exits; a symlink or relative path shares the lock; two shared holders coexist; the API won't start during maintenance and does not create the database.
+- Results: default suite 1497 passed (54 deselected); Postgres 41 passed, 1 skipped (the opt-in restart test); Playwright 5 passed (`service-unavailable.spec.ts` and the two non-destructive tests of `delete-thread.spec.ts`).
+
+| Mutation | Result |
+|---|---|
+| A1 release allowed while running | killed |
+| A2 holding ignores begin's result | killed |
+| A3a close does not wait for acquisitions | killed |
+| A3b acquire skips its draining check | killed |
+| A4a no revalidation under the lock | killed |
+| A4b ingestion takes no lock (budget race) | killed |
+| B1 messages return `[]` on any error | killed |
+| B3a unmark on a failed part | killed |
+| B3b remove the record on a partial failure | killed |
+| B4a API takes no shared lock | killed |
+| B4b CLI takes no exclusive lock | killed |
+| B5a lock clean-up ignores the deadline | killed |
+| B5b store close gets a fresh timeout | killed |
+| conftest path pin removed | killed |
+
+### 9. How to verify by hand
+```bash
+cd ResearchGPT
+uv run --offline python -m pytest -q
+uv run --offline python -m pytest -q tests/unit/test_thread_lock_contract.py tests/unit/test_postgres_thread_lock_fake.py \
+  tests/integration/test_ingestion_lock.py tests/integration/test_readiness.py \
+  tests/integration/test_maintenance_lock_processes.py tests/unit/test_suite_isolation.py
+
+docker compose -f docker-compose.dev.yml up -d --wait
+TEST_DATABASE_URL=postgresql://papeer:papeer-local-only@127.0.0.1:54329/papeer_test \
+  uv run --offline python -m pytest -m postgres -q
+docker compose -f docker-compose.dev.yml stop
+
+# Probes and the maintenance lock on throwaway files (Qdrant pointed at a closed port)
+mkdir -p /tmp/c2c-demo
+DATABASE_URL= QDRANT_URL=http://127.0.0.1:9 PAPEER_CHECKPOINTS_FILE=/tmp/c2c-demo/checkpoints.db \
+  PAPEER_SESSIONS_FILE=/tmp/c2c-demo/sessions.json PAPEER_USERS_FILE=/tmp/c2c-demo/users.json \
+  PAPEER_MEMORY_DB=/tmp/c2c-demo/memory.db uv run uvicorn backend.api:app --port 8002 &
+sleep 8
+curl -i http://127.0.0.1:8002/api/health
+curl -i http://127.0.0.1:8002/api/ready
+DATABASE_URL= PAPEER_CHECKPOINTS_FILE=/tmp/c2c-demo/checkpoints.db PAPEER_SESSIONS_FILE=/tmp/c2c-demo/sessions.json \
+  uv run python -m backend.maintenance --prune-checkpoints --apply; echo "exit code $?"
+kill %1
+
+CI=1 QDRANT_URL=http://127.0.0.1:9 PAPEER_MEMORY_DB=/tmp/c2c-demo/e2e-memory.db \
+  npx playwright test tests/e2e/service-unavailable.spec.ts tests/e2e/delete-thread.spec.ts \
+  -g "service|unavailable|failed delete|signing up creates exactly one"
+```
+Expected: health 200; ready 200 `{"status":"ready"}`; maintenance prints `refused: the API (or another maintenance run) is using /tmp/c2c-demo/checkpoints.db; stop it first. Nothing was changed.` and exits 1.
+
+### 10. Interview talking points
+- I moved the "is anything running?" check into the lock's own mutex. That made close atomic with draining and with acquisitions in flight, which closed a check-then-act race.
+- A lock API should enforce its invariants, not trust callers. `release()` now refuses running work, and a never-started execution is abandoned, so it can't begin later.
+- For ingestion I reused the per-chat lock instead of adding a budget lock. I re-validated the chat under the lock and before every write, because a pre-check alone is stale.
+- I separated liveness from readiness, so a database outage removes the instance from rotation instead of restart-looping it.
+- For deletes I kept the soft-delete mark on any partial failure, and reordered steps so every one is idempotent. A retry finishes the job.
+- With SQLite, a shared/exclusive `flock` keeps destructive maintenance and the API apart across processes. I proved it with real subprocesses.
+- Every fix has a mutation that breaks it; all 14 were killed.
+
+### 11. New glossary terms
+Abandoned execution, deadline (single), liveness probe, readiness probe, shared / exclusive lock, partial failure.
 
 ---
 

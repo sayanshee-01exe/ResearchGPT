@@ -135,7 +135,10 @@ DATABASE_URL=postgresql://papeer:papeer-local-only@127.0.0.1:54329/papeer
 - **When Postgres is down.** Before an answer starts streaming, the request gets 503
   `{"code": "service_unavailable"}` with `Retry-After: 5` (no free pool connection, or Postgres
   unreachable), and the app shows the message. Once an answer is streaming, a database error ends
-  it with the usual error event, and the next request repairs the thread.
+  it with the usual error event, and the next request repairs the thread. `GET /messages` answers
+  the same 503 when the store is down and 500 "Could not load this chat's messages. Please try
+  again." (logged) on any other error; it returns an empty list only for a chat with no
+  checkpoint yet, never to hide an error.
 - **Shutdown.** See [Shutdown](#shutdown) below: answers get time to finish, then are asked to
   stop, and a chat lock is never freed while its turn might still write.
 - **The chat lock moves to Postgres too** (see [Chat locks with Postgres](#chat-locks-with-postgres)).
@@ -192,6 +195,12 @@ and the behaviour below is verified with real Postgres tests (`-m postgres`, see
 - **What this does not do.** There is no fencing token in the checkpoint writes, so this is not
   strict stale-writer prevention. A write admitted just before the loss was noticed can
   still complete, and the check and the write can race. The guard only narrows that window.
+  Write fencing is a known limit, not planned for this release.
+- **Release and close never cut a running turn.** `release()` frees a lock only when its
+  execution is done, or never started (it is then abandoned and can never start). Closing the
+  locks (shutdown) refuses while any turn runs, a checkpoint write is in flight or a lock is still
+  being acquired, and in that case keeps every connection open. If a lock is lost before its work
+  starts, the request gives everything back and answers 503; the work never runs.
 - **Idle turns are never taken over.** `THREAD_LOCK_TTL_S` only logs a WARNING (once per TTL)
   for a held lock with no activity; the lock is kept while its turn may still run.
 - **Capacity.** At most `DB_LOCK_CONNECTIONS_MAX` locks per process. Beyond that, a chat gets
@@ -217,25 +226,44 @@ are still not supported.
 On SIGTERM, uvicorn first stops accepting connections and waits up to
 `--timeout-graceful-shutdown` (the Dockerfile sets it to `SHUTDOWN_GRACE_S`, and `exec`s uvicorn
 so it receives the signal). Then the app ([backend/api.py](backend/api.py), `shutdown`), in order:
-1. Drains: chat, `/btw` and delete answer 503 "The server is restarting. Please try again in a
-   moment.", and no new chat lock is taken (one that completes after this is released at once).
-2. Waits up to `SHUTDOWN_GRACE_S` for running answers and lock acquisitions.
+1. Drains: chat, `/btw`, delete and document loads answer 503 "The server is restarting. Please
+   try again in a moment.", `/api/ready` answers 503, and no new chat lock is taken (one that
+   completes after this is released at once).
+2. Waits until `SHUTDOWN_GRACE_S` has passed for running answers and lock acquisitions.
 3. Asks the rest to stop (they send `shutting_down` "The server is restarting. Please ask again
-   in a moment.") and waits up to `SHUTDOWN_CANCEL_WAIT_S` for them.
-4. Refuses new checkpoint writes, waits up to 5 s for admitted ones, then closes the checkpoint
-   store (its saver lock taken with a 5 s timeout, then the pool closed with a 5 s timeout).
+   in a moment.") and waits until a further `SHUTDOWN_CANCEL_WAIT_S` has passed.
+4. Refuses new checkpoint writes, waits for admitted ones, then closes the checkpoint store.
 5. Closes the lock connections, but only if every turn has stopped and no checkpoint write
    may still be running. Otherwise it **keeps them open**, logs an ERROR ("its chat locks stay
    held until the process exits"), and the process exit closes them. No backend is ever
    terminated.
-6. Stops the heartbeat and monitor threads (5 s) and joins the turns' finishers (2 s).
+6. Stops the heartbeat and monitor threads and joins the turns' finishers.
+
+**One deadline.** Steps 4–6 share a single deadline, computed once when shutdown starts: start +
+`SHUTDOWN_GRACE_S` + `SHUTDOWN_CANCEL_WAIT_S` + 5 s. Each wait (admitted writes, the saver lock,
+the pool, every lock's clean-up, the threads, the finishers) gets only the time left, never a
+fresh timeout, however many locks are held or stuck. A lock whose clean-up is still blocked at
+the deadline is left to the process exit, with an ERROR. So the app's part of a shutdown takes
+at most `SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S + 5` s.
 
 Set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` (Railway's default is 0: an immediate kill) to at
-least `2×SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S + 30`, which is **55** with the defaults. That
-covers uvicorn's wait, step 2, step 3, and steps 4–6 (5 + 5 + 5 + 5 + 5 + 2 s, plus slack). A lock
-connection that is itself wedged can add up to `2×(2×DB_LOCK_HEARTBEAT_S + 2)` s while its
-release is retried. Past the platform's limit, the kill closes every connection, and Postgres
-frees the locks with them.
+least `2×SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S + 15`, which is **40** with the defaults. That
+covers uvicorn's wait, steps 1–6 (at most `SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S + 5`), and
+10 s of slack. Past the platform's limit, the kill closes every connection, and Postgres frees
+the locks with them.
+
+#### Health and readiness
+
+- **`GET /api/health` is liveness.** It answers 200 while the process runs and never looks at
+  the database. Restart the container on this one only.
+- **`GET /api/ready` is readiness.** It answers 200 `{"status": "ready"}` only when the
+  checkpoint store answers a real query now: with SQLite, the file opened read-only and its
+  schema read (nothing is written, and a missing file is not created); with Postgres, a query
+  on the pool. Otherwise, and while shutting down, it answers 503 with `Retry-After: 5`. Use it
+  to decide whether to send traffic, never to restart: a database outage is not cured by
+  restarting the app.
+- Startup work (opening the checkpoint store, taking the maintenance lock) still runs when
+  `backend.api` is imported, not in the app's lifespan; moving it there is left for later.
 
 **Railway.**
 1. Add a Postgres service to the project.
@@ -244,7 +272,7 @@ frees the locks with them.
 3. Keep the API service's volume: `sessions.json`, `users.json` and `memory.db` are still files
    on it, so the app still runs as one service on one host, and maintenance still runs inside
    that service.
-4. Set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to at least 55 (see [Shutdown](#shutdown)), and
+4. Set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to at least 40 (see [Shutdown](#shutdown)), and
    check the [connection budget](#chat-locks-with-postgres) against the plan's `max_connections`.
 
 ---
@@ -599,16 +627,21 @@ worker.** Login and signup are not rate limited yet.
 finished, failed or the client went away; the graph step that was running has returned; and its
 checkpoint writes, memory log and naming are done. A second chat request or a delete on the
 same thread gets 409 `{"code": "thread_busy", "message": "This chat is still answering. Please
-wait a moment."}` at once; nothing queues, and the app keeps the typed text. `/btw` and uploads
-do not take the lock: neither writes the thread's history.
+wait a moment."}` at once; nothing queues, and the app keeps the typed text. `/btw` does not take
+the lock: it never writes the thread's history.
+- **Loading documents takes the lock too** (files, URLs and arXiv). A load on a chat that is
+  answering, deleting or already loading gets the same 409. So two loads on one chat never
+  overlap, and the chat's chunk budget can't be passed by two loads at once. The chat is
+  checked again once the lock is held and before every write, so a chat deleted meanwhile
+  gets 404 and its paper collection is never recreated. A load takes no streaming slot and no
+  chat rate window, only the ingest window.
 - Every streamed event renews the lock. A holder silent for `THREAD_LOCK_TTL_S` gets a
   WARNING. Without Postgres it is taken over only if its turn never started or has finished
   (the old lease then counts as lost); a running turn is never taken over, so a stale turn
   can't write under a new holder. This removes the previous limit, where a step that hung
   past the TTL could write after a takeover.
-- **Without `DATABASE_URL`** the lock lives in process memory: run one uvicorn worker. The
-  maintenance CLI is a separate process, so with SQLite its lock can't see the API's. Its
-  safety there comes from the delete mark and the file lock (see
+- **Without `DATABASE_URL`** the lock lives in process memory: run one uvicorn worker.
+  Destructive maintenance (`--apply`) refuses to run while the API is running (see
   [Maintenance](#maintenance)).
 - **With `DATABASE_URL`** the lock is a Postgres advisory lock shared by every process on that
   database (see [Chat locks with Postgres](#chat-locks-with-postgres)).
@@ -653,7 +686,8 @@ uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply
   the session summary and the turn log stay, and the turn log is cleaned by its own retention
   (`MEMORY_TURN_LOG_DAYS`, `MEMORY_TURN_LOG_MAX_DAYS`). Off by default (`CHAT_TTL_DAYS=0`), and
   not reversible: run the dry run first. A chat that was used after the run listed it is skipped.
-  It also finishes any delete a crash left half done (a hidden, marked record), whatever the TTL.
+  It also finishes any delete that a crash or a failed part left half done (a hidden, marked
+  record), whatever the TTL.
 - **`--vacuum`** (with `--apply`) shrinks the file afterwards. It is off by default because VACUUM
   rewrites the whole file and blocks the API's checkpoint writes while it runs (a turn may then
   fail and be repaired on the next request), and SQLite reuses the freed pages anyway, so the file
@@ -664,12 +698,30 @@ uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply
   checkpoint schema is not the one this was written for (after a library upgrade: nothing is
   changed); 2 for bad flags.
 
+**With SQLite, `--apply` needs the API stopped.** The API holds a shared lock on
+`<checkpoints file>.maint.lock` (`fcntl.flock`, the path resolved, so a symlink or a relative path
+names the same lock) for as long as it runs. `--apply` takes it exclusively before opening
+SQLite. While the API runs, it prints "refused: the API (or another maintenance run) is using
+`<file>`; stop it first. Nothing was changed." and exits 1. Dry runs take no lock and always work.
+An API started while maintenance runs waits up to `DB_CONNECT_TIMEOUT_S`, then fails to start
+with "maintenance is running on `<file>`; start the app again once it has finished".
+
 **How to run it.** It must run on the machine that holds `checkpoints.db` and `sessions.json`.
-- A single host: cron, e.g.
-  `0 4 * * * cd /app && uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply`.
-- Railway: run it inside the API service (its shell, or a scheduled command in that service). A
-  volume attaches to one service only, so a separate cron service cannot reach these files. This
-  limit stays until the checkpoints and sessions move to Postgres.
+- A single host: stop the API, run
+  `uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply` in the app's
+  directory, then start the API again (from cron, between the commands that stop and start
+  your service).
+- Railway: run it inside the API service. A volume attaches to one service only, so a separate
+  cron service cannot reach these files. With SQLite the running API blocks `--apply`, so stop
+  the app first (for example, a one-off deploy whose start command is the maintenance command),
+  or move checkpoints to Postgres, where `--expire-chats --apply` runs next to the API.
+
+**A delete that fails partway.** Deleting a chat removes its papers, its checkpoint and (for the
+user's own delete) its long-term memory. If any of those fails, the chat stays marked and hidden
+(404 everywhere), the error is logged with the session id, and the API answers 502 "Could not
+finish deleting this chat. It is hidden now; cleanup will be retried by the next maintenance
+run." Every part can safely be retried. The next `--expire-chats --apply` finishes the delete
+(with SQLite, while the API is stopped), and only then is the record removed.
 
 **With Postgres (`DATABASE_URL` set).**
 - `--expire-chats` works the same; checkpoints are deleted with the saver's own `delete_thread`
@@ -682,9 +734,10 @@ uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply
 - `--vacuum` is a usage error (exit 2): Postgres autovacuum reclaims space.
 - Cron on a Postgres host: `... python -m backend.maintenance --expire-chats --apply`.
 
-**Why it is safe next to the running API.** The API and this command update `sessions.json`
-under the same file lock (`fcntl.flock`, so Unix only: macOS and Linux), and never hold it while
-papers or a checkpoint are being deleted. A chat being deleted is marked first, and a marked chat
+**Why it is safe.** With SQLite, `--apply` never runs next to the API (the maintenance lock
+above). The API and this command also update `sessions.json` under the same file lock
+(`fcntl.flock`, so Unix only: macOS and Linux), and never hold it while papers or a checkpoint
+are being deleted. A chat being deleted is marked first, and a marked chat
 answers 404 to every request, so its checkpoint is never written again. Both guarantees hold on
 one host. With Postgres, `--expire-chats` also takes each chat's advisory lock (a chat being
 answered by any process is skipped as busy), and it re-checks that the lock is still held
