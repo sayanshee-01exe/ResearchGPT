@@ -257,3 +257,4 @@ tests/test-results/
 .DS_Store
 tests/screenshots/
 tests/test-results/
+*.maint.lock
