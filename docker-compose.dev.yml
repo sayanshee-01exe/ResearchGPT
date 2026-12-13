@@ -1,0 +1,26 @@
+# Local Postgres for development and the opt-in Postgres tests. Not for
+# production: the password is a local-only placeholder.
+#
+#   docker compose -f docker-compose.dev.yml up -d
+#   DATABASE_URL=postgresql://papeer:papeer-local-only@127.0.0.1:54329/papeer
+#   TEST_DATABASE_URL=postgresql://papeer:papeer-local-only@127.0.0.1:54329/papeer_test
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: papeer
+      POSTGRES_PASSWORD: papeer-local-only
+      POSTGRES_DB: papeer
+    ports:
+      - "127.0.0.1:54329:5432"  # loopback only, non-default port
+    volumes:
+      - papeer-postgres:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U papeer -d papeer"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  papeer-postgres:

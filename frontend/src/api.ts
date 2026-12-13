@@ -62,9 +62,13 @@ export class RateLimitError extends Error {}
 /** A 409: this chat is still answering another request. Nothing was sent. */
 export class ThreadBusyError extends Error {}
 
+/** A 503: the server cannot reach its database right now. The message is shown as is. */
+export class ServiceUnavailableError extends Error {}
+
 async function requestError(res: Response): Promise<Error> {
   const { message, code } = await errorBody(res);
   if (res.status === 409 && code === "thread_busy") return new ThreadBusyError(message);
+  if (res.status === 503) return new ServiceUnavailableError(message);
   if (res.status !== 429) return new Error(message);
   const retry = res.headers.get("Retry-After");
   const hint = retry && !/try again/i.test(message) ? ` Try again in ${retry} s.` : "";

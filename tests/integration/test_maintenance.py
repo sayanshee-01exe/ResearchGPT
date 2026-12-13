@@ -781,3 +781,85 @@ def test_the_command_never_creates_a_missing_database(tmp_path, monkeypatch, cap
     assert maintenance.main(["--prune-checkpoints", "--expire-chats", "--apply"], now=NOW) == 0
     assert "nothing to prune" in capsys.readouterr().out
     assert not (tmp_path / "nope.db").exists()
+
+
+# ── DATABASE_URL set: Postgres (fake connection) ─────────────────────────────
+
+class FakePg:
+    """psycopg.connect stand-in: records SQL, answers the size queries."""
+
+    def __init__(self):
+        self.sql = []
+
+    def __call__(self, url, **kwargs):
+        self.kwargs = kwargs
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        self.sql.append(" ".join(sql.split()))
+        rows = {"ready": True, "rows": 7, "bytes": 900}
+        return type("Cursor", (), {"fetchone": staticmethod(lambda: rows)})()
+
+
+@pytest.fixture
+def pg_cli(tmp_path, monkeypatch):
+    from langgraph.checkpoint.postgres import PostgresSaver
+
+    sessions_path = tmp_path / "sessions.json"
+    write_sessions(sessions_path, {
+        "idle": {"user_id": "u", "last_active": ago(TTL + 2)},
+        "active": {"user_id": "u", "last_active": ago(1)},
+    })
+    deleted = []
+    monkeypatch.setattr(PostgresSaver, "delete_thread", lambda self, thread_id: deleted.append(thread_id))
+    monkeypatch.setattr(PostgresSaver, "setup", lambda self: pytest.fail("maintenance must never run setup()"))
+    monkeypatch.setenv("DATABASE_URL", "postgresql://papeer:pw@db.internal:5432/papeer")
+    monkeypatch.setenv("PAPEER_SESSIONS_FILE", str(sessions_path))
+    monkeypatch.setenv("PAPEER_CHECKPOINTS_FILE", str(tmp_path / "unused.db"))
+    monkeypatch.setenv("CHAT_TTL_DAYS", str(TTL))
+    return sessions_path, deleted, FakePg()
+
+
+def test_postgres_pruning_is_refused_and_changes_nothing(pg_cli, capsys):
+    sessions_path, deleted, pg = pg_cli
+    before = sessions_path.read_bytes()
+    assert maintenance.main(["--prune-checkpoints", "--expire-chats", "--apply"], now=NOW, pg_connect=pg) == 1
+    assert "pruning is not supported on Postgres yet; nothing was changed" in capsys.readouterr().out
+    assert pg.sql == [] and deleted == [] and sessions_path.read_bytes() == before
+
+
+def test_postgres_vacuum_is_a_usage_error(pg_cli):
+    with pytest.raises(SystemExit) as exit_info:
+        maintenance.main(["--expire-chats", "--apply", "--vacuum"], now=NOW, pg_connect=pg_cli[2])
+    assert exit_info.value.code == 2
+
+
+def test_postgres_dry_run_is_read_only(pg_cli, capsys):
+    sessions_path, deleted, pg = pg_cli
+    before = sessions_path.read_bytes()
+    assert maintenance.main(["--expire-chats"], now=NOW, pg_connect=pg) == 0
+    out = capsys.readouterr().out
+    assert "Postgres db.internal:5432/papeer" in out and "pw@" not in out
+    assert "would_expire" in out and "rows=7 bytes=900" in out
+    assert pg.sql[0] == "SET default_transaction_read_only = on"
+    assert not any(s.split()[0] in ("DELETE", "INSERT", "UPDATE", "CREATE") for s in pg.sql)
+    assert deleted == [] and sessions_path.read_bytes() == before
+
+
+def test_postgres_expiry_deletes_through_the_saver(pg_cli, monkeypatch):
+    from backend import vector_store
+
+    sessions_path, deleted, pg = pg_cli
+    vectors = FakeVectors()
+    monkeypatch.setattr(vector_store, "delete_session_vectors", vectors)
+    assert maintenance.main(["--expire-chats", "--apply"], now=NOW, pg_connect=pg) == 0
+    assert deleted == ["idle"] and vectors.calls == ["idle"]
+    assert set(sessions_store.load(sessions_path)) == {"active"}
+    assert "SET default_transaction_read_only = on" not in pg.sql
+    assert pg.kwargs["autocommit"] is True and pg.kwargs["prepare_threshold"] == 0

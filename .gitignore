@@ -244,6 +244,7 @@ embedding_cache/
 
 # app data — users.json holds emails and bcrypt password hashes
 sessions.json
+sessions.json.lock
 users.json
 
 # e2e artefacts

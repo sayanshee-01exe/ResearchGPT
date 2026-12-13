@@ -1003,9 +1003,11 @@ def after_relevancy_routing(state: RAGState) -> str:
     return "generate_answer"
 
 
-def build_graph(db_path: str = "checkpoints.db"):
-    conn = sqlite3.connect(db_path, check_same_thread=False)
-    checkpointer = SqliteSaver(conn)
+def build_graph(db_path: str = "checkpoints.db", checkpointer=None):
+    """checkpointer: a saver from backend/checkpointer.py; without one, a
+    SqliteSaver on db_path (evaluate.py and tests)."""
+    if checkpointer is None:
+        checkpointer = SqliteSaver(sqlite3.connect(db_path, check_same_thread=False))
 
     graph = StateGraph(RAGState)
     graph.add_node("router", router_node)
