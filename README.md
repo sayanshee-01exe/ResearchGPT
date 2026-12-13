@@ -180,6 +180,12 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `HISTORY_SUMMARY_MODEL` | `gpt-5.4-mini` | Model that writes the summary, called with reasoning effort `none` (another model must accept that) |
 | `HISTORY_LAST_TURN_MAX_TOKENS` | `1500` | The previous turn is sent even over budget; only an answer longer than this is shortened |
 
+### Maintenance settings (optional)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CHAT_TTL_DAYS` | `0` | `python -m backend.maintenance --expire-chats` deletes chats idle for longer than this many days. `0` expires nothing (see [Maintenance](#maintenance)) |
+
 ---
 
 ## Conversation History
@@ -463,6 +469,57 @@ If the answer had already been written and only the clean-up was lost, that answ
   thread is locked: then the turn is live.
 - The repaired turn sets `memory_debug.recovered_interrupted`. An error inside a turn ends the
   stream with an `error` event; the details go to the log (redacted), never to the user.
+
+---
+
+## Maintenance
+
+`checkpoints.db` keeps one checkpoint per graph step of every chat, so it only grows, and chats
+never expire on their own. `python -m backend.maintenance`
+([backend/maintenance.py](backend/maintenance.py)) cleans up both. It reads the same `.env` as
+the app (`PAPEER_CHECKPOINTS_FILE`, `PAPEER_SESSIONS_FILE`, `CHAT_TTL_DAYS`).
+
+```bash
+# Dry run first: lists what would be pruned or expired (ids, rows, bytes), changes nothing
+uv run python -m backend.maintenance --prune-checkpoints --expire-chats
+# Then apply
+uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply
+```
+
+- **`--prune-checkpoints`** keeps only each chat's latest checkpoint and its pending writes. The
+  chat, its messages and its state are unchanged, and an interrupted turn is still repaired on
+  the next request; only checkpoint history (time travel, unused by the app) is lost. Each chat is
+  pruned in one SQLite write transaction that deletes rows older than the latest, so a turn the
+  API is running at the same moment is never touched.
+- **`--expire-chats`** deletes every chat whose last activity (the start or end of its latest
+  turn; for older chats, their creation time) is more than `CHAT_TTL_DAYS` days ago: its uploaded
+  papers (the Qdrant collection), its checkpoint and its record. Long-term memory is kept: facts,
+  the session summary and the turn log stay, and the turn log is cleaned by its own retention
+  (`MEMORY_TURN_LOG_DAYS`, `MEMORY_TURN_LOG_MAX_DAYS`). Off by default (`CHAT_TTL_DAYS=0`), and
+  not reversible: run the dry run first. A chat that was used after the run listed it is skipped.
+  It also finishes any delete a crash left half done (a hidden, marked record), whatever the TTL.
+- **`--vacuum`** (with `--apply`) shrinks the file afterwards. It is off by default because VACUUM
+  rewrites the whole file and blocks the API's checkpoint writes while it runs (a turn may then
+  fail and be repaired on the next request), and SQLite reuses the freed pages anyway, so the file
+  stops growing without it. Use it at a quiet hour; if the database is in use it is skipped.
+- Output: a line per chat, then `pruned N threads (R rows, B bytes) · expired M · finished
+  interrupted I · skipped busy K · skipped changed C · failed F` and the file size before and
+  after. Exit code 1 if anything failed (one chat's failure does not stop the others) or if the
+  checkpoint schema is not the one this was written for (after a library upgrade: nothing is
+  changed); 2 for bad flags.
+
+**How to run it.** It must run on the machine that holds `checkpoints.db` and `sessions.json`.
+- A single host: cron, e.g.
+  `0 4 * * * cd /app && uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply`.
+- Railway: run it inside the API service (its shell, or a scheduled command in that service). A
+  volume attaches to one service only, so a separate cron service cannot reach these files. This
+  limit stays until the checkpoints and sessions move to Postgres.
+
+**Why it is safe next to the running API.** The API and this command update `sessions.json`
+under the same file lock (`fcntl.flock`, so Unix only: macOS and Linux), and never hold it while
+papers or a checkpoint are being deleted. A chat being deleted is marked first, and a marked chat
+answers 404 to every request, so its checkpoint is never written again. Both guarantees hold on
+one host; several hosts or replicas need the planned Postgres lock.
 
 ---
 
