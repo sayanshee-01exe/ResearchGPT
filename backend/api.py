@@ -2,8 +2,11 @@ import json
 import logging
 import os
 import tempfile
+import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -19,6 +22,7 @@ from pydantic import BaseModel, Field, field_validator
 from backend import guardrails, memory, sessions_store, users
 from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
 from backend.btw_handler import handle_btw
+from backend.checkpointer import DatabaseUnavailable, as_unavailable, make_checkpointer
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
 from backend.guardrails import ratelimit
 from backend.guardrails.output import StreamRedactor, describe_error, redact
@@ -44,14 +48,78 @@ from backend.recovery import recover_thread, repaired_view
 from backend.thread_lock import BUSY_BODY, ThreadBusy, holding, thread_locks
 from backend.vector_store import add_paper, count_chunks, delete_session_vectors, list_papers
 
-app = FastAPI(title="ResearchGPT API")
 logger = logging.getLogger(__name__)
+
+# On shutdown, answers still streaming get this long to finish before the
+# checkpoint database is closed under them (they then end with an error
+# event, and the next request repairs the thread).
+SHUTDOWN_GRACE_S = float(os.environ.get("SHUTDOWN_GRACE_S", "10"))
+
+_streams_lock = threading.Lock()
+_active_streams = 0
+
+
+def active_streams() -> int:
+    with _streams_lock:
+        return _active_streams
+
+
+def _stream_started() -> None:
+    global _active_streams
+    with _streams_lock:
+        _active_streams += 1
+
+
+def _stream_ended() -> None:
+    global _active_streams
+    with _streams_lock:
+        _active_streams -= 1
+
+
+async def shutdown(grace_s: float | None = None) -> None:
+    """Wait (bounded) for streaming answers, then close the checkpoint store."""
+    grace_s = SHUTDOWN_GRACE_S if grace_s is None else grace_s
+    deadline = time.monotonic() + grace_s
+    while active_streams() and time.monotonic() < deadline:
+        await anyio.sleep(0.05)
+    left = active_streams()
+    if left:
+        logger.warning("shutting down with %d answer(s) still streaming; they will be interrupted", left)
+    await anyio.to_thread.run_sync(checkpoints.close)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    await shutdown()
+
+
+app = FastAPI(title="ResearchGPT API", lifespan=lifespan)
 
 
 @app.exception_handler(ThreadBusy)
 async def thread_busy(request: Request, exc: ThreadBusy) -> JSONResponse:
     """Another request is answering (or deleting) this thread. Not queued."""
     return JSONResponse(status_code=409, content=BUSY_BODY)
+
+
+UNAVAILABLE_BODY = {
+    "code": "service_unavailable",
+    "message": "The service is temporarily unavailable. Please try again in a moment.",
+}
+
+
+@app.exception_handler(DatabaseUnavailable)
+async def database_unavailable(request: Request, exc: DatabaseUnavailable) -> JSONResponse:
+    """The checkpoint database is unreachable or has no free connection."""
+    logger.warning("checkpoint database unavailable (%s) for %s", exc.reason, request.url.path)
+    return JSONResponse(status_code=503, content=UNAVAILABLE_BODY, headers={"Retry-After": "5"})
+
+
+def _raise_if_database_down(error: Exception) -> None:
+    unavailable = as_unavailable(error)
+    if unavailable is not None:
+        raise unavailable from error
 
 
 app.add_middleware(
@@ -80,7 +148,10 @@ async def limit_upload_size(request: Request, call_next):
 
 SESSIONS_FILE = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
 _rename_llm = ChatOpenAI(model="gpt-5.4-mini")
-graph = build_graph(os.environ.get("PAPEER_CHECKPOINTS_FILE", "checkpoints.db"))
+# SQLite unless DATABASE_URL is set (backend/checkpointer.py); an unusable
+# DATABASE_URL stops startup here.
+checkpoints = make_checkpointer(sqlite_path=os.environ.get("PAPEER_CHECKPOINTS_FILE", "checkpoints.db"))
+graph = build_graph(checkpointer=checkpoints.saver)
 
 
 # ── Session metadata persistence ────────────────────────────────────────────
@@ -345,6 +416,7 @@ def _holding(
         release_all()
         raise
     body = response.body_iterator
+    _stream_started()
 
     async def released_at_end():
         try:
@@ -355,7 +427,10 @@ def _holding(
         finally:
             with anyio.CancelScope(shield=True):
                 await body.aclose()  # the graph has stopped before the lock goes
-            release_all()
+            try:
+                release_all()
+            finally:
+                _stream_ended()
 
     response.body_iterator = released_at_end()
     return response
@@ -467,7 +542,8 @@ def get_session_messages(session_id: str, user: dict = Depends(get_current_user)
     config = {"configurable": {"thread_id": session_id}}
     try:
         state = graph.get_state(config)
-    except Exception:
+    except Exception as e:
+        _raise_if_database_down(e)
         return []
     if not state or not state.values:
         return []
@@ -537,6 +613,13 @@ def chat(
         raise
     except Exception as e:
         logger.error("could not record activity for session %s: %s", session_id, describe_error(e))
+    try:
+        # Postgres: 503 now, rather than an error event once the stream has started.
+        checkpoints.check_available()
+    except DatabaseUnavailable:
+        thread_locks.release(session_id, token)
+        slot.release()
+        raise
     return _holding(
         lambda: _chat_response(session_id, session, req, user),
         releases=(

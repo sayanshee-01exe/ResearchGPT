@@ -113,6 +113,46 @@ uv run python -m backend.<module_name>
 exists, `backend/api.py` serves it directly, so a single `uvicorn backend.api:app` process handles
 both the API and the UI — see the `Dockerfile` for the exact flow.
 
+### Postgres for checkpoints (optional)
+
+Chat history (LangGraph checkpoints) lives in `checkpoints.db` (SQLite) by default. Set
+`DATABASE_URL` and it lives in Postgres instead
+([backend/checkpointer.py](backend/checkpointer.py), `PostgresSaver` over a connection pool). The
+app creates and migrates its tables at startup, and does not start at all if `DATABASE_URL` is set
+but Postgres cannot be reached (the error names host, port and database, never the password).
+Only the checkpoints move: `sessions.json`, `users.json` and `memory.db` stay files.
+
+Local Postgres (Docker, `127.0.0.1:54329`, a local-only password):
+```bash
+docker compose -f docker-compose.dev.yml up -d
+# then, in .env:
+DATABASE_URL=postgresql://papeer:papeer-local-only@127.0.0.1:54329/papeer
+```
+
+- **Start fresh.** Chats stored in `checkpoints.db` are not copied to Postgres. A chat that
+  `sessions.json` still lists but that has no checkpoint in Postgres shows an empty history and
+  accepts new messages; its uploaded papers are still there.
+- **When Postgres is down.** Before an answer starts streaming, the request gets 503
+  `{"code": "service_unavailable"}` with `Retry-After: 5` (no free pool connection, or Postgres
+  unreachable), and the app shows the message. Once an answer is streaming, a database error ends
+  it with the usual error event, and the next request repairs the thread.
+- **Shutdown.** Answers still streaming get `SHUTDOWN_GRACE_S` (10 s) to finish before the pool
+  is closed; one still running after that ends with an error and is repaired on the next
+  request. (uvicorn itself first waits for open requests, up to `--timeout-graceful-shutdown`
+  when that is set, and the platform kills the process after its own stop timeout.)
+- **Still one worker.** The per-chat lock is still in process memory, so with Postgres too, run
+  one uvicorn worker until the lock moves to Postgres (next PR).
+- Checkpoint writes go through one saver per process, which serialises them (as SQLite does), so
+  a bigger `DB_POOL_MAX` does not add checkpoint concurrency; 4 is plenty.
+
+**Railway.**
+1. Add a Postgres service to the project.
+2. On the API service, set `DATABASE_URL` to the reference variable `${{Postgres.DATABASE_URL}}`
+   (Railway's private network), and optionally `DB_POOL_MAX`.
+3. Keep the API service's volume: `sessions.json`, `users.json` and `memory.db` are still files
+   on it, so the app still runs as one service on one host, and maintenance still runs inside
+   that service.
+
 ---
 
 ## Required API Keys
@@ -185,6 +225,16 @@ QDRANT_API_KEY=your-qdrant-api-key
 | Variable | Default | Purpose |
 |---|---|---|
 | `CHAT_TTL_DAYS` | `0` | `python -m backend.maintenance --expire-chats` deletes chats idle for longer than this many days. `0` expires nothing (see [Maintenance](#maintenance)) |
+
+### Database settings (optional)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | unset | Postgres for chat checkpoints instead of `checkpoints.db` (see [Postgres for checkpoints](#postgres-for-checkpoints-optional)) |
+| `DB_POOL_MAX` | `4` | Most pooled Postgres connections per process; at least 2 (startup refuses less) |
+| `DB_POOL_TIMEOUT_S` | `5` | Wait for a free pooled connection before answering 503 |
+| `DB_CONNECT_TIMEOUT_S` | `5` | Connect timeout; startup fails after this if Postgres is unreachable |
+| `SHUTDOWN_GRACE_S` | `10` | On shutdown, how long streaming answers get to finish before the checkpoint store is closed |
 
 ---
 
@@ -453,7 +503,8 @@ text. `/btw` and uploads do not take the lock: neither writes the thread's histo
   silent (a leaked lock); the takeover logs a WARNING.
 - **Known limit:** the lock does not stop the old turn. A graph step that hangs past the TTL and
   then returns can still write to the checkpoint after another request took the thread over.
-- The lock is per process. With several workers two requests on one thread can run at once, and
+- The lock is per process, with `DATABASE_URL` set too (checkpoints in Postgres do not change
+  that yet). With several workers two requests on one thread can run at once, and
   recovery in one worker could take another worker's live turn for an interrupted one. **Run one
   worker until the lock is shared** (planned: a Postgres advisory lock behind the same interface).
 
@@ -514,6 +565,17 @@ uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply
 - Railway: run it inside the API service (its shell, or a scheduled command in that service). A
   volume attaches to one service only, so a separate cron service cannot reach these files. This
   limit stays until the checkpoints and sessions move to Postgres.
+
+**With Postgres (`DATABASE_URL` set).**
+- `--expire-chats` works the same; checkpoints are deleted with the saver's own `delete_thread`
+  (all three tables), and the dry run's database session is read-only. The command never creates
+  or migrates tables.
+- `--prune-checkpoints` is refused (exit 1, nothing changed). Postgres stores channel values in
+  `checkpoint_blobs`, shared between checkpoints, so keeping only the latest checkpoint row is not
+  a safe prune there; a blob-aware prune comes in a later PR. Postgres tables also grow more
+  slowly, since a value is stored again only when it changes.
+- `--vacuum` is a usage error (exit 2): Postgres autovacuum reclaims space.
+- Cron on a Postgres host: `... python -m backend.maintenance --expire-chats --apply`.
 
 **Why it is safe next to the running API.** The API and this command update `sessions.json`
 under the same file lock (`fcntl.flock`, so Unix only: macOS and Linux), and never hold it while
@@ -671,7 +733,18 @@ uv run pytest
 ```
 
 Tests never call OpenAI, Tavily or Qdrant: `tests/conftest.py` forces dummy credentials, and the
-memory tests use an in-memory Qdrant client, fake embeddings and a fake LLM.
+memory tests use an in-memory Qdrant client, fake embeddings and a fake LLM. They never open a
+Postgres connection either: `DATABASE_URL` is pinned empty, and psycopg's connect refuses in any
+test not marked `postgres`.
+
+**Postgres tests** (opt-in, marked `postgres`) need a local test database:
+```bash
+docker compose -f docker-compose.dev.yml up -d     # also creates papeer_test
+TEST_DATABASE_URL=postgresql://papeer:papeer-local-only@127.0.0.1:54329/papeer_test \
+  uv run pytest -m postgres
+```
+The run stops before connecting unless the host is local (`localhost`, `127.0.0.1`, `::1` or a
+socket) and the database name ends in `_test`. Each test creates its own schema and drops it.
 
 `tests/redteam/cases.json` lists attack and benign cases (direct injection, poisoned PDF chunks,
 memory poisoning, prompt leaks, secret exfiltration, tag breakouts in web results and titles).

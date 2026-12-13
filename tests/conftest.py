@@ -23,7 +23,7 @@ os.environ["PAPEER_MEMORY_DB"] = os.path.join(tempfile.mkdtemp(prefix="papeer-te
 # the documented defaults. Being set, they also stop load_dotenv() in the
 # backend from bringing back a developer's .env values, so every run sees one
 # config.
-_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_", "RATE_", "HISTORY_", "THREAD_LOCK_", "CHAT_")
+_PINNED_PREFIXES = ("MEMORY_", "GUARD_", "UPLOAD_", "RATE_", "HISTORY_", "THREAD_LOCK_", "CHAT_", "DB_", "SHUTDOWN_")
 for _name in [name for name in os.environ if name.startswith(_PINNED_PREFIXES)]:
     del os.environ[_name]
 os.environ.update({
@@ -56,7 +56,37 @@ os.environ.update({
     "HISTORY_LAST_TURN_MAX_TOKENS": "1500",
     "THREAD_LOCK_TTL_S": "300",
     "CHAT_TTL_DAYS": "0",
+    "DB_POOL_MAX": "4",
+    "DB_POOL_TIMEOUT_S": "5",
+    "DB_CONNECT_TIMEOUT_S": "5",
+    "SHUTDOWN_GRACE_S": "10",
+    # Set (empty), not removed: load_dotenv() never overrides a set variable,
+    # so a developer's .env cannot switch the suite to Postgres.
+    "DATABASE_URL": "",
 })
+
+# The default suite must never open a Postgres connection. pytest-socket
+# cannot stop one (libpq opens its sockets in C), so psycopg's connect, which
+# psycopg.connect and the pool both use, refuses unless the test is marked
+# `postgres` (those need TEST_DATABASE_URL; see the pg_url fixture).
+import psycopg  # noqa: E402
+
+_real_connect = psycopg.Connection.connect.__func__
+_postgres_allowed = False
+
+
+class PostgresNotAllowed(RuntimeError):
+    pass
+
+
+def _guarded_connect(cls, *args, **kwargs):
+    if not _postgres_allowed:
+        raise PostgresNotAllowed("the default suite must not open a Postgres connection")
+    return _real_connect(cls, *args, **kwargs)
+
+
+psycopg.Connection.connect = classmethod(_guarded_connect)
+psycopg.connect = psycopg.Connection.connect
 
 import pytest  # noqa: E402
 from langchain_core.embeddings import DeterministicFakeEmbedding  # noqa: E402
@@ -89,6 +119,63 @@ def _fresh_rate_limits():
 @pytest.fixture(autouse=True)
 def _block_network():
     socket_allow_hosts(ALLOWED_HOSTS, allow_unix_socket=True)
+
+
+@pytest.fixture(autouse=True)
+def _postgres_guard(request):
+    global _postgres_allowed
+    _postgres_allowed = request.node.get_closest_marker("postgres") is not None
+    yield
+    _postgres_allowed = False
+
+
+# ── Opt-in Postgres tests (pytest -m postgres) ───────────────────────────────
+
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def approved_test_database(url: str) -> str:
+    """TEST_DATABASE_URL must point at a local database whose name ends in
+    _test; anything else stops the run before a connection is made."""
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        info = conninfo_to_dict(url)
+    except Exception:
+        raise ValueError("TEST_DATABASE_URL is not a valid connection string") from None
+    host = info.get("host", "localhost")
+    hosts = host.split(",")
+    if not all(h in LOCAL_HOSTS or h.startswith("/") for h in hosts):
+        raise ValueError(f"TEST_DATABASE_URL host {host!r} is not local (localhost, 127.0.0.1, ::1 or a socket)")
+    if not info.get("dbname", "").endswith("_test"):
+        raise ValueError("TEST_DATABASE_URL database name must end in _test")
+    return url
+
+
+@pytest.fixture
+def pg_url(request):
+    """A connection string into a fresh schema of the approved test database,
+    dropped afterwards: every table the test creates lives in that schema."""
+    import uuid
+
+    from psycopg.conninfo import make_conninfo
+
+    assert request.node.get_closest_marker("postgres"), "pg_url is for @pytest.mark.postgres tests"
+    raw = os.environ.get("TEST_DATABASE_URL", "").strip()
+    if not raw:
+        pytest.skip("TEST_DATABASE_URL is not set")
+    try:
+        approved_test_database(raw)
+    except ValueError as e:
+        pytest.exit(f"refusing to run Postgres tests: {e}", returncode=4)
+    schema = f"pgtest_{uuid.uuid4().hex[:12]}"
+    with psycopg.connect(raw, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    try:
+        yield make_conninfo(raw, options=f"-c search_path={schema}")
+    finally:
+        with psycopg.connect(raw, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
 
 
 @pytest.fixture(autouse=True)

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   RateLimitError,
+  ServiceUnavailableError,
   ThreadBusyError,
   createSession,
   deleteSession,
@@ -230,7 +231,7 @@ export default function AppShell() {
         ...m,
         content:
           m.content ||
-          (e instanceof RateLimitError
+          (e instanceof RateLimitError || e instanceof ServiceUnavailableError
             ? (e as Error).message
             : `Something went wrong: ${(e as Error).message}`),
         pending: false,

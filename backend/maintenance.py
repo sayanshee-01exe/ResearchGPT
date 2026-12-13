@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from backend import sessions_store
+from backend.checkpointer import database_url, describe_target
 from backend.guardrails.output import describe_error
 from backend.thread_lock import ThreadLock, thread_locks
 
@@ -193,6 +194,7 @@ def expire_chats(
     delete_vectors: Callable[[str], bool] | None = None,
     delete_checkpoint: Callable[[str], None] | None = None,
     forget_memory_for: Callable[[str, str], None] | None = None,
+    size_of: Callable[[str], tuple[int, int]] | None = None,
 ) -> list[Result]:
     """First, deletes a crash left half done ("expiring": memory kept;
     "deleting", the user's own delete: memory forgotten too), whatever the
@@ -205,6 +207,9 @@ def expire_chats(
     if delete_checkpoint is None:
         def delete_checkpoint(thread_id: str) -> None:
             delete_thread(conn, thread_id)
+    if size_of is None:
+        def size_of(thread_id: str) -> tuple[int, int]:
+            return checkpoint_size(conn, thread_id)
 
     sessions = sessions_store.load(sessions_path)
     results = []
@@ -213,7 +218,7 @@ def expire_chats(
         mark = record.get("status")
         if mark not in sessions_store.MARKS:
             continue
-        size = checkpoint_size(conn, sid)
+        size = size_of(sid)
         if not apply:
             results.append(Result("finish", sid, "would_finish", *size, detail=mark))
             continue
@@ -235,7 +240,7 @@ def expire_chats(
         if last is None or last > cutoff:
             continue
         idle = f"idle {(now - last).days} d, last active {last.isoformat(timespec='seconds')}"
-        size = checkpoint_size(conn, sid)
+        size = size_of(sid)
         if not apply:
             results.append(Result("expire", sid, "would_expire", *size, detail=idle))
             continue
@@ -246,6 +251,52 @@ def expire_chats(
                 delete_vectors=delete_vectors, delete_checkpoint=delete_checkpoint,
             ), size))
     return results
+
+
+# ── Postgres (DATABASE_URL) ──────────────────────────────────────────────────
+# Expiry only. Pruning is not implemented for Postgres: channel values live in
+# checkpoint_blobs, shared between checkpoints, so "keep the latest row" is not
+# safe there (see README).
+
+PG_PRUNE_REFUSED = "pruning is not supported on Postgres yet; nothing was changed (use --expire-chats)"
+
+_PG_SIZE = """
+SELECT
+  (SELECT count(*) FROM checkpoints WHERE thread_id = %(t)s)
+  + (SELECT count(*) FROM checkpoint_blobs WHERE thread_id = %(t)s)
+  + (SELECT count(*) FROM checkpoint_writes WHERE thread_id = %(t)s) AS rows,
+  (SELECT coalesce(sum(octet_length(checkpoint::text) + octet_length(metadata::text)), 0)
+     FROM checkpoints WHERE thread_id = %(t)s)
+  + (SELECT coalesce(sum(octet_length(blob)), 0) FROM checkpoint_blobs WHERE thread_id = %(t)s)
+  + (SELECT coalesce(sum(octet_length(blob)), 0) FROM checkpoint_writes WHERE thread_id = %(t)s) AS bytes
+"""
+
+
+def pg_checkpoint_size(conn, thread_id: str) -> tuple[int, int]:
+    """(rows, bytes) a thread has in the three PostgresSaver tables; 0 before
+    the app has ever created them."""
+    if not conn.execute("SELECT to_regclass('checkpoints') IS NOT NULL AS ready").fetchone()["ready"]:
+        return 0, 0
+    row = conn.execute(_PG_SIZE, {"t": thread_id}).fetchone()
+    return int(row["rows"]), int(row["bytes"])
+
+
+def expire_on_postgres(url: str, sessions_path: Path, *, ttl_days: float, now: datetime, apply: bool,
+                       connect: Callable[..., object], **kwargs) -> list[Result]:
+    """expire_chats with checkpoints deleted by PostgresSaver.delete_thread.
+    Never runs setup(): this command does not create or migrate tables. A dry
+    run's session is read-only, so it cannot write even by mistake."""
+    from langgraph.checkpoint.postgres import PostgresSaver
+    from psycopg.rows import dict_row
+
+    with connect(url, autocommit=True, prepare_threshold=0, row_factory=dict_row) as conn:
+        if not apply:
+            conn.execute("SET default_transaction_read_only = on")
+        saver = PostgresSaver(conn)
+        return expire_chats(
+            sessions_path, ttl_days=ttl_days, now=now, apply=apply,
+            size_of=lambda sid: pg_checkpoint_size(conn, sid), delete_checkpoint=saver.delete_thread, **kwargs,
+        )
 
 
 # ── Command ──────────────────────────────────────────────────────────────────
@@ -284,7 +335,14 @@ def summary(results: list[Result]) -> str:
     )
 
 
-def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
+def _report(results: list[Result]) -> None:
+    for r in results:
+        print(f"{r.action:<7} {r.status:<21} {r.thread_id}  rows={r.rows} bytes={r.bytes}"
+              + (f"  {r.detail}" if r.detail else ""))
+
+
+def main(argv: list[str] | None = None, *, now: datetime | None = None,
+         pg_connect: Callable[..., object] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m backend.maintenance",
         description="Prune checkpoint history and expire idle chats. A dry run unless --apply.",
@@ -298,11 +356,29 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
         parser.error("choose --prune-checkpoints and/or --expire-chats")
     if args.vacuum and not args.apply:
         parser.error("--vacuum needs --apply")
+    url = database_url()
+    if url and args.vacuum:
+        parser.error("--vacuum is for SQLite only; Postgres autovacuum reclaims space")
 
     checkpoints_path = Path(os.environ.get("PAPEER_CHECKPOINTS_FILE", "checkpoints.db"))
     sessions_path = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
     ttl_days = float(os.environ.get("CHAT_TTL_DAYS", "0"))
     mode = "APPLY" if args.apply else "DRY RUN (nothing is changed; add --apply)"
+    if url:
+        if args.prune_checkpoints:
+            logger.error("refusing to run: %s", PG_PRUNE_REFUSED)
+            print(f"refusing to run: {PG_PRUNE_REFUSED}")
+            return 1
+        import psycopg
+
+        print(f"{mode}: Postgres {describe_target(url)}, {sessions_path}, CHAT_TTL_DAYS={ttl_days:g}")
+        results = expire_on_postgres(
+            url, sessions_path, ttl_days=ttl_days, now=now or datetime.now(timezone.utc),
+            apply=args.apply, connect=pg_connect or psycopg.connect,
+        )
+        _report(results)
+        print(summary(results))
+        return 1 if any(r.status == "failed" for r in results) else 0
     print(f"{mode}: {checkpoints_path}, {sessions_path}, CHAT_TTL_DAYS={ttl_days:g}")
 
     size_before = _file_bytes(checkpoints_path)
@@ -326,9 +402,7 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
                 sessions_path, ttl_days=ttl_days, now=now or datetime.now(timezone.utc),
                 apply=args.apply, conn=conn,
             )
-        for r in results:
-            print(f"{r.action:<7} {r.status:<21} {r.thread_id}  rows={r.rows} bytes={r.bytes}"
-                  + (f"  {r.detail}" if r.detail else ""))
+        _report(results)
         if args.vacuum and conn is not None:
             if any(r.status in ("pruned", "expired", "finished_interrupted") for r in results):
                 print(f"vacuum: {vacuum(conn)}")
