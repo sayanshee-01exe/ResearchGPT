@@ -6,7 +6,6 @@ from contextlib import contextmanager
 
 import psycopg
 import pytest
-from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from psycopg_pool import PoolTimeout
 
@@ -44,7 +43,7 @@ def env(tmp_path, monkeypatch):
     pool = Pool()
     monkeypatch.setattr(api, "checkpoints", Checkpoints(graph.checkpointer, "postgres", "test", pool=pool))
     # The graph itself is not under test: a healthy database answers with a stub stream.
-    monkeypatch.setattr(api, "_chat_response", lambda *a: StreamingResponse(iter(['data: {"type": "done"}\n\n'])))
+    monkeypatch.setattr(api, "_chat_events", lambda *a: iter(['data: {"type": "done"}\n\n']))
 
     client = TestClient(api.app)
     token = client.post("/api/auth/signup", json={

@@ -27,7 +27,7 @@ from backend import maintenance, memory, rag_graph, sessions_store
 from backend.memory import store as memory_store
 from backend.models import RelevancyDecision, RouterDecision
 from backend.recovery import INTERRUPTED_TEXT
-from backend.thread_lock import thread_locks
+from backend.thread_lock import InProcessThreadLock, thread_locks
 
 NOW = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
 TTL = 30
@@ -335,13 +335,10 @@ def test_a_chat_whose_last_active_changed_is_skipped(chats):
     db_path, sessions_path, make = chats
     make({"idle": {"user_id": "u", "last_active": ago(TTL + 1)}})
 
-    class TouchedMeanwhile:
+    class TouchedMeanwhile(InProcessThreadLock):
         def acquire(self, sid):
             sessions_store.touch(sessions_path, sid, NOW.isoformat())
-            return thread_locks.acquire(sid)
-
-        def release(self, sid, token):
-            thread_locks.release(sid, token)
+            return super().acquire(sid)
 
     vectors = FakeVectors()
     results = expire(db_path, sessions_path, delete_vectors=vectors, locks=TouchedMeanwhile())
@@ -786,14 +783,24 @@ def test_the_command_never_creates_a_missing_database(tmp_path, monkeypatch, cap
 # ── DATABASE_URL set: Postgres (fake connection) ─────────────────────────────
 
 class FakePg:
-    """psycopg.connect stand-in: records SQL, answers the size queries."""
+    """psycopg.connect stand-in: records SQL, answers the size queries (and
+    the Postgres chat lock's: its self-check and advisory lock calls)."""
 
     def __init__(self):
         self.sql = []
+        self.kwargs_seen = []
 
     def __call__(self, url, **kwargs):
-        self.kwargs = kwargs
+        self.kwargs_seen.append(kwargs)
         return self
+
+    def close(self):
+        pass
+
+    @property
+    def data_sql(self):
+        """The SQL of the expiry itself, without the chat lock's."""
+        return [s for s in self.sql if "advisory" not in s and "pg_backend_pid" not in s]
 
     def __enter__(self):
         return self
@@ -823,6 +830,9 @@ def pg_cli(tmp_path, monkeypatch):
     monkeypatch.setenv("PAPEER_SESSIONS_FILE", str(sessions_path))
     monkeypatch.setenv("PAPEER_CHECKPOINTS_FILE", str(tmp_path / "unused.db"))
     monkeypatch.setenv("CHAT_TTL_DAYS", str(TTL))
+    # main() configures the chat lock itself (Postgres here, over the fake);
+    # conftest installs a fresh in-process lock again after the test.
+    thread_locks.install(None)
     return sessions_path, deleted, FakePg()
 
 
@@ -831,7 +841,7 @@ def test_postgres_pruning_is_refused_and_changes_nothing(pg_cli, capsys):
     before = sessions_path.read_bytes()
     assert maintenance.main(["--prune-checkpoints", "--expire-chats", "--apply"], now=NOW, pg_connect=pg) == 1
     assert "pruning is not supported on Postgres yet; nothing was changed" in capsys.readouterr().out
-    assert pg.sql == [] and deleted == [] and sessions_path.read_bytes() == before
+    assert pg.data_sql == [] and deleted == [] and sessions_path.read_bytes() == before
 
 
 def test_postgres_vacuum_is_a_usage_error(pg_cli):
@@ -847,8 +857,9 @@ def test_postgres_dry_run_is_read_only(pg_cli, capsys):
     out = capsys.readouterr().out
     assert "Postgres db.internal:5432/papeer" in out and "pw@" not in out
     assert "would_expire" in out and "rows=7 bytes=900" in out
-    assert pg.sql[0] == "SET default_transaction_read_only = on"
-    assert not any(s.split()[0] in ("DELETE", "INSERT", "UPDATE", "CREATE") for s in pg.sql)
+    assert pg.data_sql[0] == "SET default_transaction_read_only = on"
+    assert not any(s.split()[0] in ("DELETE", "INSERT", "UPDATE", "CREATE") for s in pg.data_sql)
+    assert not any("pg_try_advisory_lock" in s for s in pg.sql)  # a dry run takes no chat lock
     assert deleted == [] and sessions_path.read_bytes() == before
 
 
@@ -862,4 +873,6 @@ def test_postgres_expiry_deletes_through_the_saver(pg_cli, monkeypatch):
     assert deleted == ["idle"] and vectors.calls == ["idle"]
     assert set(sessions_store.load(sessions_path)) == {"active"}
     assert "SET default_transaction_read_only = on" not in pg.sql
-    assert pg.kwargs["autocommit"] is True and pg.kwargs["prepare_threshold"] == 0
+    assert any(k.get("autocommit") is True and k.get("prepare_threshold") == 0 for k in pg.kwargs_seen)
+    # The chat was deleted under the shared Postgres chat lock, then unlocked.
+    assert any("pg_try_advisory_lock" in s for s in pg.sql) and any("pg_advisory_unlock" in s for s in pg.sql)

@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from backend.checkpointer import LockLost
 from backend.guardrails.output import describe_error
 
 logger = logging.getLogger(__name__)
@@ -133,6 +134,7 @@ def delete_chat(
     forget_memory: Callable[[], None] | None = None,
     expect_last_active: Any = _ANY,
     resume: bool = False,
+    still_held: Callable[[], bool] | None = None,
 ) -> dict:
     """Delete a chat in three steps; the sessions lock is never held while
     data is deleted.
@@ -145,7 +147,15 @@ def delete_chat(
        is, the mark is cleared (not on resume: that one is retried later) and
        the error is raised.
     3. Locked: remove the record.
+
+    still_held: whether the caller still owns the chat's thread lock, checked
+    before every data step; once it is lost, LockLost is raised and the
+    record stays marked, so the next maintenance run finishes the delete.
     """
+    def check_held() -> None:
+        if still_held is not None and not still_held():
+            raise LockLost(f"lost the lock on chat {session_id} while deleting it")
+
     def mark_record(sessions: dict) -> str | None:
         record = sessions.get(session_id)
         if record is None:
@@ -159,12 +169,16 @@ def delete_chat(
         record["status"] = mark
         return None
 
+    check_held()
     skipped = update(path, mark_record)
     if skipped:
         return {"outcome": skipped}
 
+    check_held()
     try:
         vectors_deleted = delete_vectors(session_id)
+    except LockLost:
+        raise
     except Exception:
         if not resume:
             def unmark(sessions: dict) -> None:
@@ -178,6 +192,7 @@ def delete_chat(
     # Orphaned checkpoint rows are harmless (the id is a UUID, never reused),
     # so a failure here must not keep the chat.
     checkpoints_deleted = True
+    check_held()
     try:
         delete_checkpoint(session_id)
     except Exception as e:
@@ -188,6 +203,7 @@ def delete_chat(
     # can be deleted one by one.
     memory_deleted = forget_memory is not None
     if forget_memory is not None:
+        check_held()
         try:
             forget_memory()
         except Exception as e:
@@ -199,6 +215,7 @@ def delete_chat(
         if record is not None and record.get("status") == mark:
             del sessions[session_id]
 
+    check_held()
     update(path, remove)
     return {
         "outcome": "deleted",

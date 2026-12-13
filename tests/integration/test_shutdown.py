@@ -17,6 +17,7 @@ from backend import memory, rag_graph
 from backend.checkpointer import Checkpoints
 from backend.models import RelevancyDecision, RouterDecision
 from backend.recovery import INTERRUPTED_TEXT
+from backend.thread_lock import InProcessThreadLock, thread_locks
 
 
 class Agent:
@@ -69,6 +70,8 @@ def env(tmp_path, monkeypatch):
 
     def start_app():
         """A fresh graph and checkpoint store on the same file: a (re)started app."""
+        api._draining.clear()
+        thread_locks.install(InProcessThreadLock())
         graph = rag_graph.build_graph(db_path=db_path)
         monkeypatch.setattr(api, "graph", graph)
         monkeypatch.setattr(api, "checkpoints", Checkpoints(graph.checkpointer, "sqlite", db_path, conn=graph.checkpointer.conn))
@@ -127,12 +130,18 @@ def test_shutdown_with_an_active_stream_is_bounded_and_the_turn_is_repaired(env)
         assert env.api.active_streams() == 1
 
         started = time.monotonic()
-        anyio.run(env.api.shutdown, 0.3)  # neither hangs nor raises
-        assert 0.3 <= time.monotonic() - started < 3
+        anyio.run(env.api.shutdown, 0.3, 0.3)  # neither hangs nor raises
+        assert 0.6 <= time.monotonic() - started < 3
+        # Asked to stop, the turn said so at once, while its step still runs.
+        worker.join(10)
+        assert out["events"][-1] == {"type": "error", "code": "shutting_down",
+                                     "message": "The server is restarting. Please ask again in a moment."}
     finally:
         env.model.gate.set()  # the model returns; its checkpoint write fails on the closed store
         worker.join(10)
-    assert out["events"][-1] == {"type": "error", "message": "Something went wrong while answering. Please ask again."}
+    deadline = time.monotonic() + 10
+    while env.api.active_streams() and time.monotonic() < deadline:
+        time.sleep(0.05)
     assert env.api.active_streams() == 0
 
     env.start_app()  # restart
@@ -141,3 +150,131 @@ def test_shutdown_with_an_active_stream_is_bounded_and_the_turn_is_repaired(env)
     shown = env.shown()
     assert shown[::2] == ["which options are compared?", "what is Beta?", "what is Alpha?"]
     assert shown[3] == INTERRUPTED_TEXT
+
+
+# ── C2b: order, wedged turns, writes in flight, the lease ────────────────────
+
+import logging  # noqa: E402
+
+from backend.checkpointer import guard_writes  # noqa: E402
+
+
+def record_shutdown(env, monkeypatch):
+    """The order of shutdown's closing steps."""
+    order = []
+    lock = thread_locks.impl
+    for name in ("close_writes", "close"):
+        real = getattr(lock, name)
+        monkeypatch.setattr(lock, name, lambda real=real, name=name: (order.append(f"locks.{name}"), real())[1])
+    store = env.api.checkpoints
+    real_close = store.close
+    monkeypatch.setattr(store, "close", lambda *a: (order.append("store.close"), real_close(*a))[1])
+    return order
+
+
+def wait_until(predicate, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+def test_shutdown_closes_the_write_guard_then_the_store_then_the_locks(env, monkeypatch):
+    assert env.chat("which options are compared?")[-1]["type"] == "done"
+    order = record_shutdown(env, monkeypatch)
+    anyio.run(env.api.shutdown, 1.0, 1.0)
+    assert order == ["locks.close_writes", "store.close", "locks.close"]
+
+
+def test_a_wedged_turn_keeps_its_lock_past_shutdown_and_nothing_is_written_after_it_goes(env, monkeypatch, caplog):
+    graph = env.start_app()
+    guard_writes(graph.checkpointer, thread_locks)
+    writes, releases = [], []
+    lock = thread_locks.impl
+    real_put = graph.checkpointer.put
+
+    def put(config, *a, **k):
+        result = real_put(config, *a, **k)
+        writes.append(time.monotonic())
+        return result
+
+    monkeypatch.setattr(graph.checkpointer, "put", put)
+    real_release = lock.release
+    monkeypatch.setattr(lock, "release", lambda sid, token: (releases.append(time.monotonic()), real_release(sid, token))[1])
+    order = record_shutdown(env, monkeypatch)
+
+    env.model.gate = threading.Event()
+    out = {}
+    worker = threading.Thread(target=lambda: out.setdefault("events", env.chat("what is Beta?")))
+    worker.start()
+    try:
+        assert env.model.entered.wait(10)
+        sid = next(iter(lock._holders))
+        with caplog.at_level(logging.ERROR, logger="backend.api"):
+            started = time.monotonic()
+            anyio.run(env.api.shutdown, 0.2, 0.2)
+            assert time.monotonic() - started < 8
+        assert order == ["locks.close_writes", "store.close"]  # the lock connections are left open
+        assert "its chat locks stay held until the process exits" in caplog.text
+        assert lock.is_busy(sid)
+        worker.join(10)
+        assert out["events"][-1]["code"] == "shutting_down"
+    finally:
+        env.model.gate.set()
+        worker.join(10)
+    wait_until(lambda: not lock.is_busy(sid))  # once the turn has really stopped
+    assert releases and all(w < releases[0] for w in writes)
+
+
+def test_shutdown_with_a_checkpoint_write_in_flight_keeps_the_locks(env, monkeypatch, caplog):
+    graph = env.start_app()
+    inside, leave = threading.Event(), threading.Event()
+    real_put = graph.checkpointer.put
+    calls = {"n": 0}
+
+    def slow_put(config, *a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:  # a write of the turn below, authorised and in flight
+            inside.set()
+            assert leave.wait(10)
+        return real_put(config, *a, **k)
+
+    graph.checkpointer.put = slow_put
+    guard_writes(graph.checkpointer, thread_locks)
+    monkeypatch.setattr(env.api, "CLOSE_LOCK_WAIT_S", 0.3)
+    order = record_shutdown(env, monkeypatch)
+    out = {}
+    worker = threading.Thread(target=lambda: out.setdefault("events", env.chat("what is Beta?")))
+    worker.start()
+    try:
+        assert inside.wait(10)
+        lock = thread_locks.impl
+        assert lock.writes_in_flight() >= 1
+        with caplog.at_level(logging.ERROR, logger="backend.api"):
+            started = time.monotonic()
+            anyio.run(env.api.shutdown, 0.2, 0.2)
+            assert time.monotonic() - started < 8  # bounded although the write is stuck
+        assert "locks.close" not in order and "stay held" in caplog.text
+        sid = next(iter(lock._holders))
+        assert lock.is_busy(sid)
+    finally:
+        leave.set()  # the admitted write completes (or fails on the closed store)
+        worker.join(10)
+    wait_until(lambda: thread_locks.impl.writes_in_flight() == 0)
+
+
+def test_the_lease_never_reaches_responses_or_logs(env, monkeypatch, caplog):
+    graph = env.start_app()
+    guard_writes(graph.checkpointer, thread_locks)
+    lock = thread_locks.impl
+    tokens = []
+    real_acquire = lock.acquire
+    monkeypatch.setattr(lock, "acquire", lambda sid: (lambda t: (tokens.append(t), t)[1])(real_acquire(sid)))
+    with caplog.at_level(logging.DEBUG):
+        events = env.chat("which options are compared?")
+        shown = env.shown()
+    assert events[-1]["type"] == "done" and tokens
+    assert shown
+    for token in tokens:
+        assert token not in json.dumps(events) and token not in json.dumps(shown)
+        assert token not in caplog.text
