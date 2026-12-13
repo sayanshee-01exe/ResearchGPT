@@ -199,7 +199,7 @@ def seed_fact(user_id, text, category):
     with store.transaction() as conn:
         store.insert_fact(
             conn, fact_id=str(uuid.uuid4()), user_id=user_id, fact=text, category=category,
-            evidence_quote=text, source_session_id="s-seed", confidence=0.9,
+            evidence_quote=text, source_session_id="s-seed", confidence=0.9, verification_status="verified",
         )
 
 

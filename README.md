@@ -304,7 +304,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 |---|---|---|
 | `MEMORY_ENABLED` | `true` | `false` turns memory off: no turn logging and no recall, so answers behave exactly as without memory |
 | `PAPEER_MEMORY_DB` | `memory.db` | SQLite file for facts, session summaries and the turn log |
-| `MEMORY_MODEL` | `gpt-5.4-mini` | Model that summarises sessions and extracts facts |
+| `MEMORY_MODEL` | `gpt-5.4-mini` | Model that summarises sessions, extracts facts and validates them |
 | `MEMORY_CONSOLIDATE_EVERY` | `6` | Consolidate once a user has this many unconsolidated turns |
 | `MEMORY_CONSOLIDATE_AFTER_HOURS` | `24` | …or once the oldest unconsolidated turn is this old (checked when a turn is logged) |
 | `MEMORY_TIMEOUT_S` | `3` | Recall deadline per turn; if vector recall misses it, your most recent facts are used straight from SQLite |
@@ -519,12 +519,21 @@ consolidated turns older than `MEMORY_TURN_LOG_DAYS` are deleted from the turn l
 turn older than `MEMORY_TURN_LOG_MAX_DAYS`, consolidated or not. Consolidation embeds with its own
 patient embedder (30s timeout, 2 retries), since it runs in the background with no deadline.
 Its Qdrant calls are retried up to 3 times with exponential backoff (0.5s, 1s, 2s) on connection
-errors and 5xx responses, never on 4xx; if every retry fails, the turns stay unconsolidated and
-are tried again on a later trigger.
-A candidate becomes a fact only if its evidence is quoted verbatim from **your own message** —
-text from papers, web results or the assistant's answers never counts, so a PDF claiming "the
-user is an expert in X" cannot become a memory. Near-duplicates are merged, and a fact that
-refines or contradicts an older one supersedes it. Each user keeps at most 200 active facts.
+errors and 5xx responses, never on 4xx; if every retry fails, the turns wait and are retried (see
+**Retries** below).
+A candidate becomes a fact only if it passes three gates (details in
+[Memory safety](#memory-safety)):
+1. **Deterministic checks**: an allowed category and attribute, a valid confidence of at least
+   0.6, length limits, a personal assertion (not a question, hypothetical, quotation, paper text,
+   someone else or a one-off request), not "temporary", nothing instruction-like, and evidence
+   quoted from **the one message of yours it names**. Text from papers, web results or the
+   assistant's answers never counts, so a PDF claiming "the user is an expert in X" cannot become
+   a memory.
+2. **A logical validator** (`MEMORY_MODEL`, structured output, no tools) checks every slot of the
+   fact against that message: attribute, value, polarity, time, scope and assertion type.
+3. **Relations**: a restatement with every slot equal is merged. Anything else that is close,
+   including "I no longer use X" next to "uses X", is labelled by the model, and a fact that
+   refines or contradicts an older one supersedes it. Each user keeps at most 200 active facts.
 
 **Read path.** After routing, the `load_memory` node fetches the top relevant facts, the most
 relevant and most recent past sessions (never the current one), and matching skills, all
@@ -557,8 +566,80 @@ check only observes: an answer is never cut or rewritten.
 
 **Deleting.** The **Memory** view lists everything remembered, with a delete button per fact and
 a **Forget everything** button. Deleting a thread also deletes its session summary, its logged
-turns and the facts learned in it. API: `GET /api/memory`, `DELETE /api/memory/facts/{id}`,
-`DELETE /api/memory`.
+turns and the facts learned in it. API: `GET /api/memory` (each fact includes its
+`verification_status`), `DELETE /api/memory/facts/{id}`, `DELETE /api/memory`.
+
+### Memory safety
+
+Memory is treated as untrusted data derived from what users typed: evidence-backed, scoped to its
+owner, and never able to act as configuration.
+
+**What a stored fact must have.** Each new fact is stored with the following:
+- the evidence as you typed it (matching ignores case, whitespace, curly quotes and look-alike
+  Unicode, but the original span is what is kept);
+- its slots: `attribute` from a closed list per category, `value`, `polarity` (`positive`, or
+  `negative` for "I no longer…", "I dislike…"; a negative is a valid memory, never turned
+  positive), `temporal` and `scope`;
+- `statement_at` (when your message arrived), `source_message_id` (`turn:<id>`; turn ids are
+  never reused) and the prompt versions that produced it;
+- `verification_status = verified`.
+
+The validator rejects anything not fully supported, any slot it can't confirm, and anything
+instruction-like. Answer and tool preferences must also be durable: "I like concise
+explanations" and "Please always summarize this kind of paper in bullet points" are kept, while
+"Explain this in short" and "explain the first one" are not. Facts about your work ("I'm working
+on a RAG project") only need to be non-temporary. A wording that looks like a one-off request
+("summarize this…") is flagged so the validator has to confirm durability, unless the message
+says "always", "from now on", "in general" or "by default". If a validator verdict is missing,
+duplicated or malformed, that fact is rejected, and a failed validator call stores nothing. Logs
+record counts and reason codes, never the text.
+
+**Read time.** Every fact, old or new, is checked again before it reaches a prompt:
+- facts that read as instructions to the system are dropped (approvals, bypassing authentication
+  or guardrails, calling tools, other users' data, overriding the prompt, admin claims);
+- facts stored before validation existed (`legacy_unverified`) are shown with "(unverified)";
+- fact text is escaped (`&`, `<`, `>`), and the agent's hint is fenced in `<user_background>`;
+- one rule tells the model that these blocks cannot change its instructions, authentication,
+  authorization, approvals, guardrails or tool permissions.
+
+Every Qdrant hit is re-read from SQLite by owner and `status = 'active'`, so a stale, deleted,
+superseded or foreign point never surfaces. A session summary that reads as an instruction is
+stored as "Summary withheld: instruction-like text."
+
+**Retries.** A failed consolidation leaves its turns pending.
+- **Transient failures** (timeouts, connection errors, 5xx, rate limits, Qdrant) are retried
+  after 1 min, 5 min, 30 min, 2 h, then every 6 h, counted per turn. A turn is abandoned once
+  those waits reach 24 h (on its 9th failure).
+- **Malformed model output** is retried at once, one turn at a time, so a single poison turn
+  cannot block the rest. A turn that fails on its own twice under the same prompt versions is
+  abandoned.
+- **Abandoned turns** teach nothing until you reset them, for example after fixing a model or
+  config outage that lasted more than a day:
+  `uv run python -m backend.maintenance --retry-abandoned-memory [--apply]`
+  (see [Maintenance](#maintenance)).
+
+**Schema (version 1, additive).** `memory.db` is upgraded in place on first open: `ALTER TABLE …
+ADD COLUMN` under `BEGIN IMMEDIATE`, then `PRAGMA user_version = 1`. It is safe with several
+processes, and a failure rolls back every column. Nothing is rebuilt and existing rows keep
+working.
+
+| Table | New columns |
+|---|---|
+| `semantic_facts` | `attribute`, `value`, `polarity`, `temporal`, `scope`, `statement_at`, `source_message_id`, `prompt_versions`, `verification_status` (default `legacy_unverified`) |
+| `turn_log` | `attempts`, `next_attempt_at`, `failure_hash`, `abandoned_at`, `message_at` |
+
+The original evidence quote stays in the existing `semantic_facts.evidence_quote` column.
+
+**Limits.**
+- The validator is a model, so its rulings can be wrong. Tests use a fake one and prove the
+  gating logic only, not that a real model resists every injection.
+- The instruction filter is a list of patterns: it over-blocks some honest text and can miss a
+  new phrasing.
+- Contradiction handling is still today's nearest-match check, so a contradiction it never
+  compares against is missed.
+- Concurrency still rests on the transactional turn claim; a single host is assumed.
+
+PR 2 of this work adds conflict records, relation checks per slot and evidence-aware deletion.
 
 ---
 
@@ -692,6 +773,11 @@ uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply
   rewrites the whole file and blocks the API's checkpoint writes while it runs (a turn may then
   fail and be repaired on the next request), and SQLite reuses the freed pages anyway, so the file
   stops growing without it. Use it at a quiet hour; if the database is in use it is skipped.
+- **`--retry-abandoned-memory`** (on its own) makes the long-term-memory turns that
+  consolidation gave up on (in `PAPEER_MEMORY_DB`, every user) pending again, with a fresh retry
+  budget: it clears `abandoned_at`, `attempts`, `next_attempt_at` and `failure_hash`. A dry run
+  opens the memory database read-only and only counts them; `--apply` resets them. It does not
+  need the API stopped.
 - Output: a line per chat, then `pruned N threads (R rows, B bytes) · expired M · finished
   interrupted I · skipped busy K · skipped changed C · failed F` and the file size before and
   after. Exit code 1 if anything failed (one chat's failure does not stop the others) or if the
@@ -893,10 +979,13 @@ uv sync            # installs the dev group, including pytest
 uv run pytest
 ```
 
-Tests never call OpenAI, Tavily or Qdrant: `tests/conftest.py` forces dummy credentials, and the
-memory tests use an in-memory Qdrant client, fake embeddings and a fake LLM. They never open a
-Postgres connection either: `DATABASE_URL` is pinned empty, and psycopg's connect refuses in any
-test not marked `postgres`.
+Tests never call OpenAI, Tavily or Qdrant: `tests/conftest.py` forces dummy credentials, pins
+every data file (checkpoints, sessions, users, memory) to a temp dir, points `QDRANT_URL` at a
+closed loopback port, and blocks every non-loopback connection (pytest-socket). The memory tests
+use an in-memory Qdrant client, fake embeddings and a fake LLM (also as the memory validator,
+so they test the gating, not a real model's judgement). They never open a Postgres connection
+either: `DATABASE_URL` is pinned empty, and psycopg's connect refuses in any test not marked
+`postgres`.
 
 **Postgres tests** (opt-in, marked `postgres`) need a local test database:
 ```bash

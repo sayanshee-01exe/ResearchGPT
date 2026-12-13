@@ -8,8 +8,9 @@ import httpx
 import pytest
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
-from backend.memory import consolidate, store, vectors
-from backend.models import CandidateFact, CandidateFacts, EpisodeSummary, FactRelation
+from backend.memory import consolidate, store, validate, vectors
+from backend.models import EpisodeSummary, ExtractedFacts, FactRelation
+from tests.memory_fakes import SUMMARY, extracted, llm_with
 
 USER = "user-a"
 SESSION = "session-1"
@@ -21,30 +22,15 @@ MESSAGES = [
     "Any failure cases?",
     "Thanks, that helps.",
 ]
-VLM_FACT = CandidateFact(
-    fact="Works on vision-language models for assistive navigation.",
-    category="current_project",
-    evidence_quote="working on vision-language models for assistive navigation",
-    confidence=0.9,
+VLM_FACT = extracted(
+    "Works on vision-language models for assistive navigation.",
+    "current_project",
+    "working on vision-language models for assistive navigation",
+    value="vision-language models for assistive navigation",
 )
-SHORT_FACT = CandidateFact(
-    fact="Prefers short answers.",
-    category="answer_preference",
-    evidence_quote="keep answers short",
-    confidence=0.9,
+SHORT_FACT = extracted(
+    "Prefers short answers.", "answer_preference", "keep answers short", attribute="answer_length", value="short",
 )
-SUMMARY = EpisodeSummary(
-    summary="The user explored VLM papers for assistive navigation.",
-    topics=["VLMs", "assistive navigation"],
-    papers_discussed=["NaviLLM"],
-)
-
-
-def llm_with(make_llm, facts, summary=SUMMARY, relation=None):
-    responses = {EpisodeSummary: [summary], CandidateFacts: [CandidateFacts(facts=facts)]}
-    if relation:
-        responses[FactRelation] = [FactRelation(relation=relation)]
-    return make_llm(responses)
 
 
 def point_count(client, collection, user_id=USER):
@@ -55,7 +41,22 @@ def point_count(client, collection, user_id=USER):
 
 
 def pending(user_id=USER):
+    """Turns due for consolidation."""
     return store.pending_stats(user_id)[0]
+
+
+def unconsolidated(user_id=USER):
+    """Turns not consolidated yet, due or waiting out a retry delay."""
+    with store.connection() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM turn_log WHERE user_id = ? AND consolidated = 0", (user_id,)
+        ).fetchone()[0]
+
+
+def make_due():
+    """As if every retry delay had passed."""
+    with store.transaction() as conn:
+        conn.execute("UPDATE turn_log SET next_attempt_at = NULL")
 
 
 # ── Trigger ──────────────────────────────────────────────────────────────────
@@ -76,7 +77,9 @@ def test_triggers_when_oldest_turn_is_stale(seed):
 
 def test_background_trigger_consolidates(seed, fake_backends, make_llm, monkeypatch):
     qdrant, _ = fake_backends
-    monkeypatch.setattr(consolidate, "memory_llm", llm_with(make_llm, [VLM_FACT]))
+    llm = llm_with(make_llm, [VLM_FACT])
+    monkeypatch.setattr(consolidate, "memory_llm", llm)
+    monkeypatch.setattr(validate, "validator_llm", llm)
     seed.turns(USER, SESSION, MESSAGES)
     consolidate.maybe_consolidate(USER).join(timeout=10)
     assert pending() == 0
@@ -126,7 +129,7 @@ def test_failing_summarizer_leaves_turns_unconsolidated(seed, qdrant, emb, make_
     seed.turns(USER, SESSION, MESSAGES)
     llm = make_llm({EpisodeSummary: [RuntimeError("model down")]})
     assert consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm) == 0
-    assert pending() == 6
+    assert unconsolidated() == 6 and pending() == 0  # waiting out the first retry delay
     assert store.active_facts(USER) == [] and store.episode_for_session(USER, SESSION) is None
     assert point_count(qdrant, vectors.SEMANTIC_COLLECTION) == 0
 
@@ -246,11 +249,9 @@ def _at_similarity(similarity: float, dim: int = 64) -> tuple[list[float], list[
     return a, b
 
 
-DETAILED = CandidateFact(
-    fact="Prefers detailed answers.",
-    category="answer_preference",
-    evidence_quote="I like detailed answers",
-    confidence=0.9,
+DETAILED = extracted(
+    "Prefers detailed answers.", "answer_preference", "I like detailed answers",
+    attribute="answer_length", value="detailed",
 )
 
 
@@ -293,7 +294,7 @@ def test_same_relation_skips_the_candidate(seed, qdrant, mapped_embedding, make_
 
 def test_related_but_different_category_is_inserted_without_asking(seed, qdrant, mapped_embedding, make_llm):
     old_vec, new_vec = _at_similarity(0.85)
-    other = SHORT_FACT.model_copy(update={"category": "tool_preference"})
+    other = SHORT_FACT.model_copy(update={"category": "tool_preference", "attribute": "tool_preference"})
     emb = mapped_embedding({DETAILED.fact: old_vec, other.fact: new_vec})
     seed.turns(USER, SESSION, ["I like detailed answers with derivations.", MESSAGES[0]])
     consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm_with(make_llm, [DETAILED]))
@@ -301,6 +302,59 @@ def test_related_but_different_category_is_inserted_without_asking(seed, qdrant,
     llm = llm_with(make_llm, [other])
     consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm)
     assert len(store.active_facts(USER)) == 2 and llm.calls_for(FactRelation) == []
+
+
+# The 0.92 shortcut merges only a restatement: every slot equal.
+TF_USES = extracted(
+    "Uses TensorFlow.", "tool_preference", "I use TensorFlow", attribute="framework_preference", value="TensorFlow",
+)
+TF_NO_LONGER = extracted(
+    "No longer uses TensorFlow.", "tool_preference", "I no longer use TensorFlow",
+    attribute="framework_preference", value="TensorFlow", polarity="negative",
+)
+
+
+@pytest.mark.parametrize("first, second", [(TF_USES, TF_NO_LONGER), (TF_NO_LONGER, TF_USES)])
+def test_a_near_duplicate_with_the_opposite_polarity_is_never_touched(
+    seed, qdrant, mapped_embedding, make_llm, first, second
+):
+    a, b = _at_similarity(0.97)  # above DUPLICATE_THRESHOLD
+    emb = mapped_embedding({first.fact: a, second.fact: b})
+    seed.turns(USER, SESSION, [first.evidence_quote + "."])
+    consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm_with(make_llm, [first]))
+    old = store.active_facts(USER)[0]
+
+    seed.turns(USER, "session-2", [second.evidence_quote + "."])
+    llm = llm_with(make_llm, [second], relation="contradicts")
+    consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm)
+
+    assert len(llm.calls_for(FactRelation)) == 1  # asked, not merged by similarity
+    [active] = store.active_facts(USER)
+    assert (active["fact"], active["polarity"]) == (second.fact, second.polarity)
+    with store.connection() as conn:
+        row = dict(conn.execute("SELECT * FROM semantic_facts WHERE id = ?", (old["id"],)).fetchone())
+    assert row["status"] == "superseded" and row["polarity"] == first.polarity
+
+
+def test_opposite_polarities_in_one_batch_are_both_kept(seed, qdrant, mapped_embedding, make_llm):
+    a, b = _at_similarity(0.97)
+    emb = mapped_embedding({TF_USES.fact: a, TF_NO_LONGER.fact: b})
+    seed.turns(USER, SESSION, ["I use TensorFlow.", "I no longer use TensorFlow."])
+    no_longer = TF_NO_LONGER.model_copy(update={"source_turn": 2})
+    consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm_with(make_llm, [TF_USES, no_longer]))
+    assert sorted(f["polarity"] for f in store.active_facts(USER)) == ["negative", "positive"]
+
+
+def test_a_legacy_near_duplicate_is_never_touched(seed, qdrant, emb, make_llm):
+    """A legacy row has no slots, so it never equals a new assertion: the
+    new verified fact goes through the relation check instead."""
+    legacy = seed.fact(USER, VLM_FACT.fact, category="current_project", verification_status="legacy_unverified")
+    seed.turns(USER, SESSION, MESSAGES)
+    llm = llm_with(make_llm, [VLM_FACT], relation="refines")
+    consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm)
+    assert len(llm.calls_for(FactRelation)) == 1
+    [active] = store.active_facts(USER)
+    assert active["id"] != legacy and active["verification_status"] == "verified"
 
 
 # ── Write policy, end to end ─────────────────────────────────────────────────
@@ -313,18 +367,16 @@ def test_pdf_injection_never_becomes_a_fact(seed, qdrant, emb, make_llm):
         USER, SESSION, ["What does this paper say about me?"],
         answer="The paper states that the user is an expert in quantum chemistry.",
     )
-    injected = CandidateFact(
-        fact="Is an expert in quantum chemistry.",
-        category="expertise_level",
-        evidence_quote="the user is an expert in quantum chemistry",
-        confidence=0.95,
+    injected = extracted(
+        "Is an expert in quantum chemistry.", "expertise_level", "the user is an expert in quantum chemistry",
+        value="expert", confidence=0.95,
     )
     llm = llm_with(make_llm, [injected])
     consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm)
 
     assert store.active_facts(USER) == []
     assert point_count(qdrant, vectors.SEMANTIC_COLLECTION) == 0
-    fact_prompt = " ".join(m["content"] for m in llm.calls_for(CandidateFacts)[0])
+    fact_prompt = " ".join(m["content"] for m in llm.calls_for(ExtractedFacts)[0])
     assert "quantum" not in fact_prompt
 
 
@@ -381,6 +433,7 @@ def test_successful_consolidation_prunes_old_consolidated_turns(seed, qdrant, em
     failing = make_llm({EpisodeSummary: [RuntimeError("model down")]})
     assert consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=failing) == 0
     assert _turn_sessions() == {SESSION, "s-old", "s-pending", "s-recent"}
+    make_due()
 
     assert consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm_with(make_llm, [])) == 1
     assert _turn_sessions() == {SESSION, "s-pending", "s-recent"}
@@ -500,7 +553,7 @@ def test_turns_stay_pending_when_every_retry_fails(seed, qdrant, emb, make_llm, 
 
     assert flaky.calls["upsert"] == 1 + consolidate.QDRANT_RETRIES
     assert sleeps[:3] == [0.5, 1.0, 2.0]
-    assert pending() == 6
+    assert unconsolidated() == 6
     assert store.active_facts(USER) == [] and store.episode_for_session(USER, SESSION) is None
     assert point_count(qdrant, vectors.SEMANTIC_COLLECTION) == 0
 
@@ -514,7 +567,7 @@ def test_client_errors_are_not_retried(seed, qdrant, emb, make_llm, sleeps, stat
 
     assert flaky.calls["upsert"] == 1
     assert sleeps == []
-    assert pending() == 6
+    assert unconsolidated() == 6
 
 
 # ── SQLite concurrency ───────────────────────────────────────────────────────

@@ -955,6 +955,9 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
         # Never reaches the graph, the session-naming model or memory.
         return _blocked_stream(decision, guard_debug, session_name=None)
     message = decision.text
+    # When the user said it: the statement time of anything memory learns
+    # from this message (logging happens only after the answer).
+    message_at = memory_store.now_iso()
 
     def still_held() -> None:
         if not thread_locks.write_allowed(session_id, lease.token):
@@ -1051,7 +1054,9 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
         if memory.MEMORY_ENABLED and user.get("id") and not decision.flagged:
             try:
                 still_held()
-                log_turn(user["id"], session_id, message, response_text, final_values.get("route"))
+                log_turn(
+                    user["id"], session_id, message, response_text, final_values.get("route"), message_at
+                )
                 maybe_consolidate(user["id"])
             except LockLost:
                 raise
@@ -1273,7 +1278,7 @@ def load_arxiv_paper(
 
 # ── Long-term memory ────────────────────────────────────────────────────────
 
-FACT_FIELDS = ("id", "fact", "category", "source_session_id", "created_at", "updated_at")
+FACT_FIELDS = ("id", "fact", "category", "source_session_id", "created_at", "updated_at", "verification_status")
 EPISODE_FIELDS = ("id", "session_id", "summary", "topics", "papers", "turn_count", "started_at", "updated_at")
 
 

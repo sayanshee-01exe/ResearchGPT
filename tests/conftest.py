@@ -19,10 +19,13 @@ from pathlib import Path
 TEST_DATA_DIR = tempfile.mkdtemp(prefix="papeer-test-data-")
 os.environ["PAPEER_CHECKPOINTS_FILE"] = os.path.join(TEST_DATA_DIR, "checkpoints.db")
 os.environ["PAPEER_SESSIONS_FILE"] = os.path.join(TEST_DATA_DIR, "sessions.json")
+os.environ["PAPEER_USERS_FILE"] = os.path.join(TEST_DATA_DIR, "users.json")
 
 os.environ["JWT_SECRET"] = "test-secret-" + "x" * 40
 os.environ["OPENAI_API_KEY"] = "sk-test-dummy-key"
-os.environ["QDRANT_URL"] = "http://127.0.0.1:6333"
+# A closed loopback port (discard): even a developer's local Qdrant on 6333
+# is out of reach. Memory tests use an in-memory client instead.
+os.environ["QDRANT_URL"] = "http://127.0.0.1:9"
 os.environ["QDRANT_API_KEY"] = "test-qdrant-key"
 os.environ["TAVILY_API_KEY"] = "tvly-test-dummy"
 # Default memory DB outside the repo. Each test still gets its own (see the
@@ -305,7 +308,10 @@ class Seeder:
         self.client = client
         self.embeddings = embeddings
 
-    def fact(self, user_id, text, category="research_interest", session_id="s-seed") -> str:
+    def fact(
+        self, user_id, text, category="research_interest", session_id="s-seed",
+        verification_status="verified", **slots,
+    ) -> str:
         import uuid
 
         from backend.memory import store, vectors
@@ -315,6 +321,7 @@ class Seeder:
             store.insert_fact(
                 conn, fact_id=fact_id, user_id=user_id, fact=text, category=category,
                 evidence_quote=text, source_session_id=session_id, confidence=0.9,
+                verification_status=verification_status, **slots,
             )
         vectors.upsert_fact(fact_id, user_id, category, self.embeddings.embed_query(text), self.client)
         return fact_id
@@ -338,10 +345,10 @@ class Seeder:
         )
         return episode_id
 
-    def turns(self, user_id, session_id, messages, answer="Here is an answer.") -> list[int]:
+    def turns(self, user_id, session_id, messages, answer="Here is an answer.", message_at=None) -> list[int]:
         from backend.memory.consolidate import log_turn
 
-        return [log_turn(user_id, session_id, m, answer, "retrieve") for m in messages]
+        return [log_turn(user_id, session_id, m, answer, "retrieve", message_at) for m in messages]
 
 
 @pytest.fixture

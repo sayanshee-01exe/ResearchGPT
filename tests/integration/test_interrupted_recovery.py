@@ -84,7 +84,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(rag_graph, "recall", lambda *a, **k: ("", {}, ""))
     monkeypatch.setattr(memory, "MEMORY_ENABLED", True)
     logged = []
-    monkeypatch.setattr(api, "log_turn", lambda user_id, sid, message, answer, route: logged.append(message))
+    monkeypatch.setattr(api, "log_turn", lambda user_id, sid, message, answer, route, message_at=None: logged.append(message))
     monkeypatch.setattr(api, "maybe_consolidate", lambda user_id: None)
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
     monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
