@@ -353,6 +353,17 @@ def delete_fact(user_id: str, fact_id: str) -> bool:
         return cur.rowcount > 0
 
 
+def session_fact_ids(user_id: str, session_id: str) -> list[str]:
+    """Ids of the facts learned in a session (read only)."""
+    with connection() as conn:
+        return [
+            r[0] for r in conn.execute(
+                "SELECT id FROM semantic_facts WHERE user_id = ? AND source_session_id = ?",
+                (user_id, session_id),
+            )
+        ]
+
+
 def delete_session_memory(user_id: str, session_id: str) -> dict[str, list[str]]:
     with transaction() as conn:
         fact_ids = [

@@ -136,13 +136,16 @@ def test_a_terminated_lock_connection_is_flagged_lost_and_frees_the_lock(make_lo
     a, b = make_lock(), make_lock()
     sid = str(uuid.uuid4())
     token = a.acquire(sid)
-    assert a.begin(a.execution(sid, token)) and a.renew(sid, token)
+    execution = a.execution(sid, token)
+    assert a.begin(execution) and a.renew(sid, token)
     with caplog.at_level(logging.WARNING, logger="backend.thread_lock"):
         terminate(pg_url, holder_pid(pg_url, sid))
         wait_for(lambda: not a.renew(sid, token), timeout=10)
     assert f"thread lock on {sid} lost" in caplog.text
     assert b.acquire(sid)  # Postgres freed it with the session
     assert not a.write_allowed(sid, token)  # and the old token never owns it again
+    assert a.release(sid, token) is False  # its turn still runs: only its finisher releases it
+    a.end(execution)
     assert a.release(sid, token)
 
 
@@ -188,8 +191,10 @@ def test_repeated_start_and_close_leaks_no_connections_or_threads(pg_url):
         lock.start_monitor()
         sid = str(uuid.uuid4())
         token = lock.acquire(sid)
-        lock.begin(lock.execution(sid, token))
+        execution = lock.execution(sid, token)
+        lock.begin(execution)
         assert lock.is_busy(sid)
+        lock.end(execution)  # close refuses while a turn runs
         lock.close_writes()
         assert store.close()
         assert lock.close()

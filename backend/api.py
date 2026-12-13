@@ -1,3 +1,4 @@
+import functools
 import json
 import logging
 import os
@@ -6,7 +7,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -75,9 +76,8 @@ logger = logging.getLogger(__name__)
 # thread). See shutdown() for the full order.
 SHUTDOWN_GRACE_S = env_number("SHUTDOWN_GRACE_S", "10", minimum=0, maximum=3600)
 SHUTDOWN_CANCEL_WAIT_S = env_number("SHUTDOWN_CANCEL_WAIT_S", "5", minimum=0, maximum=600)
-THREAD_JOIN_WAIT_S = 2.0
 
-# Set at shutdown: chat, /btw and delete answer 503 from then on.
+# Set at shutdown: chat, /btw, delete and ingestion answer 503 from then on.
 _draining = threading.Event()
 
 _streams_lock = threading.Lock()
@@ -105,31 +105,43 @@ _finishers_lock = threading.Lock()
 _finishers: set[threading.Thread] = set()
 
 
-async def _wait_until(done: Callable[[], bool], timeout_s: float) -> bool:
-    deadline = time.monotonic() + timeout_s
+async def _wait_until(done: Callable[[], bool], until: float, clock: Callable[[], float] = time.monotonic) -> bool:
+    """Poll done() until it is true or clock() reaches `until`."""
     while not done():
-        if time.monotonic() >= deadline:
+        if clock() >= until:
             return False
         await anyio.sleep(0.05)
     return True
 
 
-async def shutdown(grace_s: float | None = None, cancel_wait_s: float | None = None) -> None:
+async def shutdown(grace_s: float | None = None, cancel_wait_s: float | None = None,
+                   clock: Callable[[], float] = time.monotonic) -> None:
     """Bounded, and never frees a chat lock while its turn might still write.
 
-    (a) Draining: chat, /btw and delete answer 503; no new lock acquisitions.
-        (Under uvicorn this runs after it has closed its listeners and waited
-        --timeout-graceful-shutdown; see the Dockerfile.)
-    (b) Wait up to SHUTDOWN_GRACE_S for turns still running.
-    (c) Ask the rest to stop; wait up to SHUTDOWN_CANCEL_WAIT_S for them.
+    One deadline, computed here once: start + grace + cancel wait +
+    CLOSE_LOCK_WAIT_S. Every step waits only for the time left until its
+    phase's end or that deadline; none starts a fresh full timeout, so the
+    whole shutdown takes at most SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S +
+    CLOSE_LOCK_WAIT_S, however many locks are held or stuck.
+
+    (a) Draining: chat, /btw, delete and ingestion answer 503; no new lock
+        acquisitions. (Under uvicorn this runs after it has closed its
+        listeners and waited --timeout-graceful-shutdown; see the Dockerfile.)
+    (b) Until start + grace: wait for turns still running.
+    (c) Ask the rest to stop; wait until the cancel phase ends.
     (d) The write guard's closed flag first, then the checkpoint store (its
-        saver lock taken with a timeout), then the lock connections. If a
-        checkpoint write or a turn may still be running, the lock connections
-        are kept open (ERROR) and closed by the process exiting.
+        saver lock taken with the time left), then the lock connections.
+        locks.close() itself refuses while any execution is still active:
+        the lock connections are then kept open (ERROR) and closed by the
+        process exiting.
     (e) The lock's threads and the turns' finishers are stopped/joined.
     """
     grace_s = SHUTDOWN_GRACE_S if grace_s is None else grace_s
     cancel_wait_s = SHUTDOWN_CANCEL_WAIT_S if cancel_wait_s is None else cancel_wait_s
+    start = clock()
+    grace_end = start + grace_s
+    cancel_end = grace_end + cancel_wait_s
+    deadline = cancel_end + CLOSE_LOCK_WAIT_S
     _draining.set()
     locks = thread_locks.impl if thread_locks.configured else None
     if locks is not None:
@@ -138,38 +150,33 @@ async def shutdown(grace_s: float | None = None, cancel_wait_s: float | None = N
     def quiet() -> bool:
         return active_streams() == 0 and (locks is None or locks.acquisitions_in_progress() == 0)
 
-    if not await _wait_until(quiet, grace_s):
+    if not await _wait_until(quiet, grace_end, clock):
         logger.warning("shutting down with %d answer(s) still running; asking them to stop", active_streams())
     executions = [e for e in locks.executions() if not e.done.is_set()] if locks is not None else []
     for execution in executions:
         execution.cancel.set()
     stopped = await _wait_until(
-        lambda: all(e.done.is_set() for e in executions) and quiet(), cancel_wait_s)
+        lambda: all(e.done.is_set() for e in executions) and quiet(), cancel_end, clock)
 
-    clean = True
+    clean = stopped and all(e.done.is_set() for e in executions)
     if locks is not None:
         locks.close_writes()
-        if not await _wait_until(lambda: locks.writes_in_flight() == 0, CLOSE_LOCK_WAIT_S):
+        if not await _wait_until(lambda: locks.writes_in_flight() == 0, deadline, clock):
             clean = False
-    if not await anyio.to_thread.run_sync(checkpoints.close, CLOSE_LOCK_WAIT_S):
-        clean = False
-    if not stopped or any(not e.done.is_set() for e in executions):
+    if not await anyio.to_thread.run_sync(functools.partial(checkpoints.close, deadline=deadline)):
         clean = False
     if locks is not None:
-        if clean:
-            if not await anyio.to_thread.run_sync(locks.close):
-                logger.error("shutdown: some chat lock connections did not close; the process exit closes them")
-        else:
+        closed = clean and await anyio.to_thread.run_sync(functools.partial(locks.close, deadline=deadline))
+        if not closed:
             logger.error(
-                "shutdown: a turn or checkpoint write may still be running; its chat locks stay held "
-                "until the process exits"
+                "shutdown: a turn or checkpoint write may still be running, or a lock connection did not "
+                "close in time; its chat locks stay held until the process exits"
             )
-            await anyio.to_thread.run_sync(locks.stop_threads)
+            await anyio.to_thread.run_sync(functools.partial(locks.stop_threads, deadline=deadline))
     with _finishers_lock:
         finishers = list(_finishers)
-    deadline = time.monotonic() + THREAD_JOIN_WAIT_S
     for thread in finishers:
-        await anyio.to_thread.run_sync(thread.join, max(0.0, deadline - time.monotonic()))
+        await anyio.to_thread.run_sync(thread.join, max(0.0, deadline - clock()))
 
 
 @asynccontextmanager
@@ -402,7 +409,19 @@ class LoginRequest(BaseModel):
 
 @app.get("/api/health")
 def health():
+    """Liveness: the process answers. Never touches the database, so an
+    outage never makes the platform restart a healthy process."""
     return {"status": "ok"}
+
+
+@app.get("/api/ready")
+def ready():
+    """Readiness: 503 while draining, or while the checkpoint store cannot
+    answer a real query (SQLite opened read-only; Postgres through the pool)."""
+    if _draining.is_set():
+        return JSONResponse(status_code=503, content=DRAINING_BODY, headers={"Retry-After": "5"})
+    checkpoints.check_ready()  # DatabaseUnavailable: 503 with Retry-After
+    return {"status": "ready"}
 
 
 # ── Auth ─────────────────────────────────────────────────────────────────────
@@ -773,13 +792,17 @@ def delete_session(session_id: str, user: dict = Depends(get_current_user)):
         return _delete_session(session_id, user, token)
 
 
+DELETE_INCOMPLETE = (
+    "Could not finish deleting this chat. It is hidden now; cleanup will be retried by the next maintenance run."
+)
+
+
 def _delete_session(session_id: str, user: dict, token: str) -> dict:
-    """The papers first: if Qdrant refuses, the session is kept so the user
-    can retry (deleting the record first would orphan the collection). Then
-    the checkpoint (chat history, keyed by thread id) and the session's
-    episode, turn log and facts. The record is marked "deleting" meanwhile
-    (sessions_store.delete_chat), so the chat is gone to every other request,
-    and a crash midway is finished by the maintenance command."""
+    """The papers, the checkpoint (chat history, keyed by thread id) and the
+    session's episode, turn log and facts. The record is marked "deleting"
+    first (sessions_store.delete_chat), so the chat is gone to every other
+    request; if any part cannot be deleted the mark stays and the record is
+    kept, hidden, until the maintenance command finishes the delete."""
     try:
         result = sessions_store.delete_chat(
             session_id,
@@ -793,10 +816,10 @@ def _delete_session(session_id: str, user: dict, token: str) -> dict:
     except LockLost:
         raise  # 503; the record stays marked and maintenance finishes it
     except Exception as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Could not delete this thread's paper embeddings, so nothing was removed: {e}",
-        )
+        logger.error("deleting session %s failed: %s", session_id, describe_error(e))
+        raise HTTPException(status_code=502, detail="Could not delete this chat. Please try again.")
+    if result["outcome"] == "failed":
+        raise HTTPException(status_code=502, detail=DELETE_INCOMPLETE)
     if result["outcome"] != "deleted":
         raise HTTPException(status_code=404, detail="Session not found")
     return {
@@ -814,10 +837,11 @@ def get_session_messages(session_id: str, user: dict = Depends(get_current_user)
     try:
         state = graph.get_state(config)
     except Exception as e:
-        _raise_if_database_down(e)
-        return []
+        _raise_if_database_down(e)  # 503 with Retry-After
+        logger.error("reading the messages of session %s failed: %s", session_id, describe_error(e))
+        raise HTTPException(status_code=500, detail="Could not load this chat's messages. Please try again.")
     if not state or not state.values:
-        return []
+        return []  # no checkpoint yet: a chat with no messages
     messages = state.values.get("messages", [])
     if not thread_locks.is_busy(session_id):
         # A turn that never finished shows the note it will get on the next
@@ -1109,12 +1133,38 @@ def _btw_response(req: BtwRequest, user: dict) -> StreamingResponse:
 
 # ── Documents ────────────────────────────────────────────────────────────────
 
-def _ingest(docs: list, session_id: str, name: str) -> list[str]:
+@contextmanager
+def _ingesting(session_id: str, user: dict) -> Iterator[Callable[[], None]]:
+    """Loading documents holds the chat's lock, like a chat turn or a delete:
+    a busy chat answers 409 at once, and two loads on one chat never overlap,
+    so the chunk budget is checked and used by one load at a time. Ownership
+    is checked again under the lock, and the yielded guard() runs before
+    every persistent write (the Qdrant collection is created by the first
+    add_paper): a chat deleted or marked meanwhile is never recreated, and a
+    lost lock stops the load. It takes no chat slot and no chat rate window
+    (those are chat_rate_limit's); uploads count in the ingest window only.
+    The sessions.json lock is never held here: records are read lock-free."""
+    _refuse_while_draining()
+    _require_owned_session(session_id, user)
+    with holding(thread_locks, session_id) as token:
+        _require_owned_session(session_id, user)
+
+        def guard() -> None:
+            if not thread_locks.write_allowed(session_id, token):
+                raise LockLost(f"lost the lock on chat {session_id} while loading documents")
+            _require_owned_session(session_id, user)
+
+        yield guard
+
+
+def _ingest(docs: list, session_id: str, name: str, guard: Callable[[], None]) -> list[str]:
     """Index a loaded document, within the session's chunk budget. Chunks
     that look like instructions to an AI are marked suspicious and reported,
-    never dropped."""
+    never dropped. Runs under the chat's lock (_ingesting)."""
+    guard()
     check_chunk_budget(count_chunks(session_id), len(docs))
     warnings = scan_chunks(docs, name)
+    guard()
     add_paper(docs, session_id)
     return warnings
 
@@ -1141,7 +1191,11 @@ def upload_files(
 ):
     # A plain def, so FastAPI runs it in its threadpool: parsing, embedding
     # and Qdrant writes block, and on the event loop they froze every user.
-    _require_owned_session(session_id, user)
+    with _ingesting(session_id, user) as guard:
+        return _upload_files(session_id, files, guard)
+
+
+def _upload_files(session_id: str, files: list[UploadFile], guard: Callable[[], None]) -> list[dict]:
     results = []
     for index, f in enumerate(files):
         tmp_path = None
@@ -1159,10 +1213,12 @@ def upload_files(
             docs = load_document(tmp_path)
             for doc in docs:
                 doc.metadata["title"] = title
-            warnings = _ingest(docs, session_id, f.filename)
+            warnings = _ingest(docs, session_id, f.filename, guard)
             results.append({"name": f.filename, "status": "ok", "warnings": warnings})
         except UploadRejected as e:
             results.append(_rejected(f.filename, e))
+        except (LockLost, HTTPException):
+            raise  # the chat is gone or its lock is lost: nothing more is written
         except Exception as e:
             results.append({"name": f.filename, "status": "error", "error": str(e)})
         finally:
@@ -1178,18 +1234,20 @@ def load_urls(
     user: dict = Depends(get_current_user),
     _rate: None = Depends(ingest_rate_limit),
 ):
-    _require_owned_session(session_id, user)
-    results = []
-    for url in req.urls:
-        try:
-            docs = load_webpage(url)
-            warnings = _ingest(docs, session_id, url)
-            results.append({"name": url, "status": "ok", "warnings": warnings})
-        except UploadRejected as e:
-            results.append(_rejected(url, e))
-        except Exception as e:
-            results.append({"name": url, "status": "error", "error": str(e)})
-    return results
+    with _ingesting(session_id, user) as guard:
+        results = []
+        for url in req.urls:
+            try:
+                docs = load_webpage(url)
+                warnings = _ingest(docs, session_id, url, guard)
+                results.append({"name": url, "status": "ok", "warnings": warnings})
+            except UploadRejected as e:
+                results.append(_rejected(url, e))
+            except (LockLost, HTTPException):
+                raise
+            except Exception as e:
+                results.append({"name": url, "status": "error", "error": str(e)})
+        return results
 
 
 @app.post("/api/sessions/{session_id}/documents/arxiv")
@@ -1199,16 +1257,18 @@ def load_arxiv_paper(
     user: dict = Depends(get_current_user),
     _rate: None = Depends(ingest_rate_limit),
 ):
-    _require_owned_session(session_id, user)
-    try:
-        docs = load_arxiv(req.query.strip())
-        loaded_title = docs[0].metadata.get("title") if docs else req.query.strip()
-        warnings = _ingest(docs, session_id, loaded_title)
-        return {"name": loaded_title, "status": "ok", "warnings": warnings}
-    except UploadRejected as e:
-        raise HTTPException(status_code=e.code, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    with _ingesting(session_id, user) as guard:
+        try:
+            docs = load_arxiv(req.query.strip())
+            loaded_title = docs[0].metadata.get("title") if docs else req.query.strip()
+            warnings = _ingest(docs, session_id, loaded_title, guard)
+            return {"name": loaded_title, "status": "ok", "warnings": warnings}
+        except UploadRejected as e:
+            raise HTTPException(status_code=e.code, detail=str(e))
+        except (LockLost, HTTPException):
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
 
 # ── Long-term memory ────────────────────────────────────────────────────────

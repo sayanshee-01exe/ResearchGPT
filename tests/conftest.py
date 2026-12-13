@@ -11,6 +11,15 @@ import os
 import tempfile
 from pathlib import Path
 
+# First of all: the app's data files, in a temp dir. backend.api opens its
+# checkpoint store (and takes the SQLite maintenance lock next to it) at
+# import, so without this the suite would open the developer's real
+# checkpoints.db. Plain assignments, never setdefault: a value from the shell
+# must not win either.
+TEST_DATA_DIR = tempfile.mkdtemp(prefix="papeer-test-data-")
+os.environ["PAPEER_CHECKPOINTS_FILE"] = os.path.join(TEST_DATA_DIR, "checkpoints.db")
+os.environ["PAPEER_SESSIONS_FILE"] = os.path.join(TEST_DATA_DIR, "sessions.json")
+
 os.environ["JWT_SECRET"] = "test-secret-" + "x" * 40
 os.environ["OPENAI_API_KEY"] = "sk-test-dummy-key"
 os.environ["QDRANT_URL"] = "http://127.0.0.1:6333"

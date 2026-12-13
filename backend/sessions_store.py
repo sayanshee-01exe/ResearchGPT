@@ -141,12 +141,15 @@ def delete_chat(
 
     1. Locked: mark the record. Skipped ("gone") if it is missing or already
        marked, or ("changed") if its last_active is not expect_last_active.
-       resume=True finishes a record a crash left with this same mark.
-    2. Unlocked: the papers (Qdrant), then the checkpoint, then memory if
-       forget_memory is given. If the papers cannot be deleted nothing else
-       is, the mark is cleared (not on resume: that one is retried later) and
-       the error is raised.
-    3. Locked: remove the record.
+       resume=True finishes a record a crash (or a failed cleanup) left with
+       this same mark.
+    2. Unlocked: the papers (Qdrant), the checkpoint, then memory if
+       forget_memory is given. Each part is attempted; a part that fails
+       leaves the mark in place, the outcome is "failed" (with the failed
+       parts), and the record stays, hidden (a marked chat is gone to every
+       request), for a retry. Every part is idempotent, so a retry with
+       resume=True finishes the delete.
+    3. Locked, only when every part succeeded: remove the record.
 
     still_held: whether the caller still owns the chat's thread lock, checked
     before every data step; once it is lost, LockLost is raised and the
@@ -174,41 +177,33 @@ def delete_chat(
     if skipped:
         return {"outcome": skipped}
 
-    check_held()
-    try:
-        vectors_deleted = delete_vectors(session_id)
-    except LockLost:
-        raise
-    except Exception:
-        if not resume:
-            def unmark(sessions: dict) -> None:
-                record = sessions.get(session_id)
-                if record is not None and record.get("status") == mark:
-                    record.pop("status")
+    failed: list[str] = []
 
-            update(path, unmark)
-        raise
-
-    # Orphaned checkpoint rows are harmless (the id is a UUID, never reused),
-    # so a failure here must not keep the chat.
-    checkpoints_deleted = True
-    check_held()
-    try:
-        delete_checkpoint(session_id)
-    except Exception as e:
-        logger.error("checkpoint delete failed for session %s: %s", session_id, describe_error(e))
-        checkpoints_deleted = False
-
-    # Same rule: leftover facts stay visible in the Memory view, where they
-    # can be deleted one by one.
-    memory_deleted = forget_memory is not None
-    if forget_memory is not None:
+    def attempt(part: str, step: Callable[[], Any]) -> Any:
         check_held()
         try:
-            forget_memory()
+            return step()
+        except LockLost:
+            raise
         except Exception as e:
-            logger.error("memory cleanup failed for session %s: %s", session_id, describe_error(e))
-            memory_deleted = False
+            logger.error("deleting the %s of session %s failed: %s", part, session_id, describe_error(e))
+            failed.append(part)
+            return None
+
+    vectors_deleted = attempt("papers", lambda: delete_vectors(session_id))
+    attempt("checkpoint", lambda: delete_checkpoint(session_id))
+    if forget_memory is not None:
+        attempt("memory", forget_memory)
+
+    if failed:
+        logger.error("delete of session %s left marked (%s): failed parts %s", session_id, mark, ", ".join(failed))
+        return {
+            "outcome": "failed",
+            "failed": failed,
+            "vectors_deleted": "papers" not in failed and bool(vectors_deleted),
+            "checkpoints_deleted": "checkpoint" not in failed,
+            "memory_deleted": forget_memory is not None and "memory" not in failed,
+        }
 
     def remove(sessions: dict) -> None:
         record = sessions.get(session_id)
@@ -219,7 +214,7 @@ def delete_chat(
     update(path, remove)
     return {
         "outcome": "deleted",
-        "vectors_deleted": vectors_deleted,
-        "checkpoints_deleted": checkpoints_deleted,
-        "memory_deleted": memory_deleted,
+        "vectors_deleted": bool(vectors_deleted),
+        "checkpoints_deleted": True,
+        "memory_deleted": forget_memory is not None,
     }

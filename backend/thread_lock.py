@@ -147,8 +147,10 @@ class ThreadLock(Protocol):
     def write_slot(self, session_id: str, token: str): ...
 
     def release(self, session_id: str, token: str) -> bool:
-        """Free the lock; a no-op (True) unless token holds it. False: the
-        clean-up is incomplete and must be retried."""
+        """Free the lock; a no-op (True) unless token holds it. Only an
+        execution that is done, or never started (it is abandoned then), can
+        be released; a running or finishing one is refused. False: refused or
+        the clean-up is incomplete; retry later."""
 
     def is_busy(self, session_id: str) -> bool: ...
 
@@ -163,6 +165,12 @@ class _Holder:
         self.last_activity = now
         self.last_ok = now
         self.warned_at: float | None = None
+        self.release_refused = False
+
+
+def _remaining(deadline: float) -> float:
+    """Seconds left until a time.monotonic() deadline (never negative)."""
+    return max(0.0, deadline - time.monotonic())
 
 
 class _BaseLock:
@@ -172,6 +180,7 @@ class _BaseLock:
         self.ttl_s = ttl_s
         self.clock = clock
         self._mutex = threading.RLock()
+        self._acquired = threading.Condition(self._mutex)  # notified when _acquiring falls
         self._holders: dict[str, Any] = {}
         self._draining = False  # no new acquisitions
         self._shut = False  # lock connections closed: nobody owns anything
@@ -204,6 +213,50 @@ class _BaseLock:
     def _finish(execution: Execution) -> None:
         execution.state = DONE
         execution.done.set()
+
+    def _release_allowed(self, holder: Any) -> bool:
+        """Under the mutex. A created execution is abandoned here (it can
+        never begin afterwards; no write was ever admitted for it); a running
+        or finishing one is never released: only its finisher does that, once
+        it is done."""
+        execution = holder.execution
+        if execution.state == CREATED:
+            self._finish(execution)
+            return True
+        if execution.state == DONE:
+            return True
+        if not holder.release_refused:
+            holder.release_refused = True
+            logger.warning("release of the lock on %s refused: its turn is still %s", holder.session_id, execution.state)
+        return False
+
+    def _begin_close(self, deadline: float, force: bool = False) -> list[Any] | None:
+        """Close's decision, atomic with draining, acquisition tracking and
+        the execution check: one mutex hold sets draining, waits (bounded) for
+        acquisitions in flight to finish tracking, checks that nothing runs,
+        and sets _shut, after which no holder can begin or write. None: unsafe
+        to close (an acquisition or execution is still active)."""
+        with self._mutex:
+            self._draining = True
+            while self._acquiring > 0 and not force:
+                left = _remaining(deadline)
+                if left <= 0:
+                    break
+                self._acquired.wait(min(left, 0.05))
+            active = [h.session_id for h in self._holders.values()
+                      if h.execution.state in (RUNNING, FINISHING) or h.execution.in_flight]
+            if not force and (self._acquiring > 0 or active):
+                logger.error(
+                    "chat locks not closed: %d acquisition(s) in progress, turn(s) still running on %s; "
+                    "their locks stay held until the process exits",
+                    self._acquiring, ", ".join(active) or "none",
+                )
+                return None
+            self._shut = True
+            holders = list(self._holders.values())
+            for holder in holders:
+                holder.releasing = True
+            return holders
 
     # ── the protocol ──
 
@@ -331,10 +384,11 @@ class _BaseLock:
         self._monitor = threading.Thread(target=run, name="thread-lock-idle-monitor", daemon=True)
         self._monitor.start()
 
-    def stop_threads(self, timeout: float = 5.0) -> None:
+    def stop_threads(self, timeout: float = 5.0, deadline: float | None = None) -> None:
+        deadline = time.monotonic() + timeout if deadline is None else deadline
         self._monitor_stop.set()
         if self._monitor is not None:
-            self._monitor.join(timeout)
+            self._monitor.join(_remaining(deadline))
             self._monitor = None
 
 
@@ -379,9 +433,12 @@ class InProcessThreadLock(_BaseLock):
     def release(self, session_id: str, token: str) -> bool:
         with self._mutex:
             holder = self._holders.get(session_id)
-            if holder is not None and holder.token == token:
-                holder.releasing = True
-                del self._holders[session_id]
+            if holder is None or holder.token != token:
+                return True
+            if not self._release_allowed(holder):
+                return False
+            holder.releasing = True
+            del self._holders[session_id]
         return True
 
     def is_busy(self, session_id: str) -> bool:
@@ -392,14 +449,17 @@ class InProcessThreadLock(_BaseLock):
             takeable = self._expired(holder, self.clock()) and holder.execution.state in (CREATED, DONE)
             return not takeable
 
-    def close(self) -> bool:
-        with self._mutex:
-            self._draining = self._shut = True
-        self.stop_threads()
+    def close(self, deadline: float | None = None) -> bool:
+        """False (nothing closed) while an execution is still active."""
+        deadline = time.monotonic() + 5.0 if deadline is None else deadline
+        if self._begin_close(deadline) is None:
+            return False
+        self.stop_threads(deadline=deadline)
         return True
 
     def reset(self) -> None:
         """Tests only."""
+        self._begin_close(time.monotonic(), force=True)
         self.stop_threads()
         with self._mutex:
             self._holders.clear()
@@ -617,6 +677,7 @@ class PostgresThreadLock(_BaseLock):
         finally:
             with self._mutex:
                 self._acquiring -= 1
+                self._acquired.notify_all()
 
     @staticmethod
     def _unlock_and_close(conn: Any, key: int) -> None:
@@ -631,29 +692,45 @@ class PostgresThreadLock(_BaseLock):
             holder = self._holders.get(session_id)
             if holder is None or holder.token != token:
                 return True
+            if not self._release_allowed(holder):
+                return False
             holder.releasing = True
         return self._cleanup(holder)
 
-    def _cleanup(self, holder: _PgHolder) -> bool:
+    def _cleanup(self, holder: _PgHolder, deadline: float | None = None) -> bool:
         """Stop the heartbeat, unlock, close; the permit and the registry entry
         go only once the connection is really closed. False: retry later (the
-        entry stays, releasing, so this process never acquires it twice)."""
-        with holder.cleanup_mutex:
+        entry stays, releasing, so this process never acquires it twice).
+
+        deadline (shutdown): every wait is bounded by the time left until it,
+        never a fresh full timeout, and the connection is only closed (closing
+        the session frees its lock) without an unlock query."""
+        def wait_s(cap: float) -> float:
+            return cap if deadline is None else min(cap, _remaining(deadline))
+
+        if not holder.cleanup_mutex.acquire(timeout=wait_s(2 * self.join_wait_s + 1)):
+            logger.error("thread lock on %s: another clean-up is still running; release will be retried",
+                         holder.session_id)
+            return False
+        try:
             if holder.permit.released:
                 return True
             holder.stop.set()
             beat = holder.heartbeat
             if beat is not None and beat is not threading.current_thread():
-                beat.join(self.join_wait_s)
+                beat.join(wait_s(self.join_wait_s))
                 if beat.is_alive():
                     logger.error("thread lock on %s: its heartbeat did not stop; release will be retried",
                                  holder.session_id)
                     return False
-            if not holder.conn_mutex.acquire(timeout=self.join_wait_s):
+            if not holder.conn_mutex.acquire(timeout=wait_s(self.join_wait_s)):
                 logger.error("thread lock on %s: its connection is busy; release will be retried", holder.session_id)
                 return False
             try:
-                self._unlock_and_close(holder.conn, holder.key)
+                if deadline is None:
+                    self._unlock_and_close(holder.conn, holder.key)
+                else:
+                    _close_quietly(holder.conn)
             finally:
                 holder.conn_mutex.release()
             if not getattr(holder.conn, "closed", True):
@@ -665,6 +742,8 @@ class PostgresThreadLock(_BaseLock):
                 if self._holders.get(holder.session_id) is holder:
                     del self._holders[holder.session_id]
             return True
+        finally:
+            holder.cleanup_mutex.release()
 
     # ── heartbeat ──
 
@@ -758,31 +837,35 @@ class PostgresThreadLock(_BaseLock):
 
     # ── shutdown ──
 
-    def stop_threads(self, timeout: float = 5.0) -> None:
-        super().stop_threads(timeout)
+    def stop_threads(self, timeout: float = 5.0, deadline: float | None = None) -> None:
+        deadline = time.monotonic() + timeout if deadline is None else deadline
+        super().stop_threads(deadline=deadline)
         with self._mutex:
             holders = list(self._holders.values())
         for holder in holders:
             holder.stop.set()
-        deadline = time.monotonic() + timeout
         for holder in holders:
             if holder.heartbeat is not None:
-                holder.heartbeat.join(max(0.0, deadline - time.monotonic()))
+                holder.heartbeat.join(_remaining(deadline))
 
-    def close(self) -> bool:
+    def close(self, deadline: float | None = None) -> bool:
         """Close every lock connection (after the checkpoint store; see
-        backend/api.py shutdown). True when all are closed."""
-        with self._mutex:
-            self._draining = self._shut = True
-            holders = list(self._holders.values())
-            for holder in holders:
-                holder.releasing = True
-        self.stop_threads()
-        return all([self._cleanup(holder) for holder in holders])
+        backend/api.py shutdown), all within one deadline. False: closing was
+        unsafe (an execution still active: nothing is closed, the process exit
+        frees the locks) or some connection could not be closed in time."""
+        deadline = time.monotonic() + 5.0 if deadline is None else deadline
+        holders = self._begin_close(deadline)
+        if holders is None:
+            return False
+        self.stop_threads(deadline=deadline)
+        return all([self._cleanup(holder, deadline) for holder in holders])
 
     def reset(self) -> None:
         """Tests only: close everything and allow new acquisitions."""
-        self.close()
+        holders = self._begin_close(time.monotonic(), force=True)
+        self.stop_threads()
+        for holder in holders or []:
+            self._cleanup(holder)
         with self._mutex:
             self._holders.clear()
             self._draining = self._shut = self._writes_closed = False
@@ -883,16 +966,33 @@ def release_soon(lock: Any, session_id: str, token: str) -> None:
 @contextmanager
 def holding(lock: Any, session_id: str) -> Iterator[str]:
     """Hold the thread for the block, which counts as its running execution;
-    ThreadBusy when another request has it."""
+    ThreadBusy when another request has it. If the execution cannot start
+    (begin refused or raised), everything acquired is given back and LockLost
+    is raised: the block never runs."""
     token = lock.acquire(session_id)
     if token is None:
         raise ThreadBusy(session_id)
     execution = lock.execution(session_id, token)
+
+    def give_back() -> None:
+        # Never started: done at once, then the lock, its connection, its
+        # permit and its registry entry go.
+        try:
+            if execution is not None:
+                lock.end(execution)
+        finally:
+            release_soon(lock, session_id, token)
+
     try:
-        if execution is not None:
-            lock.begin(execution)
+        started = execution is not None and lock.begin(execution)
+    except Exception as e:
+        give_back()
+        raise LockLost(f"could not start work on chat {session_id}") from e
+    if not started:
+        give_back()
+        raise LockLost(f"lost the lock on chat {session_id} before its work started")
+    try:
         yield token
     finally:
-        if execution is not None:
-            lock.end(execution)
+        lock.end(execution)
         release_soon(lock, session_id, token)

@@ -78,8 +78,9 @@ def test_a_wrong_or_stale_token_release_is_a_no_op(make_lock, sid):
 
 def test_a_stale_token_cannot_renew_or_write(make_lock, sid):
     lock, s = make_lock(), sid()
-    old, _ = running(lock, s)
-    lock.release(s, old)
+    old, old_execution = running(lock, s)
+    lock.end(old_execution)  # only a finished execution is released
+    assert lock.release(s, old)
     new, _ = running(lock, s)
     assert not lock.renew(s, old) and not lock.write_allowed(s, old)
     with pytest.raises(LockLost):
@@ -179,3 +180,89 @@ def test_the_registry_is_thread_safe(make_lock, sid, request):
         t.join(60)
     assert errors == []
     assert not any(lock.is_busy(s) for s in sessions)
+
+
+# ── C2c: release only finished or abandoned work; holding gives back on a
+# failed start; close is atomic with the execution check ─────────────────────
+
+def free_permits(lock):
+    return lock._permits._value if hasattr(lock, "_permits") else None
+
+
+def wait_until(predicate, timeout=5.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+def test_release_refuses_a_running_or_finishing_execution(make_lock, sid):
+    lock, s = make_lock(), sid()
+    token, execution = running(lock, s)
+    assert lock.release(s, token) is False  # running: only its finisher releases it
+    assert lock.write_allowed(s, token)  # still held and running
+    with lock.write_slot(s, token):
+        lock.end(execution)  # its graph is done, but a write is still in flight
+        assert execution.state == "finishing"
+        assert lock.release(s, token) is False
+    assert execution.state == DONE
+    assert lock.release(s, token)
+    wait_until(lambda: not lock.is_busy(s))
+
+
+def test_release_of_an_unstarted_execution_abandons_it(make_lock, sid):
+    lock, s = make_lock(), sid()
+    token = lock.acquire(s)
+    execution = lock.execution(s, token)
+    assert lock.release(s, token)  # begin never ran, no write was admitted
+    assert execution.state == DONE and execution.done.is_set()
+    assert not lock.begin(execution)  # and it can never start afterwards
+    wait_until(lambda: not lock.is_busy(s))
+
+
+@pytest.mark.parametrize("how", ["refused", "raises"])
+def test_holding_gives_everything_back_when_its_execution_cannot_start(make_lock, sid, monkeypatch, how):
+    lock, s = make_lock(), sid()
+    permits = free_permits(lock)
+    if how == "refused":  # the lock is lost between acquire and begin
+        real_acquire = lock.acquire
+
+        def acquire_then_lose(session_id):
+            token = real_acquire(session_id)
+            with lock._mutex:
+                lock._mark_lost(lock._holders[session_id], "test")
+            return token
+
+        monkeypatch.setattr(lock, "acquire", acquire_then_lose)
+    else:
+        def begin_fails(execution):
+            raise RuntimeError("begin failed")
+
+        monkeypatch.setattr(lock, "begin", begin_fails)
+    ran = []
+    with pytest.raises(LockLost):
+        with holding(lock, s):
+            ran.append(True)
+    assert ran == []  # the block never ran
+    wait_until(lambda: s not in lock._holders)  # registry entry (and, Postgres, connection) gone
+    assert free_permits(lock) == permits
+    assert not lock.is_busy(s)
+
+
+def test_close_refuses_while_an_execution_runs_and_no_created_one_begins_after_it(make_lock, sid):
+    import time
+
+    lock, running_s, created_s = make_lock(), sid(), sid()
+    token, execution = running(lock, running_s)
+    created_token = lock.acquire(created_s)
+    created = lock.execution(created_s, created_token)
+    assert lock.close(deadline=time.monotonic() + 1) is False  # unsafe: nothing closed
+    assert lock.write_allowed(running_s, token) and lock.is_busy(running_s)
+    lock.end(execution)
+    assert lock.close(deadline=time.monotonic() + 5)
+    assert not lock.begin(created)  # closed atomically with the check: nothing starts afterwards
+    assert not lock.write_allowed(running_s, token)
+    with pytest.raises(DatabaseUnavailable):
+        lock.acquire(sid())
