@@ -11,7 +11,7 @@ rewritten; a new PR adds a line at the top of the Changelog and its full entry b
 
 ## System map
 
-Current architecture, after PR C2c:
+Current architecture, after PR M1a:
 
 1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events.
 2. **Accounts**: `users.json` and JWT login; chat records live in `sessions.json` (file lock, atomic saves).
@@ -20,9 +20,9 @@ Current architecture, after PR C2c:
 5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
 6. **Chat history**: LangGraph checkpoints in SQLite, or Postgres with `DATABASE_URL` (`backend/checkpointer.py`).
 7. **Working memory** (`backend/context.py`, `backend/followup.py`): token budgets, rolling summary, "the first one" resolution.
-8. **Long-term memory** (`backend/memory/`): facts, session summaries and skills in SQLite + Qdrant, consolidated in the background.
-9. **Safety**: guardrails (untrusted content, citation check, redaction, upload limits); the chat lock with guarded checkpoint writes; repair of interrupted turns.
-10. **Operations**: maintenance CLI (prune, expire; with SQLite it refuses `--apply` while the API holds the shared maintenance lock), shutdown bounded by one deadline, `/api/health` (liveness) and `/api/ready` (readiness), Docker image, Railway; per-process limits still need one host.
+8. **Long-term memory** (`backend/memory/`): facts, session summaries and skills in SQLite (truth, schema v1) + Qdrant (index), consolidated in the background. A fact passes a deterministic gate (`policy.py`) and a logical validator (`validate.py`) before it is stored with its slots and provenance; failed turns back off and are abandoned after about a day.
+9. **Safety**: guardrails (untrusted content, citation check, redaction, upload limits); memory as untrusted data (instruction-like facts dropped at write and read, legacy facts marked, fenced blocks under `MEMORY_DATA_RULE`); the chat lock with guarded checkpoint writes; repair of interrupted turns.
+10. **Operations**: maintenance CLI (prune, expire, `--retry-abandoned-memory`; with SQLite it refuses `--apply` while the API holds the shared maintenance lock), shutdown bounded by one deadline, `/api/health` (liveness) and `/api/ready` (readiness), Docker image, Railway; per-process limits still need one host.
 11. **Deletes**: mark first, then papers, checkpoint and memory; any failed part keeps the chat marked and hidden (502) until a retry finishes it.
 
 ---
@@ -33,8 +33,10 @@ Current architecture, after PR C2c:
 |---|---|
 | Abandoned execution | A turn that got its lock but never started; releasing it marks it done so it can never start later. |
 | Advisory lock | A lock in Postgres that means nothing to the data itself; apps agree to respect it. `pg_try_advisory_lock(key)` takes it without waiting. |
+| Assertion slots | The parts of a fact that must each match the evidence: attribute, value, polarity, temporal, scope. |
 | Atomic save | Write a temp file, then rename it over the old one, so a reader sees the old file or the new one, never half. |
 | Backoff | Wait longer between each retry (0.5 s, 1 s, 2 s) so a struggling service gets room to recover. |
+| Canonical attribute | A name from a closed list per category (`answer_length`, `programming_language_preference`, …); aliases map onto it. |
 | Checkpoint | LangGraph's saved state of a chat thread after each graph step: messages plus other state. |
 | Checkpointer / saver | The object that reads and writes checkpoints (`SqliteSaver`, `PostgresSaver`). |
 | Citation check | Comparing `[Source: Title]` in an answer with the titles really retrieved; unknown ones are marked unverified. |
@@ -47,9 +49,12 @@ Current architecture, after PR C2c:
 | Deterministic check | A rule in code (regex, comparison), no model call, so it always gives the same answer. |
 | Draining | Shutdown phase where the server refuses new work (503) and lets running work finish. |
 | Dry run | Show what a command would change without changing anything. |
+| Durability | Whether a statement is a lasting trait or standing preference, not a request about the current answer. |
 | Embedding | A vector of numbers representing text meaning; similar texts have nearby vectors. |
 | Episodic memory | Memory of past sessions (here a short summary per chat). |
 | Execution state | Where a chat turn is: created, running, finishing, done. |
+| Fail closed | When a check can't decide (error, timeout, malformed output), refuse; never let the data through. |
+| Failure hash | A hash of the prompt versions plus a turn's text; the same failure under the same prompts is recognised and not paid for again. |
 | Fencing token | An increasing number stored with every write; the store rejects writes with an older number. Strong stale-writer protection. Not used here. |
 | Graceful shutdown | Stop accepting work, finish or stop running work within a time bound, then close resources in order. |
 | Guardrail | A check around the model: input filtering, output filtering, limits. |
@@ -58,10 +63,16 @@ Current architecture, after PR C2c:
 | Idempotent | Running it twice has the same effect as once (safe to retry). |
 | Interrupted turn | A turn that died midway, leaving partial messages in the checkpoint. |
 | Lease (lock lease) | Proof that you hold a lock (here a `LockLease` object with a secret token). |
+| Legacy (unverified) fact | A fact stored before validation existed; kept, filtered at read time and shown as "(unverified)". |
 | Liveness probe | "Is the process alive?" (`/api/health`). Failing it means restart. |
 | Lock loss | A lock you thought you held is gone (connection dropped, server restarted). |
+| Logical validator | A second model call that checks whether the evidence really says what the fact claims, slot by slot. |
+| Memory poisoning | Getting text stored in long-term memory so it steers later answers or acts as an instruction. |
 | Mutation testing | Deliberately break the code (a "mutant") and check that some test fails ("kills" it). |
+| NFKC / NFKD | Unicode normalisation forms that fold look-alike characters (fullwidth letters, ligatures); used for matching only. |
 | Partial failure | Some parts of a multi-step operation succeeded and some failed; here the record stays marked so a retry can finish it. |
+| Poison batch | A batch that fails because of one bad item; split it so the good items still go through. |
+| Polarity | Whether an assertion is positive ("uses X") or negative ("no longer uses X"); a negative is a valid fact. |
 | Procedural memory | Memory of how to do things (here `skills/*.md` answer recipes). |
 | Prompt injection | Text that tries to make the model follow new instructions (in a message, PDF or web page). |
 | Provenance | Where a piece of data came from; a memory fact must come from the user's own words. |
@@ -70,11 +81,13 @@ Current architecture, after PR C2c:
 | Redaction | Replacing secrets (API keys, tokens) with `[redacted]` before output or logs. |
 | Retry-After | HTTP header telling the client how many seconds to wait before retrying (with 429 or 503). |
 | Rolling summary | A summary that is updated as old turns fall out of the window, never summarising a turn twice. |
+| Schema migration (additive) | Changing a live database only by adding columns, so old rows and old code keep working; tracked with `PRAGMA user_version`. |
 | Semantic memory | Durable facts about the user (field, expertise, answer preference). |
 | Shared / exclusive lock | Many holders may share a lock at once, but an exclusive holder needs it alone (`fcntl.flock` `LOCK_SH` / `LOCK_EX`). |
 | Sliding window limit | At most N events in the last T seconds, counted per user. |
 | SSE | Server-Sent Events: one HTTP response that streams `data: {...}` lines. |
 | Soft delete (mark) | Mark a record as being deleted first, so everything treats it as gone, then remove its data. |
+| Source binding | A fact must name the one message its evidence comes from, and the evidence must be found in that message. |
 | Stale writer | An old request still writing after it lost its right to write. |
 | Statement timeout | Postgres cancels a query that runs longer than this. |
 | TCP keepalive | Small probes on an idle connection so a dead peer is noticed. |
@@ -89,6 +102,7 @@ Current architecture, after PR C2c:
 
 | PR | Date | Title |
 |---|---|---|
+| M1a (branch) | 2026-12-13 | [M1a: memory safety, the safe write path](#pr-m1a-memory-safety-the-safe-write-path) |
 | C2c (branch) | 2026-12-13 | [Lock and recovery hardening](#pr-c2c-lock-and-recovery-hardening) |
 | C2b (branch) | 2026-12-13 | [Postgres advisory thread lock, lock-loss detection, safe shutdown](#pr-c2b-postgres-advisory-thread-lock-lock-loss-detection-safe-shutdown) |
 | #7 | 2026-12-13 | [Postgres checkpointer behind DATABASE_URL (C2)](#pr-7-postgres-checkpointer-behind-database_url-c2) |
@@ -98,6 +112,223 @@ Current architecture, after PR C2c:
 | #3 | 2026-12-11 | [Guardrails and answer format](#pr-3-guardrails-and-answer-format) |
 | #2 | 2026-12-11 | [Memory follow-ups](#pr-2-memory-follow-ups) |
 | #1 | 2026-12-11 | [Long-term memory (semantic, episodic, procedural)](#pr-1-long-term-memory-semantic-episodic-procedural) |
+
+---
+
+## PR M1a: memory safety, the safe write path
+
+### 1. PR name, date, branch, commit
+- M1a: memory safety, the safe write path and minimum security. PR 1 of 3 for M1. 2026-12-13, not merged yet.
+- Branch `feature/memory-safety`, from main `9345dfd`. Commit `35299d6` (code and tests); the docs commit adds this entry.
+
+### 2. The problem it solves
+Audit of main `9345dfd`:
+- **Weak evidence check**: a fact was accepted if its quote appeared anywhere in the session's user messages (`policy.has_provenance`). There was no binding to one message, no Unicode folding, no check that the words mean the fact, and no assertion type.
+  - Example: "I'm not into Java" quoted for "Prefers Java" passed.
+  - Example: "explain this in short" could become a standing preference.
+- **Similarity merging**: the 0.92-similarity shortcut merged a fact into anything close. "No longer uses TensorFlow" could be merged into "Uses TensorFlow" as a duplicate.
+- **Missing provenance**: no statement time, no source message id, no prompt versions, and no way to tell validated facts from old ones.
+- **Weak fencing**: prompts escaped only `<` and `>`. The retrieval hint was unfenced, and nothing filtered instruction-like memory at read time.
+- **Retries**: a failure left turns pending, retried on every trigger forever. One malformed batch blocked the whole session.
+- **Logging**: raw fact text was logged on rejection.
+- **Test isolation**: `PAPEER_USERS_FILE` was not pinned, and `QDRANT_URL` pointed at 6333, a real local Qdrant if one runs.
+- **Still missing** (later PRs): category thresholds, version history, a correction API, expiry, ranking, decay, adaptive thresholds.
+
+### 3. How it works
+1. **Extraction (`extract-v2`)**: the model returns, per fact:
+   - `fact`, `category` and `attribute` (closed list), `value`;
+   - `polarity` (positive or negative), `temporal` (past, current, temporary or unspecified), `scope`;
+   - `assertion_type`, `evidence_quote`, `source_turn` (1-based) and `confidence`.
+2. **Gate (`policy.check_candidate`)** rejects with a reason code if any check fails:
+   - category, then confidence (finite, in [0, 1] and ≥ 0.6);
+   - non-empty fields and length limits (fact 200, evidence 300, value and scope 80; at most 10 candidates per batch);
+   - `personal_assertion`, a known polarity, not `temporary`, a canonical attribute (aliases mapped);
+   - source binding: the named turn must belong to this user, and the evidence must be found in that turn. Matching is per-character NFKD + casefold + quote and whitespace folding; the original span is stored.
+   - not instruction-like.
+   A one-off wording ("summarize this…") without a durability marker sets `one_off_hint`.
+3. **Validator (`validate-v1`)**: one structured call per batch, no tools, its own timeout. Candidates go in as escaped `<untrusted_fact>` blocks next to their `<user_message>`.
+   - A candidate is accepted only if the verdict is supported, every slot is true and it is not instruction-like.
+   - Durable must also be true for `answer_preference`, `tool_preference` or a hinted candidate.
+   - A missing or duplicated index rejects just that candidate. A failed call stores nothing.
+4. **Plan**: the 0.92 "touch" applies only when attribute, value, polarity, temporal and scope are all equal (legacy rows have none, so never). Everything else at ≥ 0.75 in the same category goes to the existing relation label.
+5. **Store**: one transaction claims the turns, writes the episode, then inserts facts with:
+   - `verification_status='verified'` and `source_message_id='turn:<id>'`;
+   - `statement_at` from `message_at` (captured at request arrival), falling back to the log time and saying so;
+   - `prompt_versions`.
+6. **Failures** (`_run_unit`):
+   - Malformed output (parse or validation error, 400, length or content filter) → retry the batch once, split into single turns.
+   - A single turn that fails → `failure_hash` + backoff. The same hash failing alone again → abandoned.
+   - Anything else → backoff 1 m, 5 m, 30 m, 2 h, then 6 h; abandoned when the waits reach 24 h (9th failure).
+   - `pending_turns` skips turns that are waiting or abandoned. `--retry-abandoned-memory --apply` resets them.
+7. **Read**: `retrieve._usable` drops instruction-like facts (legacy included). Legacy facts get "(unverified)". `_escape` handles `& < >`. The hint goes in `<user_background>`, and both prompts carry `MEMORY_DATA_RULE`.
+8. **Migration**: open → legacy schema `CREATE IF NOT EXISTS` → `_migrate`:
+   - `user_version` fast path;
+   - otherwise `BEGIN IMMEDIATE`, re-read the columns and add the missing ones, then `user_version = 1`;
+   - any error rolls back.
+
+```
+turns ─► extract-v2 ─► gate (reason codes) ─► validator (fail closed) ─► plan (slot-equal touch | relation) ─► 1 txn
+  ▲            │ malformed: split into single turns ─► alone twice: abandon
+  └─ backoff 1m 5m 30m 2h 6h… ◄─ transient (abandon at ~24 h)      maintenance --retry-abandoned-memory
+read: hydrate (owner+active) ─► drop instruction-like ─► escape & < > ─► (unverified) ─► fenced + MEMORY_DATA_RULE
+```
+
+### 4. Key concepts
+- **Evidence vs confidence**: confidence is the model's own score. Evidence is checkable text from the user's own message, and only evidence makes a fact trustworthy.
+- **Stable evidence ids**: `turn_log.id` is AUTOINCREMENT, so an id is never reused, even after pruning or "forget everything". `turn:<id>` stays unambiguous.
+- **Polarity and negative assertions**: "I no longer use X" is a real fact. Keep it negative; never merge it into "uses X" by similarity.
+- **Canonical attributes**: a closed vocabulary makes "same attribute?" a comparison, not a guess. PR 2 builds conflicts on it.
+- **Durability**: a standing preference vs a request about this answer. It is semantic, so the validator decides, and a keyword rule only hints.
+- **Fail closed and bounded retries**: an error stores nothing. Retries back off and stop. A poison item is isolated by splitting the batch.
+- **Concurrent migration**: re-check under the write lock (`BEGIN IMMEDIATE`) so two processes can't both add a column. DDL in SQLite is transactional, so a failure leaves nothing half done.
+- **Legacy restriction**: old, unvalidated rows are never trusted more than new ones. They are filtered and marked at read time, with no bulk re-validation.
+- **SQLite is truth, Qdrant is an index**: every hit is rehydrated by owner and status. A partial Qdrant failure leaves at most an inert point; cleanup deletes exactly the ids that attempt wrote.
+- **Basic fencing vs memory poisoning**: escaping and a rule make memory data, not instructions. That lowers the risk; it is not immunity.
+- **Hermetic isolation**: pinned paths, a closed Qdrant port and pytest-socket blocking outside connections, tested.
+
+### 5. Files changed
+- `backend/memory/store.py`: `LEGACY_SCHEMA_V1`, `SCHEMA_VERSION`, `_V1_COLUMNS`, `_migrate`, due/abandoned filtering, `schedule_retry`, `abandon_turn`, `reset_abandoned_turns`, `insert_fact` with an explicit `verification_status`.
+- `backend/memory/policy.py`: `find_evidence`, `instruction_like`, `ATTRIBUTES` and aliases, `is_one_off`, `Candidate`, `check_candidate(s)` (replaces `filter_candidates`).
+- `backend/memory/validate.py` (new): the validator prompt, `decide`, `validate_batch`.
+- `backend/memory/consolidate.py`: the new pipeline, provenance, the slot-aware touch, `_run_unit` (split / backoff / abandon), type-only error logs (API error bodies stay redacted), the withheld summary.
+- `backend/memory/retrieve.py`: `_usable`, `_fact_text`, `&` escaping.
+- `backend/models.py`: `ExtractedFact(s)`, `SlotChecks`, `FactVerdict(s)` (replace `CandidateFact(s)`).
+- `backend/rag_graph.py`: `MEMORY_DATA_RULE`, `_hint_block`.
+- `backend/api.py`: `message_at`; `verification_status` in `/api/memory`.
+- `backend/maintenance.py`: `--retry-abandoned-memory`.
+- Tests, new: `test_memory_validation.py`, `test_memory_reliability.py`, `test_memory_migration.py`, `test_memory_security_basic.py`, `tests/memory_fakes.py`.
+- Tests, updated: `test_memory_policy.py`, `test_memory_consolidate.py`, `test_memory_retrieve.py`, `test_memory_api.py`, `test_suite_isolation.py`, `test_recall_route.py`, `test_model_names.py`, `test_interrupted_recovery.py`, `tests/conftest.py`.
+- Docs commit: `README.md` (a Memory safety section, the schema table, the reset flag, testing notes), this file.
+- No `.env.example` change: no new settings.
+
+### 6. Design decisions
+- **Chosen**: new columns plus `verification_status`. **Rejected**: new `status` values (the CHECK constraint would need a table rebuild).
+- **Chosen**: the validator is required. **Rejected**: a "downgrade" for uncertain facts (nothing half-trusted is stored in PR 1).
+- **Chosen**: keep the 0.92 shortcut but require equal slots (amendment 1). **Rejected**: removing it now (PR 2 does that together with conflict records).
+- **Chosen**: the one-off rule is advisory (amendment 4). **Rejected**: a keyword veto ("summarize this kind of paper always" is a real preference).
+- **Chosen**: durability only for preferences (amendment 3). **Rejected**: durable for every category ("I'm working on a RAG project" is current, and useful).
+- **Chosen**: split the batch on malformed output and abandon after two solo failures (amendment 2). **Rejected**: abandoning the whole batch.
+- **Chosen**: retries counted per turn, abandoned after about 24 h of waits, with a reset flag (amendment 6). **Rejected**: a wall-clock column (not in the approved schema).
+- **Chosen**: no uuid for source ids. **Rejected**: an extra column (AUTOINCREMENT already never reuses ids; a test proves it).
+- **Chosen**: keep the API error body in logs (redacted, bounded) so a retired model is diagnosable; parse and validation errors are logged by type only (they quote model output).
+- **Chosen**: the conftest pin mutations swap values instead of deleting the pin, so a mutation run can never reach the real `.env` Qdrant or `users.json`.
+
+### 7. Failure modes and honest limits
+- **Model judgement**:
+  - The validator is a model and can be wrong or manipulated. The tests use a fake validator, so they prove the gating logic only, not prompt-injection resistance.
+  - `instruction_like` is a pattern list. It over-blocks some honest text (for example a summary of a paper about "ignoring previous instructions" is withheld) and can miss new phrasings.
+- **Relations and contradictions**:
+  - These are still the old nearest-match label. A contradiction outside the top-5 hits, or in another category, is missed.
+  - There is no conflict record, and supersession follows processing order (PR 2).
+- **Retries**:
+  - They count attempts, not wall time. Retries only happen when the user chats (the trigger), so "24 h" is a lower bound.
+  - A model or config outage longer than that abandons turns; reset with `--retry-abandoned-memory`.
+- **Time and order**: turns logged before this deploy have no `message_at`; their facts use the log time and say so (`prompt_versions.statement_at`). Turns waiting out a delay can be consolidated out of order within a session.
+- **What is not filtered at read time**: episode summaries are filtered at write time only; legacy summaries are not filtered at read time (PR 3: all injection paths).
+- **Logs**: DEBUG tracebacks may contain model output; INFO and above hold ids, counts and reason codes.
+- **Concurrency**: still the transactional turn claim, with no `fact_version` check (PR 2), on a single host.
+- **Size**: about 2,300 changed lines of code and tests, a little above the 2,000 guide; M1b was already split out.
+
+### 8. Tests and mutation checks
+- Default suite: **1648 passed**, 54 deselected; no network, no Postgres.
+- New: 53 validation, 12 reliability, 8 migration (one with two OS processes), 12 basic security, 4 isolation tests. Policy tests rewritten (72).
+- The mutation runner lives in the scratchpad. Each mutation is a temporary edit, followed by the relevant memory tests, then a restore (checked byte-identical against a backup). The suite was rerun afterwards.
+
+| Mutation | Where | Result |
+|---|---|---|
+| skip the logical validator | `validate.validate_batch` | killed |
+| remove the deterministic evidence check | `policy.check_candidate` | killed |
+| accept uncertain | `validate.decide` | killed |
+| accept unsupported slots | `validate.decide` | killed |
+| reject all negative assertions | `policy.check_candidate` | killed |
+| remove source binding (match any turn) | `policy.check_candidate` | killed |
+| legacy: no "(unverified)" mark | `retrieve._fact_text` | killed |
+| legacy: read-time filter off | `retrieve._usable` | killed |
+| remove instruction filtering | `policy.instruction_like` | killed |
+| remove fence escaping | `retrieve._escape` | killed |
+| drop `&` escaping only | `retrieve._escape` | killed |
+| stale-vector hydration off (any row by id) | `retrieve.fetch_facts` | killed |
+| skip the status filter | `store.active_facts_by_id` | killed |
+| one-off hint off | `policy.is_one_off` | killed |
+| one-off hint ignores durability markers | `policy.is_one_off` | killed |
+| touch without slot equality (A1) | `consolidate._plan_facts` | killed |
+| in-batch dedup without slot equality (A1) | `consolidate._plan_facts` | killed |
+| durability not required for preferences (A3) | `validate.decide` | killed |
+| durability required for every category (A3) | `validate.decide` | killed |
+| no poison split (A2) | `consolidate._run_unit` | killed |
+| abandon on the first solo failure (A2) | `consolidate._record_failure` | killed |
+| suspect turns rejoin the batch (A2) | `consolidate.consolidate_user` | killed |
+| abandon transient failures early (A6) | `RETRY_WINDOW` | killed |
+| ignore `next_attempt_at` (A6) | `store._DUE` | killed |
+| reset keeps `abandoned_at` (A6) | `store.reset_abandoned_turns` | killed |
+| new facts written as legacy (A7) | `consolidate_session` | killed |
+| duplicate verdict index accepted | `validate.validate_batch` | killed |
+| migration commits a partial failure | `store._migrate` | killed |
+| original evidence span not stored | `policy.check_candidate` | killed |
+| `statement_at` from log time | `consolidate_session` | killed |
+| hint not fenced | `rag_graph._hint_block` | killed |
+| `MEMORY_DATA_RULE` dropped | `rag_graph._memory_block` | killed |
+| episode summary not withheld | `consolidate._summarize` | killed |
+| conftest `QDRANT_URL` pin changed (proxy for removal) | `tests/conftest.py` | killed |
+| conftest users pin moved out of the test dir (proxy) | `tests/conftest.py` | killed |
+
+35/35 killed; no survivors and no equivalent mutants.
+
+### 9. How to verify by hand
+```bash
+cd ResearchGPT
+uv run --offline python -m pytest -q
+uv run --offline python -m pytest -q tests/unit/test_memory_validation.py tests/unit/test_memory_reliability.py \
+  tests/unit/test_memory_migration.py tests/unit/test_memory_security_basic.py tests/unit/test_memory_policy.py \
+  tests/unit/test_suite_isolation.py
+uv run --offline python -m pytest -q tests/unit/test_memory_migration.py -k two_processes
+
+# Migrate a synthetic legacy database and try the reset flag. Temp paths only, never the real memory.db;
+# PYTHON_DOTENV_DISABLED=1 keeps .env out, and Qdrant points at a closed port.
+export PYTHON_DOTENV_DISABLED=1 PAPEER_MEMORY_DB=/tmp/m1-demo/memory.db QDRANT_URL=http://127.0.0.1:9 \
+  OPENAI_API_KEY=sk-demo-dummy QDRANT_API_KEY=demo JWT_SECRET=demo-secret-at-least-32-characters-long
+mkdir -p /tmp/m1-demo && rm -f /tmp/m1-demo/memory.db*
+uv run --offline python - <<'PY'
+import sqlite3
+c = sqlite3.connect("/tmp/m1-demo/memory.db")
+from backend.memory import store
+c.executescript(store.LEGACY_SCHEMA_V1)
+c.execute("INSERT INTO turn_log (user_id, session_id, user_message, assistant_answer, created_at)"
+          " VALUES ('demo', 's', 'I work on robotics.', 'ok', '2026-01-01')"); c.commit(); c.close()
+with store.connection() as conn: print(conn.execute("PRAGMA user_version").fetchone()[0])
+store.abandon_turn("demo", 1, attempts=9, failure_hash=None)
+PY
+uv run --offline python -m backend.maintenance --retry-abandoned-memory
+uv run --offline python -m backend.maintenance --retry-abandoned-memory --apply
+```
+Expected output:
+- the migration prints `1`;
+- the dry run prints `DRY RUN (nothing is changed; add --apply): 1 abandoned memory turn(s) in /tmp/m1-demo/memory.db`;
+- `--apply` prints `APPLY: 1 abandoned memory turn(s) … are pending again`.
+
+### 10. Interview talking points
+- I separated evidence (checkable words in one named message, stored as typed) from confidence (the model's opinion), then added a second model call that checks every slot and fails closed.
+- Negative assertions are first-class. A similarity shortcut was merging "no longer uses X" into "uses X"; I gated it on slot equality and proved it in both directions.
+- I migrated a live SQLite schema additively, with a re-check under `BEGIN IMMEDIATE`. Two real processes race it in a test, and an injected failure rolls back every column.
+- I handled poison batches by splitting on malformed output, so one bad turn costs at most two solo calls and never blocks the others. Bounded backoff plus an explicit reset flag replaced endless retries.
+- Old, unvalidated data stays usable but is never trusted: it is filtered and labelled at read time.
+- I kept honest limits. The fake-model tests prove the plumbing, not resistance to prompt injection.
+- 35 mutations, all killed. The test-isolation pins are mutated with safe substitutes, so a mutation run can never touch real data.
+
+### 11. New glossary terms
+Assertion slots, canonical attribute, durability, fail closed, failure hash, legacy (unverified) fact, logical validator, memory poisoning, NFKC / NFKD, poison batch, polarity, schema migration (additive), source binding.
+
+### Roadmap (M1 continues; nothing below is started)
+- **PR 2 (M1b)**:
+  - remove the 0.92 shortcut; one relation call per new fact over a bounded, owner-scoped candidate set (same attribute first), with scope and time rules;
+  - a `fact_conflicts` table and multi-fact conflict lifecycle; verified supersedes legacy, never the reverse;
+  - `fact_evidence` rows and evidence-aware session deletion;
+  - optimistic concurrency with a per-user `fact_version`.
+- **PR 3**: a full isolation audit, every injection path (the conversation summary, legacy episode summaries at read time), role-marker and template neutralising, authorization-independence tests, the full security mutations.
+- **M2a**: category thresholds calibrated by evaluation, and full provenance on `fact_evidence` + `prompt_versions`.
+- **M2b**: version history and correction APIs.
+- **M2c**: expiry (`expires_at`; temporary facts become storable) and ranking (relevance, confidence, importance, recency; illustrative weights only) with an evaluation set.
+- **M3**: decay per category and adaptive thresholds, hooked to the `attribute`/`temporal`/`statement_at` columns.
 
 ---
 
