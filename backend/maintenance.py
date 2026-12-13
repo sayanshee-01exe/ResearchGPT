@@ -9,8 +9,10 @@
                        what would be pruned or deleted.
   --vacuum             with --apply: shrink checkpoints.db afterwards.
 
-It runs as its own process, so the API's per-thread lock (in the API's
-memory) cannot tell it which turn is live. It is safe without that:
+With DATABASE_URL the chat lock is a Postgres advisory lock shared with the
+API, so this command skips any chat the API is answering. Without it (SQLite)
+the lock is per process: this command's lock cannot see the API's live turns.
+It is safe without that:
 - Pruning deletes, per thread and in one write transaction, only rows older
   than the latest checkpoint. A live turn reads the latest and only adds
   newer ones.
@@ -33,7 +35,7 @@ from pathlib import Path
 from backend import sessions_store
 from backend.checkpointer import database_url, describe_target
 from backend.guardrails.output import describe_error
-from backend.thread_lock import ThreadLock, thread_locks
+from backend.thread_lock import ThreadBusy, ThreadLock, holding, thread_locks
 
 logger = logging.getLogger(__name__)
 
@@ -118,17 +120,14 @@ def prune_checkpoints(conn: sqlite3.Connection, *, apply: bool, locks: ThreadLoc
     ).fetchall()
     results = []
     for thread_id, ns in groups:
-        token = locks.acquire(thread_id)
-        if token is None:
-            results.append(Result("prune", thread_id, "skipped_busy"))
-            continue
         try:
-            results.append(_prune_thread(conn, thread_id, ns, apply))
+            with holding(locks, thread_id):
+                results.append(_prune_thread(conn, thread_id, ns, apply))
+        except ThreadBusy:
+            results.append(Result("prune", thread_id, "skipped_busy"))
         except Exception as e:
             logger.error("pruning thread %s failed: %s", thread_id, describe_error(e))
             results.append(Result("prune", thread_id, "failed", detail=describe_error(e)))
-        finally:
-            locks.release(thread_id, token)
     return results
 
 
@@ -167,20 +166,22 @@ def delete_thread(conn: sqlite3.Connection | None, thread_id: str) -> None:
 _OUTCOMES = {"gone": "skipped_gone", "changed": "skipped_changed"}
 
 
-def _locked_delete(action: str, sid: str, done: str, locks: ThreadLock, delete: Callable[[], dict],
-                   size: tuple[int, int]) -> Result:
-    token = locks.acquire(sid)
-    if token is None:
-        return Result(action, sid, "skipped_busy")
+def _locked_delete(action: str, sid: str, done: str, locks: ThreadLock,
+                   delete: Callable[[Callable[[], bool]], dict], size: tuple[int, int]) -> Result:
+    """delete(still_held) under the chat's lock; a busy chat is skipped. An
+    unavailable lock (Postgres down, no free lock connection) or a lock lost
+    midway is a failure for this chat only: its mark, if any, stays and the
+    next run finishes it."""
     try:
-        outcome = delete()["outcome"]
-        status = done if outcome == "deleted" else _OUTCOMES[outcome]
-        return Result(action, sid, status, *size)
+        with holding(locks, sid) as token:
+            outcome = delete(lambda: locks.write_allowed(sid, token))["outcome"]
+    except ThreadBusy:
+        return Result(action, sid, "skipped_busy")
     except Exception as e:
         logger.error("deleting chat %s failed: %s", sid, describe_error(e))
         return Result(action, sid, "failed", detail=describe_error(e))
-    finally:
-        locks.release(sid, token)
+    status = done if outcome == "deleted" else _OUTCOMES[outcome]
+    return Result(action, sid, status, *size)
 
 
 def expire_chats(
@@ -224,10 +225,10 @@ def expire_chats(
             continue
         owner = record.get("user_id")
         forget = (lambda sid=sid, owner=owner: forget_memory_for(owner, sid)) if mark == sessions_store.DELETING else None
-        results.append(_locked_delete("finish", sid, "finished_interrupted", locks, lambda sid=sid, mark=mark, forget=forget:
-            sessions_store.delete_chat(
+        results.append(_locked_delete("finish", sid, "finished_interrupted", locks,
+            lambda still_held, sid=sid, mark=mark, forget=forget: sessions_store.delete_chat(
                 sid, path=sessions_path, mark=mark, resume=True, delete_vectors=delete_vectors,
-                delete_checkpoint=delete_checkpoint, forget_memory=forget,
+                delete_checkpoint=delete_checkpoint, forget_memory=forget, still_held=still_held,
             ), size))
 
     if ttl_days <= 0:
@@ -245,10 +246,10 @@ def expire_chats(
             results.append(Result("expire", sid, "would_expire", *size, detail=idle))
             continue
         seen = record.get("last_active")
-        results.append(_locked_delete("expire", sid, "expired", locks, lambda sid=sid, seen=seen:
-            sessions_store.delete_chat(
+        results.append(_locked_delete("expire", sid, "expired", locks,
+            lambda still_held, sid=sid, seen=seen: sessions_store.delete_chat(
                 sid, path=sessions_path, mark=sessions_store.EXPIRING, expect_last_active=seen,
-                delete_vectors=delete_vectors, delete_checkpoint=delete_checkpoint,
+                delete_vectors=delete_vectors, delete_checkpoint=delete_checkpoint, still_held=still_held,
             ), size))
     return results
 
@@ -359,6 +360,9 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None,
     url = database_url()
     if url and args.vacuum:
         parser.error("--vacuum is for SQLite only; Postgres autovacuum reclaims space")
+    # The chat lock, chosen now that the environment is loaded: Postgres (shared
+    # with the API) with DATABASE_URL. An unusable one stops here; no fallback.
+    thread_locks.configure(connect=pg_connect)
 
     checkpoints_path = Path(os.environ.get("PAPEER_CHECKPOINTS_FILE", "checkpoints.db"))
     sessions_path = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))

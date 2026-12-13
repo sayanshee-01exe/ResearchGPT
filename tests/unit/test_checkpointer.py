@@ -63,11 +63,11 @@ class FakeConnection:
         if "pg_try_advisory_lock" in sql:
             got = FakeConnection.busy == 0
             FakeConnection.busy = max(0, FakeConnection.busy - 1)
-            self.events.append(("lock", params[0]) if got else ("busy", params[0]))
+            self.events.append(("lock", tuple(params)) if got else ("busy", tuple(params)))
         elif "pg_advisory_lock" in sql:  # a blocking wait: never used (it deadlocks with setup)
-            self.events.append(("blocking-lock", params[0]))
+            self.events.append(("blocking-lock", tuple(params)))
         elif "pg_advisory_unlock" in sql:
-            self.events.append(("unlock", params[0]))
+            self.events.append(("unlock", tuple(params)))
         return type("Cursor", (), {"fetchone": staticmethod(lambda: (got,))})()
 
     def __enter__(self):
@@ -124,7 +124,7 @@ def test_database_url_selects_postgres_with_the_saver_settings(fakes, monkeypatc
 def test_setup_runs_under_an_advisory_lock_on_its_own_connection(fakes):
     make, events = fakes
     make()
-    key = checkpointer.SETUP_LOCK_KEY
+    key = checkpointer.SETUP_LOCK_KEYS
     assert events == [("lock", key), ("setup", None), ("unlock", key), ("close", None)]
     assert FakePool.instances[-1].connections == 0  # the lock never used a pool connection
 
@@ -133,7 +133,7 @@ def test_setup_polls_the_lock_while_another_worker_holds_it(fakes):
     make, events = fakes
     FakeConnection.busy = 2
     make()
-    key = checkpointer.SETUP_LOCK_KEY
+    key = checkpointer.SETUP_LOCK_KEYS
     assert events == [("busy", key), ("busy", key), ("lock", key), ("setup", None), ("unlock", key), ("close", None)]
 
 

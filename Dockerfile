@@ -34,5 +34,8 @@ COPY --from=frontend-build /app/frontend/dist frontend/dist
 
 EXPOSE 8000
 
-# Hosts like Railway pass the port in $PORT; default to 8000 locally.
-CMD ["sh", "-c", "uvicorn backend.api:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# Hosts like Railway pass the port in $PORT; default to 8000 locally. `exec`
+# makes uvicorn PID 1, so it gets SIGTERM itself (dash, /bin/sh here, does
+# not forward it). --timeout-graceful-shutdown bounds uvicorn's own wait for
+# open requests before the app's shutdown runs (see README: Shutdown).
+CMD ["sh", "-c", "exec uvicorn backend.api:app --host 0.0.0.0 --port ${PORT:-8000} --timeout-graceful-shutdown ${SHUTDOWN_GRACE_S:-10}"]

@@ -10,19 +10,25 @@ check_available() and reconnects.
 
 setup() creates and migrates the tables. Two workers starting together could
 race on its migration bookkeeping, so it runs under a Postgres advisory lock
-taken on a standalone connection, not one of the pool's. The lock is polled
+taken on a standalone connection, not one of the pool's. That lock uses the
+two-integer form, pg_advisory_lock(int4, int4), a key space of its own: the
+per-chat locks (backend/thread_lock.py) use the single 64-bit form, so the two
+can never collide. The lock is polled
 with pg_try_advisory_lock, never waited for with pg_advisory_lock: setup()
 runs CREATE INDEX CONCURRENTLY, which waits for every open transaction,
 including a second worker's blocked pg_advisory_lock call, which in turn waits
 for the first worker's lock. Postgres does not detect that cycle; both hang.
 """
 
+import functools
 import hashlib
 import logging
+import math
 import os
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -31,24 +37,58 @@ from backend.guardrails.output import describe_error
 
 logger = logging.getLogger(__name__)
 
-DB_POOL_MAX = int(os.environ.get("DB_POOL_MAX", "4"))
-DB_POOL_TIMEOUT_S = float(os.environ.get("DB_POOL_TIMEOUT_S", "5"))
-DB_CONNECT_TIMEOUT_S = float(os.environ.get("DB_CONNECT_TIMEOUT_S", "5"))
 
-# A stable 64-bit advisory lock key, apart from the per-chat lock keys.
-SETUP_LOCK_KEY = int.from_bytes(hashlib.blake2b(b"papeer:checkpoint-setup", digest_size=8).digest(), "big", signed=True)
+
+def env_number(name: str, default: str, *, minimum: float, maximum: float,
+               integer: bool = False, above: bool = False) -> float:
+    """A numeric setting, refused at startup unless it is a finite number in
+    [minimum, maximum] (or (minimum, maximum] with above=True)."""
+    raw = os.environ.get(name, "").strip() or default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(f"{name}={raw!r} is not a number") from None
+    if not math.isfinite(value):
+        raise RuntimeError(f"{name}={raw!r} must be a finite number")
+    if integer and value != int(value):
+        raise RuntimeError(f"{name}={raw!r} must be a whole number")
+    low_ok = value > minimum if above else value >= minimum
+    if not low_ok or value > maximum:
+        bound = f"above {minimum:g}" if above else f"at least {minimum:g}"
+        raise RuntimeError(f"{name}={raw!r} must be {bound} and at most {maximum:g}")
+    return int(value) if integer else value
+
+
+DB_POOL_MAX = int(env_number("DB_POOL_MAX", "4", minimum=1, maximum=1000, integer=True))
+DB_POOL_TIMEOUT_S = env_number("DB_POOL_TIMEOUT_S", "5", minimum=0, maximum=600, above=True)
+DB_CONNECT_TIMEOUT_S = env_number("DB_CONNECT_TIMEOUT_S", "5", minimum=0, maximum=600, above=True)
+
+
+def _int4_pair(namespace: bytes) -> tuple[int, int]:
+    digest = hashlib.blake2b(namespace, digest_size=8).digest()
+    return (int.from_bytes(digest[:4], "big", signed=True), int.from_bytes(digest[4:], "big", signed=True))
+
+
+# The two-integer advisory lock key of setup(); see the module docstring.
+SETUP_LOCK_KEYS = _int4_pair(b"papeer:checkpoint-setup")
 SETUP_LOCK_WAIT_S = 120.0
 SETUP_LOCK_POLL_S = 0.2
 _sleep, _clock = time.sleep, time.monotonic  # patched in tests
 
 
 class DatabaseUnavailable(Exception):
-    """The checkpoint database cannot serve this request now (HTTP 503).
-    reason: "pool_exhausted" or "unreachable"."""
+    """The database cannot serve this request now (HTTP 503). reason:
+    "pool_exhausted", "unreachable", "lock_capacity" (every chat-lock
+    connection is in use) or "draining" (shutting down)."""
 
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+class LockLost(Exception):
+    """This turn no longer holds its chat's lock (or never did): the write or
+    side effect it was about to make is refused."""
 
 
 def as_unavailable(error: BaseException) -> DatabaseUnavailable | None:
@@ -69,6 +109,49 @@ def database_url() -> str:
     return os.environ.get("DATABASE_URL", "").strip()
 
 
+POOLER_PORTS = {6432, 6543}
+
+
+def refuse_pooler(url: str) -> None:
+    """Session-level advisory locks need one backend per connection; a
+    transaction-mode pooler (PgBouncer, Supabase 6543, Neon "-pooler") hands
+    each statement to any backend. Refuse URLs that look like one, unless
+    DB_ALLOW_POOLER=1 (unsupported for transaction mode; see README)."""
+    from psycopg.conninfo import conninfo_to_dict
+
+    allow = os.environ.get("DB_ALLOW_POOLER", "0").strip() or "0"
+    if allow not in ("0", "1"):
+        raise RuntimeError(f"DB_ALLOW_POOLER={allow!r} must be 0 or 1")
+    if allow == "1":
+        return
+    try:
+        info = conninfo_to_dict(url)
+    except Exception:
+        return  # unparseable: the connection attempt reports it
+    host = str(info.get("host", "")).lower()
+    try:
+        port = int(str(info.get("port", "5432")).split(",")[0])
+    except ValueError:
+        port = 5432
+    if "pooler" in host or "pgbouncer" in host or port in POOLER_PORTS:
+        raise RuntimeError(
+            f"DATABASE_URL ({describe_target(url)}) looks like a connection pooler; the chat locks need "
+            "a direct (session) connection. Use the direct database URL, or set DB_ALLOW_POOLER=1 for a "
+            "session-mode pooler (transaction mode is not supported)"
+        )
+
+
+def redact_password(text: str, url: str) -> str:
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        password = conninfo_to_dict(url).get("password")
+    except Exception:
+        password = None
+    # A very short password would turn every match of it into "***".
+    return text.replace(password, "***") if password and len(password) >= 4 else text
+
+
 def describe_target(url: str) -> str:
     """host:port/dbname, never the password."""
     from psycopg.conninfo import conninfo_to_dict
@@ -78,6 +161,10 @@ def describe_target(url: str) -> str:
     except Exception:
         return "(unparseable DATABASE_URL)"
     return f"{info.get('host', 'localhost')}:{info.get('port', 5432)}/{info.get('dbname', '')}"
+
+
+# Shutdown never waits for the saver's lock longer than this.
+CLOSE_LOCK_WAIT_S = 5.0
 
 
 class Checkpoints:
@@ -100,19 +187,31 @@ class Checkpoints:
                 raise
             raise unavailable from e
 
-    def close(self) -> None:
-        """Under the saver's own lock, so no checkpoint call is cut off midway;
-        a call that starts afterwards fails, and its turn is repaired later."""
+    @contextmanager
+    def connection(self) -> Iterator[Any]:
+        """A pool connection for a short query (Postgres only)."""
+        if self._pool is None:
+            raise RuntimeError("no Postgres pool")
+        with self._pool.connection() as conn:
+            yield conn
+
+    def close(self, timeout: float = CLOSE_LOCK_WAIT_S) -> bool:
+        """Under the saver's own lock, taken with a timeout (never waited for
+        without bound), so no checkpoint call is cut off midway; a call that
+        starts afterwards fails, and its turn is repaired later. True when the
+        lock was taken: no checkpoint call was running at close."""
         lock = getattr(self.saver, "lock", None)
-        got = lock.acquire(timeout=5) if lock is not None else False
+        got = lock.acquire(timeout=timeout) if lock is not None else False
         try:
             if self._pool is not None:
-                self._pool.close()
+                # Connections still checked out are only closed when returned.
+                self._pool.close(timeout=timeout)
             if self._conn is not None and got:  # never close SQLite under a running statement
                 self._conn.close()
         finally:
             if got:
                 lock.release()
+        return got
 
 
 def make_checkpointer(
@@ -132,11 +231,11 @@ def make_checkpointer(
 def _postgres(url: str, pool_factory: Callable[..., Any] | None, connect: Callable[..., Any] | None) -> Checkpoints:
     from langgraph.checkpoint.postgres import PostgresSaver
     from psycopg import Connection
-    from psycopg.conninfo import conninfo_to_dict
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
 
     target = describe_target(url)
+    refuse_pooler(url)
     if DB_POOL_MAX < 2:
         raise RuntimeError(
             f"DB_POOL_MAX is {DB_POOL_MAX}; it must be at least 2 (the checkpoint saver holds one "
@@ -164,13 +263,7 @@ def _postgres(url: str, pool_factory: Callable[..., Any] | None, connect: Callab
         _setup(saver, url, connect or Connection.connect)
     except Exception as e:
         pool.close()
-        detail = describe_error(e)
-        try:
-            password = conninfo_to_dict(url).get("password")
-        except Exception:
-            password = None
-        if password:
-            detail = detail.replace(password, "***")
+        detail = redact_password(describe_error(e), url)
         # `from None`: the original error's traceback could carry the URL.
         raise RuntimeError(f"DATABASE_URL is set but Postgres at {target} cannot be used: {detail}") from None
     logger.info("checkpoints: Postgres %s (pool max %d)", target, DB_POOL_MAX)
@@ -183,11 +276,52 @@ def _setup(saver: Any, url: str, connect: Callable[..., Any]) -> None:
     lock is polled (see the module docstring for why it is never waited on)."""
     with connect(url, autocommit=True, connect_timeout=max(1, round(DB_CONNECT_TIMEOUT_S))) as conn:
         deadline = _clock() + SETUP_LOCK_WAIT_S
-        while not conn.execute("SELECT pg_try_advisory_lock(%s)", (SETUP_LOCK_KEY,)).fetchone()[0]:
+        while not conn.execute("SELECT pg_try_advisory_lock(%s::int4, %s::int4)", SETUP_LOCK_KEYS).fetchone()[0]:
             if _clock() >= deadline:
                 raise RuntimeError(f"another process has held the checkpoint setup lock for over {SETUP_LOCK_WAIT_S:g} s")
             _sleep(SETUP_LOCK_POLL_S)
         try:
             saver.setup()
         finally:
-            conn.execute("SELECT pg_advisory_unlock(%s)", (SETUP_LOCK_KEY,))
+            conn.execute("SELECT pg_advisory_unlock(%s::int4, %s::int4)", SETUP_LOCK_KEYS)
+
+
+# ── Write guard ──────────────────────────────────────────────────────────────
+
+LEASE_KEY = "papeer_lock_lease"
+
+
+def guard_writes(saver: Any, locks: Any) -> Any:
+    """Refuse checkpoint writes from anything but a running chat turn that
+    holds its chat's lock. The turn's LockLease (backend/thread_lock.py) rides
+    in config["configurable"][LEASE_KEY]; each put/put_writes is registered as
+    in flight under the lock's mutex, atomically with the ownership check and
+    the shutdown "closed" flag (locks.write_slot).
+
+    This narrows the stale-writer window; it is not fencing. The lock can be
+    lost between the check and the write, and a write already admitted may
+    complete. Every legitimate write in this app (graph.stream and recovery's
+    update_state, both inside a chat turn) carries a lease; any other path
+    fails loudly with LockLost."""
+
+    def lease_of(config: dict) -> Any:
+        configurable = config.get("configurable") or {}
+        lease = configurable.get(LEASE_KEY)
+        if lease is None:
+            raise LockLost("checkpoint write outside a chat turn")
+        if configurable.get("thread_id") != lease.session_id:
+            raise LockLost("checkpoint write for another chat than the turn's")
+        return lease
+
+    def guarded(method: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(method)  # keeps the signature: LangGraph inspects put_writes for task_path
+        def call(config, *args, **kwargs):
+            lease = lease_of(config)
+            with locks.write_slot(lease.session_id, lease.token):
+                return method(config, *args, **kwargs)
+
+        return call
+
+    saver.put = guarded(saver.put)
+    saver.put_writes = guarded(saver.put_writes)
+    return saver

@@ -4,6 +4,7 @@ goes back (normal end, exception, client disconnect, idle expiry)."""
 import json
 import logging
 import threading
+import time
 
 import anyio
 import pytest
@@ -211,6 +212,9 @@ def test_lock_is_released_when_the_client_disconnects(env, spec_version):
     opener.join(10)
     assert graph.closed.wait(10)
     assert not graph.finished  # stopped midway, not run to completion
+    deadline = time.monotonic() + 10  # released by the turn's finisher, once the step stopped
+    while thread_locks.is_busy(one) and time.monotonic() < deadline:
+        time.sleep(0.02)
     assert not thread_locks.is_busy(one)
     assert any(m["type"] == "http.response.start" and m["status"] == 200 for m in sent)
 
@@ -218,7 +222,7 @@ def test_lock_is_released_when_the_client_disconnects(env, spec_version):
 def test_a_turn_that_keeps_streaming_keeps_the_lock_past_the_ttl(env, monkeypatch):
     one = env["sessions"][0]
     clock = Clock()
-    monkeypatch.setattr(thread_locks, "clock", clock)
+    monkeypatch.setattr(thread_locks.impl, "clock", clock)
     graph = env["graph"]
     graph.events = 6
 
@@ -254,19 +258,24 @@ def test_a_turn_that_keeps_streaming_keeps_the_lock_past_the_ttl(env, monkeypatc
     assert not thread_locks.is_busy(one)
 
 
-def test_a_silent_turn_past_the_ttl_is_taken_over(env, monkeypatch, caplog):
+def test_a_silent_running_turn_past_the_ttl_is_never_taken_over(env, monkeypatch, caplog):
+    """PR B took a silent holder over after the TTL, so a stale turn could
+    write under the new holder. Now a running turn keeps its lock however
+    long it is silent: a WARNING, and the newcomer gets 409."""
     one = env["sessions"][0]
     clock = Clock()
-    monkeypatch.setattr(thread_locks, "clock", clock)
+    monkeypatch.setattr(thread_locks.impl, "clock", clock)
     thread, box = start_live_turn(env, one)
     clock.now += 301  # no event for longer than the TTL
     env["graph"].blocking.discard(one)
     with caplog.at_level(logging.WARNING, logger="backend.thread_lock"):
         second = chat(env, one)
-    assert second.status_code == 200
-    assert f"stale thread lock on {one} taken over" in caplog.text
-    finish(env, thread)  # the old turn ends late; its release must not matter
+    assert second.status_code == 409
+    assert f"thread lock on {one} idle for 301 s but its turn is still running; not taken over" in caplog.text
+    finish(env, thread)
+    assert box["response"].status_code == 200 and events(box["response"])[-1]["type"] == "done"
     assert not thread_locks.is_busy(one)
+    assert chat(env, one).status_code == 200
 
 
 def test_deleting_a_live_thread_gets_409(env):

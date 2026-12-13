@@ -22,7 +22,16 @@ from pydantic import BaseModel, Field, field_validator
 from backend import guardrails, memory, sessions_store, users
 from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
 from backend.btw_handler import handle_btw
-from backend.checkpointer import DatabaseUnavailable, as_unavailable, make_checkpointer
+from backend.checkpointer import (
+    CLOSE_LOCK_WAIT_S,
+    LEASE_KEY,
+    DatabaseUnavailable,
+    LockLost,
+    as_unavailable,
+    env_number,
+    guard_writes,
+    make_checkpointer,
+)
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
 from backend.guardrails import ratelimit
 from backend.guardrails.output import StreamRedactor, describe_error, redact
@@ -45,15 +54,31 @@ from backend.memory.consolidate import (
 from backend.paper_loader import load_arxiv, load_document, load_webpage
 from backend.rag_graph import build_graph
 from backend.recovery import recover_thread, repaired_view
-from backend.thread_lock import BUSY_BODY, ThreadBusy, holding, thread_locks
+from backend.thread_lock import (
+    BUSY_BODY,
+    DB_LOCK_RELEASE_WAIT_S,
+    Execution,
+    LockLease,
+    ThreadBusy,
+    holding,
+    release_soon,
+    release_until_done,
+    thread_locks,
+)
 from backend.vector_store import add_paper, count_chunks, delete_session_vectors, list_papers
 
 logger = logging.getLogger(__name__)
 
-# On shutdown, answers still streaming get this long to finish before the
-# checkpoint database is closed under them (they then end with an error
-# event, and the next request repairs the thread).
-SHUTDOWN_GRACE_S = float(os.environ.get("SHUTDOWN_GRACE_S", "10"))
+# On shutdown, answers still streaming get SHUTDOWN_GRACE_S to finish; the
+# rest are then asked to stop and get SHUTDOWN_CANCEL_WAIT_S to do so (they
+# end with a "shutting_down" error event, and the next request repairs the
+# thread). See shutdown() for the full order.
+SHUTDOWN_GRACE_S = env_number("SHUTDOWN_GRACE_S", "10", minimum=0, maximum=3600)
+SHUTDOWN_CANCEL_WAIT_S = env_number("SHUTDOWN_CANCEL_WAIT_S", "5", minimum=0, maximum=600)
+THREAD_JOIN_WAIT_S = 2.0
+
+# Set at shutdown: chat, /btw and delete answer 503 from then on.
+_draining = threading.Event()
 
 _streams_lock = threading.Lock()
 _active_streams = 0
@@ -76,16 +101,75 @@ def _stream_ended() -> None:
         _active_streams -= 1
 
 
-async def shutdown(grace_s: float | None = None) -> None:
-    """Wait (bounded) for streaming answers, then close the checkpoint store."""
-    grace_s = SHUTDOWN_GRACE_S if grace_s is None else grace_s
-    deadline = time.monotonic() + grace_s
-    while active_streams() and time.monotonic() < deadline:
+_finishers_lock = threading.Lock()
+_finishers: set[threading.Thread] = set()
+
+
+async def _wait_until(done: Callable[[], bool], timeout_s: float) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while not done():
+        if time.monotonic() >= deadline:
+            return False
         await anyio.sleep(0.05)
-    left = active_streams()
-    if left:
-        logger.warning("shutting down with %d answer(s) still streaming; they will be interrupted", left)
-    await anyio.to_thread.run_sync(checkpoints.close)
+    return True
+
+
+async def shutdown(grace_s: float | None = None, cancel_wait_s: float | None = None) -> None:
+    """Bounded, and never frees a chat lock while its turn might still write.
+
+    (a) Draining: chat, /btw and delete answer 503; no new lock acquisitions.
+        (Under uvicorn this runs after it has closed its listeners and waited
+        --timeout-graceful-shutdown; see the Dockerfile.)
+    (b) Wait up to SHUTDOWN_GRACE_S for turns still running.
+    (c) Ask the rest to stop; wait up to SHUTDOWN_CANCEL_WAIT_S for them.
+    (d) The write guard's closed flag first, then the checkpoint store (its
+        saver lock taken with a timeout), then the lock connections. If a
+        checkpoint write or a turn may still be running, the lock connections
+        are kept open (ERROR) and closed by the process exiting.
+    (e) The lock's threads and the turns' finishers are stopped/joined.
+    """
+    grace_s = SHUTDOWN_GRACE_S if grace_s is None else grace_s
+    cancel_wait_s = SHUTDOWN_CANCEL_WAIT_S if cancel_wait_s is None else cancel_wait_s
+    _draining.set()
+    locks = thread_locks.impl if thread_locks.configured else None
+    if locks is not None:
+        locks.drain()
+
+    def quiet() -> bool:
+        return active_streams() == 0 and (locks is None or locks.acquisitions_in_progress() == 0)
+
+    if not await _wait_until(quiet, grace_s):
+        logger.warning("shutting down with %d answer(s) still running; asking them to stop", active_streams())
+    executions = [e for e in locks.executions() if not e.done.is_set()] if locks is not None else []
+    for execution in executions:
+        execution.cancel.set()
+    stopped = await _wait_until(
+        lambda: all(e.done.is_set() for e in executions) and quiet(), cancel_wait_s)
+
+    clean = True
+    if locks is not None:
+        locks.close_writes()
+        if not await _wait_until(lambda: locks.writes_in_flight() == 0, CLOSE_LOCK_WAIT_S):
+            clean = False
+    if not await anyio.to_thread.run_sync(checkpoints.close, CLOSE_LOCK_WAIT_S):
+        clean = False
+    if not stopped or any(not e.done.is_set() for e in executions):
+        clean = False
+    if locks is not None:
+        if clean:
+            if not await anyio.to_thread.run_sync(locks.close):
+                logger.error("shutdown: some chat lock connections did not close; the process exit closes them")
+        else:
+            logger.error(
+                "shutdown: a turn or checkpoint write may still be running; its chat locks stay held "
+                "until the process exits"
+            )
+            await anyio.to_thread.run_sync(locks.stop_threads)
+    with _finishers_lock:
+        finishers = list(_finishers)
+    deadline = time.monotonic() + THREAD_JOIN_WAIT_S
+    for thread in finishers:
+        await anyio.to_thread.run_sync(thread.join, max(0.0, deadline - time.monotonic()))
 
 
 @asynccontextmanager
@@ -109,11 +193,31 @@ UNAVAILABLE_BODY = {
 }
 
 
+DRAINING_BODY = {
+    "code": "service_unavailable",
+    "message": "The server is restarting. Please try again in a moment.",
+}
+
+
 @app.exception_handler(DatabaseUnavailable)
 async def database_unavailable(request: Request, exc: DatabaseUnavailable) -> JSONResponse:
-    """The checkpoint database is unreachable or has no free connection."""
-    logger.warning("checkpoint database unavailable (%s) for %s", exc.reason, request.url.path)
+    """The database is unreachable, has no free connection (pool or chat
+    locks), or the server is shutting down."""
+    logger.warning("service unavailable (%s) for %s", exc.reason, request.url.path)
+    body = DRAINING_BODY if exc.reason == "draining" else UNAVAILABLE_BODY
+    return JSONResponse(status_code=503, content=body, headers={"Retry-After": "5"})
+
+
+@app.exception_handler(LockLost)
+async def lock_lost(request: Request, exc: LockLost) -> JSONResponse:
+    """The request lost its chat's lock midway (a delete is finished later)."""
+    logger.warning("chat lock lost during %s", request.url.path)
     return JSONResponse(status_code=503, content=UNAVAILABLE_BODY, headers={"Retry-After": "5"})
+
+
+def _refuse_while_draining() -> None:
+    if _draining.is_set():
+        raise DatabaseUnavailable("draining")
 
 
 def _raise_if_database_down(error: Exception) -> None:
@@ -151,6 +255,16 @@ _rename_llm = ChatOpenAI(model="gpt-5.4-mini")
 # SQLite unless DATABASE_URL is set (backend/checkpointer.py); an unusable
 # DATABASE_URL stops startup here.
 checkpoints = make_checkpointer(sqlite_path=os.environ.get("PAPEER_CHECKPOINTS_FILE", "checkpoints.db"))
+# The chat lock: Postgres with DATABASE_URL, else in-process; chosen once,
+# here, after the environment is loaded. An unusable one stops startup (and
+# closes the checkpoint store first); it never falls back.
+try:
+    thread_locks.configure(query_connection=checkpoints.connection if checkpoints.kind == "postgres" else None)
+except BaseException:
+    checkpoints.close()
+    raise
+# Checkpoint writes only from a running chat turn that holds its lock.
+guard_writes(checkpoints.saver, thread_locks)
 graph = build_graph(checkpointer=checkpoints.saver)
 
 
@@ -380,32 +494,185 @@ class ClosingStreamingResponse(StreamingResponse):
                 await self.body_iterator.aclose()
 
 
-async def _in_thread(events: Iterator[str]) -> AsyncIterator[str]:
-    """A sync event generator, one step at a time in a worker thread, closed
-    however iteration ends. A cancelled step is waited for (run_sync is not
-    cancellable), so once this has closed, the graph has stopped writing.
-    Starlette's iterate_in_threadpool never closes the generator."""
-    done = object()
-    try:
-        while True:
-            event = await anyio.to_thread.run_sync(next, events, done)
-            if event is done:
+INTERRUPT_POLL_S = 0.1
+LOCK_LOST_EVENT = {"type": "error", "code": "lock_lost", "message": "This answer was interrupted. Please ask again."}
+SHUTTING_DOWN_EVENT = {
+    "type": "error", "code": "shutting_down", "message": "The server is restarting. Please ask again in a moment.",
+}
+_END = object()
+
+
+class _Turn:
+    """A chat turn that holds its chat's lock. Its sync event generator runs
+    one step at a time in a worker thread; meanwhile the response watches
+    (every INTERRUPT_POLL_S, no query: the heartbeat does the checking) for a
+    lost lock or a shutdown cancel, and on either sends the error event at
+    once, without waiting for the step.
+
+    Clean-up runs exactly once, in a finisher thread, however the turn ends
+    (done, failed, lock lost, cancelled, client gone, or the body never
+    started): wait for the running step, close the generator (the graph
+    stops), mark the execution ended (done once its guarded writes are
+    through), and only then: last_active, the lock, the concurrency slot."""
+
+    def __init__(self, locks, session_id: str, token: str, execution: Execution,
+                 events: Iterator[str], slot: "ChatSlot"):
+        self.locks, self.session_id, self.token = locks, session_id, token
+        self.execution, self.events, self.slot = execution, events, slot
+        self._step_lock = threading.Lock()
+        self._stepping = False
+        self._closing = False
+        self._step_done = threading.Event()
+        self._step_done.set()
+        self._claim_lock = threading.Lock()
+        self._claimed = False
+        self.finished = threading.Event()
+        _stream_started()
+
+    def _step(self) -> object:
+        # Checked at entry: a step abandoned before it started may still run
+        # later, or never; once closing, it never touches the generator.
+        with self._step_lock:
+            if self._closing:
+                return _END
+            self._stepping = True
+            self._step_done.clear()
+        try:
+            return next(self.events, _END)
+        finally:
+            with self._step_lock:
+                self._stepping = False
+                self._step_done.set()
+
+    def _interrupt(self) -> dict | None:
+        if self.execution.cancel.is_set():
+            return SHUTTING_DOWN_EVENT
+        if not self.locks.write_allowed(self.session_id, self.token):
+            return LOCK_LOST_EVENT
+        return None
+
+    async def _next(self) -> dict:
+        box: dict = {}
+        async with anyio.create_task_group() as tg:
+            async def step() -> None:
+                try:
+                    box["event"] = await anyio.to_thread.run_sync(self._step, abandon_on_cancel=True)
+                except Exception as e:
+                    box["error"] = e
+                tg.cancel_scope.cancel()
+
+            async def watch() -> None:
+                while True:
+                    await anyio.sleep(INTERRUPT_POLL_S)
+                    event = self._interrupt()
+                    if event is not None:
+                        box["interrupt"] = event
+                        tg.cancel_scope.cancel()
+                        return
+
+            tg.start_soon(step)
+            tg.start_soon(watch)
+        return box
+
+    async def body(self) -> AsyncIterator[str]:
+        try:
+            if not self.locks.begin(self.execution):
+                yield _sse(LOCK_LOST_EVENT)
                 return
-            yield event
-    finally:
-        with anyio.CancelScope(shield=True):
-            await anyio.to_thread.run_sync(events.close)
+            while True:
+                box = await self._next()
+                if "interrupt" in box:
+                    yield _sse(box["interrupt"])  # first; the step is left to the finisher
+                    return
+                if "error" in box:
+                    raise box["error"]
+                event = box.get("event", _END)
+                if event is _END:
+                    return
+                alive = self.locks.renew(self.session_id, self.token)  # activity, for the idle monitor
+                interrupt = SHUTTING_DOWN_EVENT if self.execution.cancel.is_set() else (
+                    None if alive else LOCK_LOST_EVENT)
+                if interrupt is not None:
+                    yield _sse(interrupt)
+                    return
+                yield event
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.finish()
+
+    async def finish(self) -> None:
+        with self._claim_lock:
+            if self._claimed:
+                return
+            self._claimed = True
+        thread = threading.Thread(target=self._finish_sync, name="chat-turn-finisher", daemon=True)
+        with _finishers_lock:
+            _finishers.add(thread)
+        thread.start()
+        # Bounded: normally the lock is free once the response ends; past the
+        # bound the finisher keeps lock and slot until the execution stops.
+        if not await anyio.to_thread.run_sync(self.finished.wait, DB_LOCK_RELEASE_WAIT_S):
+            logger.warning(
+                "turn on %s is still running %.0f s after its stream ended; its lock and slot are kept until it stops",
+                self.session_id, DB_LOCK_RELEASE_WAIT_S,
+            )
+
+    def _finish_sync(self) -> None:
+        try:
+            with self._step_lock:
+                self._closing = True
+                stepping = self._stepping
+            if stepping:
+                while not self._step_done.wait(DB_LOCK_RELEASE_WAIT_S):
+                    logger.warning("turn on %s: a graph step is still running; its lock is kept", self.session_id)
+            try:
+                self.events.close()
+            except Exception as e:
+                logger.error("closing the turn on %s failed: %s", self.session_id, describe_error(e))
+            self.locks.end(self.execution)
+            while not self.execution.done.wait(DB_LOCK_RELEASE_WAIT_S):
+                logger.warning("turn on %s: a checkpoint write is still in flight; its lock is kept",
+                               self.session_id)
+            try:
+                if self.locks.holds(self.session_id, self.token):  # never for a lock it no longer owns
+                    _touch_finished(self.session_id)
+            except Exception as e:
+                logger.error("could not record activity for session %s: %s", self.session_id, describe_error(e))
+            release_until_done(self.locks, self.session_id, self.token)
+            try:
+                self.slot.release()
+            except Exception as e:
+                logger.error("could not release the chat slot of session %s: %s", self.session_id, describe_error(e))
+        finally:
+            self.finished.set()
+            _stream_ended()
+            with _finishers_lock:
+                _finishers.discard(threading.current_thread())
+
+
+class _TurnResponse(ClosingStreamingResponse):
+    """Cleans the turn up even when its body never starts (the client gone
+    before the response began): Starlette then never iterates it."""
+
+    def __init__(self, turn: _Turn):
+        super().__init__(turn.body(), media_type="text/event-stream")
+        self.turn = turn
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.turn.finish()
 
 
 def _holding(
     make_response: Callable[[], StreamingResponse],
     releases: tuple[Callable[[], None], ...],
-    renew: Callable[[], None] | None = None,
 ) -> StreamingResponse:
-    """A streaming response that runs `releases` once its stream has stopped:
-    done, failed, cancelled or the client gone; at once if building it fails.
-    `renew` runs on every event, so a lock's expiry is an idle timeout. A
-    stream that never starts is covered by the leases' expiry."""
+    """/btw: a streaming response that runs `releases` once its stream has
+    stopped: done, failed, cancelled or the client gone; at once if building
+    it fails."""
     def release_all() -> None:
         for release in releases:
             release()
@@ -421,8 +688,6 @@ def _holding(
     async def released_at_end():
         try:
             async for chunk in body:
-                if renew is not None:
-                    renew()
                 yield chunk
         finally:
             with anyio.CancelScope(shield=True):
@@ -500,12 +765,15 @@ def create_session(user: dict = Depends(get_current_user)):
 def delete_session(session_id: str, user: dict = Depends(get_current_user)):
     """Remove a thread along with its embeddings and its conversation history.
     Not while it is answering: 409, like a second chat request."""
+    _refuse_while_draining()
     _require_owned_session(session_id, user)
-    with holding(thread_locks, session_id):
-        return _delete_session(session_id, user)
+    with holding(thread_locks, session_id) as token:
+        # Again under the lock: the chat may have gone or changed meanwhile.
+        _require_owned_session(session_id, user)
+        return _delete_session(session_id, user, token)
 
 
-def _delete_session(session_id: str, user: dict) -> dict:
+def _delete_session(session_id: str, user: dict, token: str) -> dict:
     """The papers first: if Qdrant refuses, the session is kept so the user
     can retry (deleting the record first would orphan the collection). Then
     the checkpoint (chat history, keyed by thread id) and the session's
@@ -520,7 +788,10 @@ def _delete_session(session_id: str, user: dict) -> dict:
             delete_vectors=delete_session_vectors,
             delete_checkpoint=graph.checkpointer.delete_thread,
             forget_memory=lambda: forget_session(user["id"], session_id),
+            still_held=lambda: thread_locks.write_allowed(session_id, token),
         )
+    except LockLost:
+        raise  # 503; the record stays marked and maintenance finishes it
     except Exception as e:
         raise HTTPException(
             status_code=502,
@@ -594,12 +865,28 @@ def chat(
 ):
     # One request per thread: a second one gets 409 at once (backend/thread_lock.py).
     try:
-        session = _require_owned_session(session_id, user)
+        _refuse_while_draining()
+        _require_owned_session(session_id, user)
         token = thread_locks.acquire(session_id)
         if token is None:
             raise ThreadBusy(session_id)
     except BaseException:
         slot.release()
+        raise
+    locks = thread_locks.impl
+    execution = locks.execution(session_id, token)
+
+    def give_up() -> None:
+        locks.abandon_if_unstarted(execution)
+        release_soon(locks, session_id, token)
+        slot.release()
+
+    try:
+        # Again under the lock: the chat may have been deleted, expired or
+        # marked for either since the check above.
+        session = _require_owned_session(session_id, user)
+    except BaseException:
+        give_up()
         raise
     try:
         # Recorded before the graph runs: expiry skips a chat whose
@@ -608,27 +895,18 @@ def chat(
         if not sessions_store.touch(SESSIONS_FILE, session_id):
             raise HTTPException(status_code=404, detail="Session not found")
     except HTTPException:
-        thread_locks.release(session_id, token)
-        slot.release()
+        give_up()
         raise
     except Exception as e:
         logger.error("could not record activity for session %s: %s", session_id, describe_error(e))
     try:
         # Postgres: 503 now, rather than an error event once the stream has started.
         checkpoints.check_available()
-    except DatabaseUnavailable:
-        thread_locks.release(session_id, token)
-        slot.release()
+        events = _chat_events(session_id, session, req, user, LockLease(session_id, token))
+    except BaseException:
+        give_up()
         raise
-    return _holding(
-        lambda: _chat_response(session_id, session, req, user),
-        releases=(
-            lambda: _touch_finished(session_id),
-            lambda: thread_locks.release(session_id, token),
-            slot.release,
-        ),
-        renew=lambda: thread_locks.renew(session_id, token),
-    )
+    return _TurnResponse(_Turn(locks, session_id, token, execution, events, slot))
 
 
 def _touch_finished(session_id: str) -> None:
@@ -642,20 +920,24 @@ def _touch_finished(session_id: str) -> None:
 TURN_FAILED_MESSAGE = "Something went wrong while answering. Please ask again."
 
 
-def _chat_response(session_id: str, session: dict, req: ChatRequest, user: dict) -> StreamingResponse:
+def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, lease: LockLease) -> Iterator[str]:
+    """The turn's events (a sync generator). `lease` is the turn's claim to
+    the chat's lock: it rides in the graph config to the checkpoint write
+    guard, and memory logging and naming check it first."""
     is_first_message = not session.get("is_named")
     decision = check_input(req.message)
     guard_debug = _guard(decision, user["id"], "chat")
     if decision.blocked:
         # Never reaches the graph, the session-naming model or memory.
-        return ClosingStreamingResponse(
-            _blocked_stream(decision, guard_debug, session_name=None),
-            media_type="text/event-stream",
-        )
+        return _blocked_stream(decision, guard_debug, session_name=None)
     message = decision.text
 
+    def still_held() -> None:
+        if not thread_locks.write_allowed(session_id, lease.token):
+            raise LockLost(f"the turn on chat {session_id} no longer holds its lock")
+
     def turn_events():
-        config = {"configurable": {"thread_id": session_id}}
+        config = {"configurable": {"thread_id": session_id, LEASE_KEY: lease}}
         # Holding the thread's lock, so a turn that looks unfinished really
         # was interrupted: repair it before this turn reads the history.
         recovered = recover_thread(graph, config)
@@ -741,16 +1023,21 @@ def _chat_response(session_id: str, session: dict, req: ChatRequest, user: dict)
         # Feed the write path. Logging is a single insert; consolidation (and
         # even deciding whether it is due) happens on a background thread.
         # Flagged turns are kept out: they could plant instructions in memory.
+        still_held()  # no memory and no naming for a turn that lost its lock
         if memory.MEMORY_ENABLED and user.get("id") and not decision.flagged:
             try:
+                still_held()
                 log_turn(user["id"], session_id, message, response_text, final_values.get("route"))
                 maybe_consolidate(user["id"])
+            except LockLost:
+                raise
             except Exception:
                 logger.exception("could not log turn for long-term memory")
 
         session_name = None
         if is_first_message:
             session_name = generate_session_name(message)
+            still_held()
 
             def name_it(sessions: dict) -> None:
                 record = sessions.get(session_id)
@@ -774,12 +1061,15 @@ def _chat_response(session_id: str, session: dict, req: ChatRequest, user: dict)
         A closed stream (client gone) raises GeneratorExit, not caught here."""
         try:
             yield from turn_events()
+        except LockLost as e:
+            logger.warning("chat turn on %s stopped: %s", session_id, e)
+            yield _sse(LOCK_LOST_EVENT)
         except Exception as e:
             logger.error("chat turn failed for session %s: %s", session_id, describe_error(e))
             logger.debug("chat turn failure traceback", exc_info=True)
             yield _sse({"type": "error", "message": TURN_FAILED_MESSAGE})
 
-    return ClosingStreamingResponse(_in_thread(event_stream()), media_type="text/event-stream")
+    return event_stream()
 
 
 # ── /btw side channel (streaming) ───────────────────────────────────────────
@@ -790,6 +1080,11 @@ def btw(
     user: dict = Depends(get_current_user),
     slot: ChatSlot = Depends(chat_rate_limit),
 ):
+    try:
+        _refuse_while_draining()
+    except BaseException:
+        slot.release()
+        raise
     return _holding(lambda: _btw_response(req, user), releases=(slot.release,))
 
 

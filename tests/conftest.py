@@ -60,6 +60,11 @@ os.environ.update({
     "DB_POOL_TIMEOUT_S": "5",
     "DB_CONNECT_TIMEOUT_S": "5",
     "SHUTDOWN_GRACE_S": "10",
+    "SHUTDOWN_CANCEL_WAIT_S": "5",
+    "DB_LOCK_CONNECTIONS_MAX": "16",
+    "DB_LOCK_HEARTBEAT_S": "5",
+    "DB_LOCK_RELEASE_WAIT_S": "10",
+    "DB_ALLOW_POOLER": "0",
     # Set (empty), not removed: load_dotenv() never overrides a set variable,
     # so a developer's .env cannot switch the suite to Postgres.
     "DATABASE_URL": "",
@@ -104,16 +109,27 @@ socket_allow_hosts(ALLOWED_HOSTS, allow_unix_socket=True)
 
 @pytest.fixture(autouse=True)
 def _fresh_rate_limits():
-    """Rate-limit state is process-wide; no test may inherit another's."""
-    from backend.guardrails import ratelimit
+    """Rate-limit and chat-lock state is process-wide; no test may inherit
+    another's, whatever the order: each test gets its own in-process lock
+    (DATABASE_URL is pinned empty), and a shutdown a test ran is undone."""
+    import sys
 
-    from backend.thread_lock import thread_locks
+    from backend.guardrails import ratelimit
+    from backend.thread_lock import InProcessThreadLock, thread_locks
 
     ratelimit.reset_all()
-    thread_locks.reset()
+    thread_locks.install(InProcessThreadLock())
+    api = sys.modules.get("backend.api")
+    if api is not None:
+        api._draining.clear()
     yield
     ratelimit.reset_all()
-    thread_locks.reset()
+    lock = thread_locks.install(InProcessThreadLock())
+    if lock is not None:
+        lock.reset()
+    api = sys.modules.get("backend.api")
+    if api is not None:
+        api._draining.clear()
 
 
 @pytest.fixture(autouse=True)
