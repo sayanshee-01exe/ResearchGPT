@@ -136,14 +136,106 @@ DATABASE_URL=postgresql://papeer:papeer-local-only@127.0.0.1:54329/papeer
   `{"code": "service_unavailable"}` with `Retry-After: 5` (no free pool connection, or Postgres
   unreachable), and the app shows the message. Once an answer is streaming, a database error ends
   it with the usual error event, and the next request repairs the thread.
-- **Shutdown.** Answers still streaming get `SHUTDOWN_GRACE_S` (10 s) to finish before the pool
-  is closed; one still running after that ends with an error and is repaired on the next
-  request. (uvicorn itself first waits for open requests, up to `--timeout-graceful-shutdown`
-  when that is set, and the platform kills the process after its own stop timeout.)
-- **Still one worker.** The per-chat lock is still in process memory, so with Postgres too, run
-  one uvicorn worker until the lock moves to Postgres (next PR).
+- **Shutdown.** See [Shutdown](#shutdown) below: answers get time to finish, then are asked to
+  stop, and a chat lock is never freed while its turn might still write.
+- **The chat lock moves to Postgres too** (see [Chat locks with Postgres](#chat-locks-with-postgres)).
+  Cross-worker coordination is supported under valid lock ownership, with documented
+  failure-mode limitations. Other limits are still per process (see the list there), so more
+  workers multiply them.
 - Checkpoint writes go through one saver per process, which serialises them (as SQLite does), so
   a bigger `DB_POOL_MAX` does not add checkpoint concurrency; 4 is plenty.
+- **Postgres 14 or newer.** Lock connections set `idle_session_timeout=0`, a setting older
+  servers reject at connect.
+- **No connection poolers.** An advisory lock belongs to one server session, so a pooler in
+  transaction mode (PgBouncer, Supabase's pooler on 6543) would silently break it. Startup
+  refuses a `DATABASE_URL` whose port is 6432 or 6543 or whose host contains `pooler` or
+  `pgbouncer`. That check is a heuristic, and so is the startup self-check that a lock
+  connection keeps one backend across three statements: a pooler can pass both by chance.
+  `DB_ALLOW_POOLER=1` skips the refusal, for a pooler in **session** mode only; transaction
+  mode is not supported. Connect directly when you can.
+- **Setup lock (deploying over C2).** The startup migration lock now uses Postgres's two-integer
+  advisory key space, separate from the chat locks. While an old and a new version start at the
+  same moment during one deploy, they don't exclude each other's table setup. Both
+  migrations are idempotent; the worst case is one failed startup that the platform retries.
+
+#### Chat locks with Postgres
+
+With `DATABASE_URL` set, each chat's lock ([backend/thread_lock.py](backend/thread_lock.py)) is
+a Postgres session advisory lock, held on its own dedicated connection (not from the pool) for
+the whole turn. So a second worker or process, and the maintenance CLI, see it and answer 409. Two app
+instances were tested against one Postgres (`tests/integration/test_postgres_processes.py`),
+and the behaviour below is verified with real Postgres tests (`-m postgres`, see
+[Running Tests](#running-tests)).
+- **Key.** A signed 64-bit hash of the chat id (blake2b), the one-argument
+  `pg_try_advisory_lock`. A hash collision between two live chats would only cause a false 409.
+- **Ownership.** Each acquisition gets a lease, which travels in the graph config as an
+  object that is never stored, pickled, logged, traced or returned. Checkpoint writes
+  ([backend/checkpointer.py](backend/checkpointer.py), `guard_writes`) are refused unless they
+  come from the turn that currently holds that chat's lock with that lease, while the turn is
+  running. Every checkpoint write runs inside a chat turn (recovery included); `/btw`,
+  ingestion and maintenance's deletes never write checkpoints through the guard. A
+  checkpoint write anywhere else fails loudly. The graph has no subgraphs, so every write is in
+  the root namespace (`checkpoint_ns` is `""`), which a test checks.
+- **Release only after the turn stopped.** The lock, and the user's streaming slot, are released
+  only when the graph has returned, every admitted checkpoint write has finished, and the
+  memory log and chat naming (both part of the turn) are done. This holds even if the client
+  went away before the answer started. A turn whose step hangs keeps its lock (a WARNING every
+  `DB_LOCK_RELEASE_WAIT_S`) until it returns, or until the process exits.
+- **Detecting a lost lock (best effort).** A heartbeat thread per held lock checks `pg_locks` on
+  that lock's own connection every `DB_LOCK_HEARTBEAT_S`, with a statement timeout and TCP
+  keepalives. A broken connection counts as lost at once; another error is retried once. A
+  heartbeat that has not succeeded for 4 intervals also counts as lost. Once lost, always lost
+  for that lease. The turn then sends `{"type": "error", "code": "lock_lost", "message": "This
+  answer was interrupted. Please ask again."}` first and stops. Its later checkpoint writes,
+  memory log and naming are refused, and the next request repairs the thread. How fast a loss
+  is noticed depends on the network and the operating system; no fixed time is promised.
+- **What this does not do.** There is no fencing token in the checkpoint writes, so this is not
+  strict stale-writer prevention. A write admitted just before the loss was noticed can
+  still complete, and the check and the write can race. The guard only narrows that window.
+- **Idle turns are never taken over.** `THREAD_LOCK_TTL_S` only logs a WARNING (once per TTL)
+  for a held lock with no activity; the lock is kept while its turn may still run.
+- **Capacity.** At most `DB_LOCK_CONNECTIONS_MAX` locks per process. Beyond that, a chat gets
+  503 (`Retry-After: 5`, same message as "Postgres down"), never a wait.
+- `maybe_consolidate` (long-term memory) stays a per-user background job, as before; it does not
+  write the chat thread and does not take the chat lock.
+
+**Connection budget.** Per app process: `DB_POOL_MAX` + `DB_LOCK_CONNECTIONS_MAX`, plus 2 short
+ones at startup (setup and self-check). Maintenance uses 2. Add `superuser_reserved_connections`
+(3 by default) and some headroom. **Double the app part during a deploy**, while the old and
+the new version overlap. Example with Postgres's default `max_connections=100`, 2 workers
+and the defaults: 2×(4+16+2) + 2 + 3 + 10 = 59 normally, but about 103 during the overlap,
+too many. With `DB_LOCK_CONNECTIONS_MAX=8`: 2×2×(4+8+2) + 2 + 3 + 10 = 71.
+
+**Still per process, even with Postgres:** the rate-limit windows, the ingest window, the
+streaming-slot counter, `users.json` writes, the memory consolidation lock, `memory.db`'s WAL
+setup and the cache of indexed collections. **Not shared across replicas at all:**
+`sessions.json`, `users.json`, `memory.db` and uploaded documents, so replicas on several hosts
+are still not supported.
+
+#### Shutdown
+
+On SIGTERM, uvicorn first stops accepting connections and waits up to
+`--timeout-graceful-shutdown` (the Dockerfile sets it to `SHUTDOWN_GRACE_S`, and `exec`s uvicorn
+so it receives the signal). Then the app ([backend/api.py](backend/api.py), `shutdown`), in order:
+1. Drains: chat, `/btw` and delete answer 503 "The server is restarting. Please try again in a
+   moment.", and no new chat lock is taken (one that completes after this is released at once).
+2. Waits up to `SHUTDOWN_GRACE_S` for running answers and lock acquisitions.
+3. Asks the rest to stop (they send `shutting_down` "The server is restarting. Please ask again
+   in a moment.") and waits up to `SHUTDOWN_CANCEL_WAIT_S` for them.
+4. Refuses new checkpoint writes, waits up to 5 s for admitted ones, then closes the checkpoint
+   store (its saver lock taken with a 5 s timeout, then the pool closed with a 5 s timeout).
+5. Closes the lock connections, but only if every turn has stopped and no checkpoint write
+   may still be running. Otherwise it **keeps them open**, logs an ERROR ("its chat locks stay
+   held until the process exits"), and the process exit closes them. No backend is ever
+   terminated.
+6. Stops the heartbeat and monitor threads (5 s) and joins the turns' finishers (2 s).
+
+Set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` (Railway's default is 0: an immediate kill) to at
+least `2×SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S + 30`, which is **55** with the defaults. That
+covers uvicorn's wait, step 2, step 3, and steps 4–6 (5 + 5 + 5 + 5 + 5 + 2 s, plus slack). A lock
+connection that is itself wedged can add up to `2×(2×DB_LOCK_HEARTBEAT_S + 2)` s while its
+release is retried. Past the platform's limit, the kill closes every connection, and Postgres
+frees the locks with them.
 
 **Railway.**
 1. Add a Postgres service to the project.
@@ -152,6 +244,8 @@ DATABASE_URL=postgresql://papeer:papeer-local-only@127.0.0.1:54329/papeer
 3. Keep the API service's volume: `sessions.json`, `users.json` and `memory.db` are still files
    on it, so the app still runs as one service on one host, and maintenance still runs inside
    that service.
+4. Set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to at least 55 (see [Shutdown](#shutdown)), and
+   check the [connection budget](#chat-locks-with-postgres) against the plan's `max_connections`.
 
 ---
 
@@ -207,7 +301,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `RATE_CHAT_CONCURRENT` | `2` | Answers one user can stream at once (429 after) |
 | `RATE_CHAT_LEASE_S` | `120` | A stream's slot is freed after this many seconds even if its connection never closes |
 | `RATE_INGEST_PER_HOUR` | `10` | File uploads, URL loads and arXiv loads per user per hour, combined (429 after) |
-| `THREAD_LOCK_TTL_S` | `300` | A chat thread's lock is taken over after this many seconds with no streamed event (an idle timeout, not a limit on answer length) |
+| `THREAD_LOCK_TTL_S` | `300` | A chat lock silent this long gets a WARNING; without Postgres it is taken over only if its turn never started or has finished, never while it runs (an idle timeout, not a limit on answer length; at most 86400, more than `DB_LOCK_HEARTBEAT_S`) |
 
 ### Conversation history settings (optional)
 
@@ -234,7 +328,14 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `DB_POOL_MAX` | `4` | Most pooled Postgres connections per process; at least 2 (startup refuses less) |
 | `DB_POOL_TIMEOUT_S` | `5` | Wait for a free pooled connection before answering 503 |
 | `DB_CONNECT_TIMEOUT_S` | `5` | Connect timeout; startup fails after this if Postgres is unreachable |
-| `SHUTDOWN_GRACE_S` | `10` | On shutdown, how long streaming answers get to finish before the checkpoint store is closed |
+| `SHUTDOWN_GRACE_S` | `10` | On shutdown, how long streaming answers get to finish; also uvicorn's `--timeout-graceful-shutdown` in the Dockerfile (0–3600) |
+| `SHUTDOWN_CANCEL_WAIT_S` | `5` | Then, how long answers asked to stop get to stop before the stores close (0–600) |
+| `DB_LOCK_CONNECTIONS_MAX` | `16` | Most chat locks (dedicated Postgres connections) per process; beyond it chat answers 503 (1–1000) |
+| `DB_LOCK_HEARTBEAT_S` | `5` | How often each held chat lock is checked in `pg_locks`; also the lock connections' statement timeout (at most 300) |
+| `DB_LOCK_RELEASE_WAIT_S` | `10` | How long a finished stream waits for its turn to stop before returning; a WARNING repeats at this interval while it keeps running (at most 3600) |
+| `DB_ALLOW_POOLER` | `0` | `1` skips the connection-pooler refusal; only for a pooler in session mode (transaction mode is not supported) |
+
+Invalid values (not a number, NaN, infinite or out of range) stop startup with an error.
 
 ---
 
@@ -494,19 +595,23 @@ is multiplied. **Move them to Redis (or another shared store) before running mor
 worker.** Login and signup are not rate limited yet.
 
 **One request per thread.** A chat request holds its thread's lock
-([backend/thread_lock.py](backend/thread_lock.py)) until its stream has stopped: it finished,
-failed or the client went away, and the graph step that was running has returned. A second chat
-request or a delete on the same thread gets 409 `{"code": "thread_busy", "message": "This chat
-is still answering. Please wait a moment."}` at once; nothing queues, and the app keeps the typed
-text. `/btw` and uploads do not take the lock: neither writes the thread's history.
-- Every streamed event renews the lock, so `THREAD_LOCK_TTL_S` only frees a holder that has gone
-  silent (a leaked lock); the takeover logs a WARNING.
-- **Known limit:** the lock does not stop the old turn. A graph step that hangs past the TTL and
-  then returns can still write to the checkpoint after another request took the thread over.
-- The lock is per process, with `DATABASE_URL` set too (checkpoints in Postgres do not change
-  that yet). With several workers two requests on one thread can run at once, and
-  recovery in one worker could take another worker's live turn for an interrupted one. **Run one
-  worker until the lock is shared** (planned: a Postgres advisory lock behind the same interface).
+([backend/thread_lock.py](backend/thread_lock.py)) until its turn has stopped. That means it
+finished, failed or the client went away; the graph step that was running has returned; and its
+checkpoint writes, memory log and naming are done. A second chat request or a delete on the
+same thread gets 409 `{"code": "thread_busy", "message": "This chat is still answering. Please
+wait a moment."}` at once; nothing queues, and the app keeps the typed text. `/btw` and uploads
+do not take the lock: neither writes the thread's history.
+- Every streamed event renews the lock. A holder silent for `THREAD_LOCK_TTL_S` gets a
+  WARNING. Without Postgres it is taken over only if its turn never started or has finished
+  (the old lease then counts as lost); a running turn is never taken over, so a stale turn
+  can't write under a new holder. This removes the previous limit, where a step that hung
+  past the TTL could write after a takeover.
+- **Without `DATABASE_URL`** the lock lives in process memory: run one uvicorn worker. The
+  maintenance CLI is a separate process, so with SQLite its lock can't see the API's. Its
+  safety there comes from the delete mark and the file lock (see
+  [Maintenance](#maintenance)).
+- **With `DATABASE_URL`** the lock is a Postgres advisory lock shared by every process on that
+  database (see [Chat locks with Postgres](#chat-locks-with-postgres)).
 
 **Interrupted turns.** A turn that dies midway (an error, a disconnect, a restart) leaves its
 question and partial messages in the checkpoint, such as a tool call with no result, which OpenAI
@@ -581,7 +686,10 @@ uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply
 under the same file lock (`fcntl.flock`, so Unix only: macOS and Linux), and never hold it while
 papers or a checkpoint are being deleted. A chat being deleted is marked first, and a marked chat
 answers 404 to every request, so its checkpoint is never written again. Both guarantees hold on
-one host; several hosts or replicas need the planned Postgres lock.
+one host. With Postgres, `--expire-chats` also takes each chat's advisory lock (a chat being
+answered by any process is skipped as busy), and it re-checks that the lock is still held
+before each deletion step; if the lock is lost midway, that chat counts as failed, keeps its
+mark, and the next run finishes it.
 
 ---
 
@@ -745,6 +853,12 @@ TEST_DATABASE_URL=postgresql://papeer:papeer-local-only@127.0.0.1:54329/papeer_t
 ```
 The run stops before connecting unless the host is local (`localhost`, `127.0.0.1`, `::1` or a
 socket) and the database name ends in `_test`. Each test creates its own schema and drops it.
+They include two real app processes sharing one chat lock. One more test restarts the local
+container in the middle of a turn, so it is skipped unless asked for; run it on its own:
+```bash
+TEST_PG_ALLOW_RESTART=1 TEST_DATABASE_URL=postgresql://papeer:papeer-local-only@127.0.0.1:54329/papeer_test \
+  uv run pytest -m postgres -k postgres_restart
+```
 
 `tests/redteam/cases.json` lists attack and benign cases (direct injection, poisoned PDF chunks,
 memory poisoning, prompt leaks, secret exfiltration, tag breakouts in web results and titles).
