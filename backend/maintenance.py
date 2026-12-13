@@ -8,6 +8,11 @@
   --apply              without it, nothing changes: a dry run that reports
                        what would be pruned or deleted.
   --vacuum             with --apply: shrink checkpoints.db afterwards.
+  --retry-abandoned-memory
+                       make the long-term-memory turns that consolidation
+                       gave up on (PAPEER_MEMORY_DB, every user) pending
+                       again with a fresh retry budget. Runs on its own; a
+                       dry run only counts them.
 
 With DATABASE_URL the chat lock is a Postgres advisory lock shared with the
 API, so this command skips any chat the API is answering. Without it (SQLite)
@@ -338,6 +343,31 @@ def summary(results: list[Result]) -> str:
     )
 
 
+def retry_abandoned_memory(*, apply: bool) -> int:
+    """Count the abandoned memory turns, or (apply) make them pending again.
+    A dry run opens the memory database read-only and never migrates it."""
+    from backend.memory import store
+
+    path = Path(store.DB_PATH)
+    if not apply:
+        if not path.exists():
+            print(f"no memory database at {path}: nothing to retry")
+            return 0
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
+        try:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(turn_log)")}
+            count = 0 if "abandoned_at" not in columns else conn.execute(
+                "SELECT COUNT(*) FROM turn_log WHERE abandoned_at IS NOT NULL AND consolidated = 0"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        print(f"DRY RUN (nothing is changed; add --apply): {count} abandoned memory turn(s) in {path}")
+        return 0
+    count = store.reset_abandoned_turns()
+    print(f"APPLY: {count} abandoned memory turn(s) in {path} are pending again")
+    return 0
+
+
 def _report(results: list[Result]) -> None:
     for r in results:
         print(f"{r.action:<7} {r.status:<21} {r.thread_id}  rows={r.rows} bytes={r.bytes}"
@@ -354,7 +384,15 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None,
     parser.add_argument("--expire-chats", action="store_true", help="delete chats idle for CHAT_TTL_DAYS")
     parser.add_argument("--apply", action="store_true", help="change data (default: dry run)")
     parser.add_argument("--vacuum", action="store_true", help="with --apply: VACUUM checkpoints.db afterwards")
+    parser.add_argument(
+        "--retry-abandoned-memory", action="store_true",
+        help="make memory turns that consolidation gave up on pending again",
+    )
     args = parser.parse_args(argv)
+    if args.retry_abandoned_memory:
+        if args.prune_checkpoints or args.expire_chats or args.vacuum:
+            parser.error("--retry-abandoned-memory runs on its own")
+        return retry_abandoned_memory(apply=args.apply)
     if not (args.prune_checkpoints or args.expire_chats):
         parser.error("choose --prune-checkpoints and/or --expire-chats")
     if args.vacuum and not args.apply:

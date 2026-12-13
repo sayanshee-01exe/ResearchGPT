@@ -21,7 +21,11 @@ from typing import Iterator
 
 DB_PATH = Path(os.environ.get("PAPEER_MEMORY_DB", "memory.db"))
 
-_SCHEMA = """
+# The schema before M1 (schema version 0). Every database starts from it, new
+# or old, and `_migrate` brings it up to SCHEMA_VERSION, so a fresh database
+# and an upgraded one always end up identical. Kept verbatim: tests build
+# synthetic legacy databases from it.
+LEGACY_SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS semantic_facts (
     id                TEXT PRIMARY KEY,
     user_id           TEXT NOT NULL,
@@ -66,6 +70,37 @@ CREATE TABLE IF NOT EXISTS turn_log (
 CREATE INDEX IF NOT EXISTS idx_turns_user_pending ON turn_log (user_id, consolidated);
 """
 
+# Schema version 1 (M1a). Additive only: ALTER TABLE ... ADD COLUMN, so rows
+# written before it keep working and nothing is rebuilt. `status` keeps its
+# CHECK ('active', 'superseded'); changing that would need a table rebuild.
+SCHEMA_VERSION = 1
+_V1_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    "semantic_facts": [
+        # Slots of the assertion, checked against the evidence before a fact
+        # is stored. NULL on legacy rows.
+        ("attribute", "TEXT"),
+        ("value", "TEXT"),
+        ("polarity", "TEXT"),  # positive | negative
+        ("temporal", "TEXT"),  # past | current | unspecified
+        ("scope", "TEXT"),
+        # When the user said it (request arrival), "turn:<turn_log.id>", and
+        # the prompt versions that extracted and validated it.
+        ("statement_at", "TEXT"),
+        ("source_message_id", "TEXT"),
+        ("prompt_versions", "TEXT"),
+        # Rows from before validation existed become legacy_unverified;
+        # every insert names its status explicitly.
+        ("verification_status", "TEXT NOT NULL DEFAULT 'legacy_unverified'"),
+    ],
+    "turn_log": [
+        ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("next_attempt_at", "TEXT"),
+        ("failure_hash", "TEXT"),
+        ("abandoned_at", "TEXT"),
+        ("message_at", "TEXT"),
+    ],
+}
+
 _initialized: set[str] = set()
 _init_lock = threading.Lock()
 
@@ -91,11 +126,43 @@ def _connect() -> sqlite3.Connection:
                 # with "database is locked". Convert once, under the lock,
                 # before any other connection gets here.
                 conn.execute("PRAGMA journal_mode=WAL")
-                conn.executescript(_SCHEMA)
+                conn.executescript(LEGACY_SCHEMA_V1)
+                _migrate(conn)
                 _initialized.add(key)
     # WAL is persistent, so after the conversion this is a cheap no-op.
     conn.execute("PRAGMA journal_mode=WAL")
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Bring the schema up to SCHEMA_VERSION, safely against other processes.
+
+    user_version is the fast path. Otherwise the columns are re-read under
+    BEGIN IMMEDIATE (the write lock), so two processes migrating at once
+    cannot both add a column: the second waits, then finds it there. SQLite
+    DDL is transactional, so any failure rolls back every column added so
+    far and leaves user_version unchanged.
+    """
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            for table, columns in _V1_COLUMNS.items():
+                existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for name, ddl in columns:
+                    if name in existing:
+                        continue
+                    try:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+                    except sqlite3.OperationalError as e:
+                        if "duplicate column name" not in str(e):
+                            raise
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
 
 
 @contextmanager
@@ -138,34 +205,80 @@ def _episode(row: sqlite3.Row) -> dict:
 # ── Turn log ─────────────────────────────────────────────────────────────────
 
 def log_turn(
-    user_id: str, session_id: str, user_message: str, assistant_answer: str, route: str | None
+    user_id: str,
+    session_id: str,
+    user_message: str,
+    assistant_answer: str,
+    route: str | None,
+    message_at: str | None = None,
 ) -> int:
+    """`message_at`: when the message arrived (a fact's statement time);
+    NULL when unknown, and consolidation then falls back to created_at."""
     with connection() as conn:
         cur = conn.execute(
-            "INSERT INTO turn_log (user_id, session_id, user_message, assistant_answer, route, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (user_id, session_id, user_message, assistant_answer, route, now_iso()),
+            "INSERT INTO turn_log (user_id, session_id, user_message, assistant_answer, route, created_at,"
+            " message_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user_id, session_id, user_message, assistant_answer, route, now_iso(), message_at),
         )
         return int(cur.lastrowid)
 
 
-def pending_stats(user_id: str) -> tuple[int, str | None]:
-    """(unconsolidated turn count, created_at of the oldest one)."""
+# Unconsolidated, not given up on, and due: a turn whose last attempt failed
+# waits until next_attempt_at.
+_DUE = (
+    "user_id = ? AND consolidated = 0 AND abandoned_at IS NULL"
+    " AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
+)
+
+
+def pending_stats(user_id: str, now: str | None = None) -> tuple[int, str | None]:
+    """(due turn count, created_at of the oldest one)."""
     with connection() as conn:
         row = conn.execute(
-            "SELECT COUNT(*), MIN(created_at) FROM turn_log WHERE user_id = ? AND consolidated = 0",
-            (user_id,),
+            f"SELECT COUNT(*), MIN(created_at) FROM turn_log WHERE {_DUE}", (user_id, now or now_iso())
         ).fetchone()
     return int(row[0]), row[1]
 
 
-def pending_turns(user_id: str) -> list[dict]:
+def pending_turns(user_id: str, now: str | None = None) -> list[dict]:
     with connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM turn_log WHERE user_id = ? AND consolidated = 0 ORDER BY id",
-            (user_id,),
+            f"SELECT * FROM turn_log WHERE {_DUE} ORDER BY id", (user_id, now or now_iso())
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def schedule_retry(
+    user_id: str, turn_id: int, *, attempts: int, next_attempt_at: str, failure_hash: str | None
+) -> int:
+    """Record a failed attempt on a still-pending turn."""
+    with transaction() as conn:
+        return conn.execute(
+            "UPDATE turn_log SET attempts = ?, next_attempt_at = ?, failure_hash = ?"
+            " WHERE id = ? AND user_id = ? AND consolidated = 0",
+            (attempts, next_attempt_at, failure_hash, turn_id, user_id),
+        ).rowcount
+
+
+def abandon_turn(user_id: str, turn_id: int, *, attempts: int, failure_hash: str | None) -> int:
+    """Give up on a pending turn: nothing is learned from it until
+    reset_abandoned_turns (python -m backend.maintenance --retry-abandoned-memory)."""
+    with transaction() as conn:
+        return conn.execute(
+            "UPDATE turn_log SET attempts = ?, failure_hash = ?, abandoned_at = ?"
+            " WHERE id = ? AND user_id = ? AND consolidated = 0",
+            (attempts, failure_hash, now_iso(), turn_id, user_id),
+        ).rowcount
+
+
+def reset_abandoned_turns() -> int:
+    """Make every abandoned turn (all users) pending again, with a fresh
+    retry budget. Returns how many."""
+    with transaction() as conn:
+        return conn.execute(
+            "UPDATE turn_log SET abandoned_at = NULL, attempts = 0, next_attempt_at = NULL,"
+            " failure_hash = NULL WHERE abandoned_at IS NOT NULL AND consolidated = 0"
+        ).rowcount
 
 
 def claim_turns(conn: sqlite3.Connection, turn_ids: list[int]) -> int:
@@ -237,12 +350,27 @@ def insert_fact(
     evidence_quote: str,
     source_session_id: str,
     confidence: float,
+    verification_status: str,
+    attribute: str | None = None,
+    value: str | None = None,
+    polarity: str | None = None,
+    temporal: str | None = None,
+    scope: str | None = None,
+    statement_at: str | None = None,
+    source_message_id: str | None = None,
+    prompt_versions: str | None = None,
 ) -> None:
+    """`verification_status` has no default on purpose: every insert says
+    whether its fact went through validation."""
     ts = now_iso()
     conn.execute(
         "INSERT INTO semantic_facts (id, user_id, fact, category, evidence_quote, source_session_id,"
-        " confidence, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
-        (fact_id, user_id, fact, category, evidence_quote, source_session_id, confidence, ts, ts),
+        " confidence, status, created_at, updated_at, attribute, value, polarity, temporal, scope,"
+        " statement_at, source_message_id, prompt_versions, verification_status)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (fact_id, user_id, fact, category, evidence_quote, source_session_id, confidence, ts, ts,
+         attribute, value, polarity, temporal, scope, statement_at, source_message_id, prompt_versions,
+         verification_status),
     )
 
 

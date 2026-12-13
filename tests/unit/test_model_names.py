@@ -86,7 +86,12 @@ def test_consolidation_failure_is_logged_as_error_and_turns_stay_pending(seed, q
     assert "NotFoundError" in errors[0].getMessage() and "has been deprecated" in errors[0].getMessage()
     assert errors[0].exc_info is None  # the traceback is only at DEBUG
     assert any(r.levelno == logging.DEBUG and r.exc_info for r in caplog.records)
-    assert len(store.pending_turns("user-a")) == 6  # retried on a later trigger
+    # Retried on a later trigger, once the first retry delay has passed.
+    with store.connection() as conn:
+        waiting = conn.execute(
+            "SELECT COUNT(*) FROM turn_log WHERE consolidated = 0 AND attempts = 1 AND next_attempt_at IS NOT NULL"
+        ).fetchone()[0]
+    assert waiting == 6
 
 
 def test_guard_failure_is_logged_with_the_reason(make_llm, monkeypatch, caplog):

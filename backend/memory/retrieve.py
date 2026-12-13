@@ -11,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import httpx
 
 from backend.guardrails.format_check import detect_length
-from backend.memory import MEMORY_MAX_CHARS, MEMORY_TIMEOUT_S, store, vectors
+from backend.memory import MEMORY_MAX_CHARS, MEMORY_TIMEOUT_S, policy, store, vectors
 from backend.memory.skills import Skill, select_skills
 
 logger = logging.getLogger(__name__)
@@ -70,15 +70,32 @@ def fetch_episodes(
 # ── Formatting ───────────────────────────────────────────────────────────────
 
 def _escape(text: str) -> str:
-    # Stored text must not be able to close or forge the delimiters below.
-    return text.replace("<", "&lt;").replace(">", "&gt;")
+    # Stored text must not be able to close or forge the delimiters below,
+    # nor spell them with entities ("&lt;/facts&gt;" stays literal text).
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _usable(facts: list[dict]) -> list[dict]:
+    """Facts that may reach a prompt: anything that reads as an instruction to
+    the system is dropped, legacy rows (never validated) included."""
+    kept = [f for f in facts if not policy.instruction_like(f["fact"])]
+    if len(kept) < len(facts):
+        dropped = [f["id"] for f in facts if f not in kept]
+        logger.warning("memory: kept %d instruction-like fact(s) out of the prompt: %s", len(dropped), dropped)
+    return kept
+
+
+def _fact_text(fact: dict) -> str:
+    """Escaped fact text; a fact that was not validated says so."""
+    text = _escape(fact["fact"])
+    return text if fact.get("verification_status") == "verified" else f"{text} (unverified)"
 
 
 def _render(facts: list[dict], episodes: list[dict], skills: list[Skill]) -> str:
     parts = []
     inner = []
     if facts:
-        lines = "\n".join(f"- [{f['category']}] {_escape(f['fact'])}" for f in facts)
+        lines = "\n".join(f"- [{f['category']}] {_fact_text(f)}" for f in facts)
         inner.append(f"<facts>\n{lines}\n</facts>")
     if episodes:
         lines = "\n".join(f"- {e['updated_at'][:10]}: {_escape(e['summary'])}" for e in episodes)
@@ -96,6 +113,7 @@ def format_memory(
 ) -> tuple[str, dict]:
     """Fit whole items under max_chars, filling facts, then skills, then
     episodes — a truncated skill or summary is worse than none."""
+    facts = _usable(facts)
     chosen: dict[str, list] = {"facts": [], "skills": [], "episodes": []}
     for kind, items in (("facts", facts), ("skills", skills), ("episodes", episodes)):
         for item in items:
@@ -122,12 +140,13 @@ def format_memory(
 
 
 def format_hint(facts: list[dict], max_chars: int = HINT_MAX_CHARS) -> str:
-    """One line of whole HINT_CATEGORIES facts joined by "; ", at most max_chars."""
+    """One line of whole HINT_CATEGORIES facts joined by "; ", at most
+    max_chars. Escaped; the caller fences it in <user_background>."""
     parts: list[str] = []
-    for fact in facts:
+    for fact in _usable(facts):
         if fact["category"] not in HINT_CATEGORIES:
             continue
-        text = " ".join(_escape(fact["fact"]).split())
+        text = " ".join(_fact_text(fact).split())
         if text and len("; ".join(parts + [text])) <= max_chars:
             parts.append(text)
     return "; ".join(parts)

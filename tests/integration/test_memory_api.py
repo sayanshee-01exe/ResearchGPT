@@ -91,6 +91,7 @@ def test_get_lists_only_your_own_memory(env):
     body = env["client"].get("/api/memory", headers=ah).json()
     assert [f["fact"] for f in body["facts"]] == ["Works on robotics."]
     assert body["facts"][0]["category"] == "field" and body["facts"][0]["created_at"]
+    assert body["facts"][0]["verification_status"] == "verified"
     assert [e["summary"] for e in body["episodes"]] == ["Explored SLAM papers."]
 
 
@@ -181,6 +182,7 @@ def test_chat_logs_the_turn_and_resets_memory_state(env, monkeypatch):
     monkeypatch.setattr(env["api"], "graph", graph)
     session_id = env["client"].post("/api/sessions", headers=ah).json()["id"]
 
+    before = store.now_iso()
     events = chat(env, ah, session_id, "I study SLAM, email me at ada@example.com")
 
     sent = graph.inputs[0]
@@ -193,6 +195,8 @@ def test_chat_logs_the_turn_and_resets_memory_state(env, monkeypatch):
     assert turn["session_id"] == session_id and turn["route"] == "retrieve"
     assert turn["assistant_answer"] == "Here you go."
     assert "ada@example.com" not in turn["user_message"]
+    # The statement time is when the message arrived, before the answer was logged.
+    assert before <= turn["message_at"] <= turn["created_at"]
 
 
 def test_chat_does_not_log_when_memory_disabled(env, monkeypatch):
