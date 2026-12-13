@@ -361,19 +361,27 @@ def test_a_busy_chat_is_skipped(chats):
     thread_locks.release("idle", token)
 
 
-def test_a_failed_papers_delete_keeps_the_chat_whole_and_the_others_go_on(chats, caplog):
+def test_a_failed_papers_delete_keeps_the_chat_marked_and_a_rerun_finishes_it(chats, caplog):
+    """B3: a partial cleanup is a failure; the mark stays (the chat is
+    hidden), the others go on, and the next run finishes it idempotently."""
     db_path, sessions_path, make = chats
     make({sid: {"user_id": "u", "last_active": ago(TTL + 1)} for sid in ("a", "b", "c")})
-    caplog.set_level(logging.ERROR, logger="backend.maintenance")
+    caplog.set_level(logging.ERROR)
     results = expire(db_path, sessions_path, delete_vectors=FakeVectors(fail={"b"}))
 
     assert by_id(results) == {"a": "expired", "b": "failed", "c": "expired"}
+    assert [r.detail for r in results if r.thread_id == "b"] == ["failed: papers"]
     sessions = sessions_store.load(sessions_path)
-    assert set(sessions) == {"b"} and "status" not in sessions["b"]  # mark cleared
-    assert thread_rows(db_path, "b") > 0
+    assert set(sessions) == {"b"} and sessions["b"]["status"] == sessions_store.EXPIRING  # mark kept
+    assert "delete of session b left marked (expiring): failed parts papers" in caplog.text
     assert "RuntimeError" in caplog.text and SECRET not in caplog.text
     assert SECRET not in maintenance.summary(results) and "failed 1" in maintenance.summary(results)
     assert not any(thread_locks.is_busy(s) for s in "abc")
+
+    vectors = FakeVectors()
+    again = expire(db_path, sessions_path, delete_vectors=vectors)
+    assert by_id(again) == {"b": "finished_interrupted"}
+    assert sessions_store.load(sessions_path) == {} and thread_rows(db_path, "b") == 0
 
 
 def test_a_dry_run_lists_expiry_without_touching_anything(chats, fake_backends):
@@ -679,13 +687,15 @@ def test_expiry_does_not_block_the_api_and_an_expiring_chat_is_gone(api_env):
     assert set(sessions_store.load(api_env.sessions)) == {other}
 
 
-def test_a_failed_papers_delete_over_http_answers_502_and_keeps_the_chat(api_env, monkeypatch):
+def test_a_failed_papers_delete_over_http_answers_502_and_keeps_the_chat_marked(api_env, monkeypatch):
     sid = api_env.new_chat()
     monkeypatch.setattr(api_env.api, "delete_session_vectors", FakeVectors(fail={sid}))
+    monkeypatch.setattr(api_env.api, "forget_session", lambda user_id, session_id: None)
     response = api_env.client.delete(f"/api/sessions/{sid}", headers=api_env.headers)
     assert response.status_code == 502
-    assert "status" not in sessions_store.load(api_env.sessions)[sid]
-    assert sid in [s["id"] for s in api_env.client.get("/api/sessions", headers=api_env.headers).json()]
+    assert response.json()["detail"] == api_env.api.DELETE_INCOMPLETE
+    assert sessions_store.load(api_env.sessions)[sid]["status"] == sessions_store.DELETING
+    assert sid not in [s["id"] for s in api_env.client.get("/api/sessions", headers=api_env.headers).json()]
 
 
 # ── The command ──────────────────────────────────────────────────────────────

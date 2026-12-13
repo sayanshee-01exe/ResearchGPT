@@ -94,8 +94,16 @@ def test_messages_answer_503_when_the_database_is_down(env, monkeypatch, error):
     assert_503(env.messages())
 
 
-def test_messages_keep_answering_empty_on_other_errors(env, monkeypatch):
+def test_messages_answer_500_on_other_errors_and_log_them(env, monkeypatch, caplog):
+    """B1: an unexpected error is not passed off as an empty chat."""
     monkeypatch.setattr(env.graph, "get_state", lambda config: (_ for _ in ()).throw(ValueError("bad state")))
+    response = env.messages()
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Could not load this chat's messages. Please try again."
+    assert f"reading the messages of session {env.sid} failed: ValueError: bad state" in caplog.text
+
+
+def test_messages_are_empty_only_when_the_chat_has_no_checkpoint(env):
     response = env.messages()
     assert response.status_code == 200 and response.json() == []
 

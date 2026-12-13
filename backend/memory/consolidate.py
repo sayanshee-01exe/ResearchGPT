@@ -471,9 +471,13 @@ def forget_fact(user_id: str, fact_id: str, client=None) -> bool:
 
 
 def forget_session(user_id: str, session_id: str, client=None) -> None:
-    removed = store.delete_session_memory(user_id, session_id)
-    vectors.delete_points(vectors.SEMANTIC_COLLECTION, removed["fact_ids"], client)
+    """Idempotent, so a failed chat delete can simply be retried: the Qdrant
+    points go first, found through rows that are still there, and the SQLite
+    rows last. (Rows deleted first would leave a retry no ids for points that
+    a Qdrant failure had kept.)"""
+    vectors.delete_points(vectors.SEMANTIC_COLLECTION, store.session_fact_ids(user_id, session_id), client)
     vectors.delete_session_episode_points(user_id, session_id, client)
+    store.delete_session_memory(user_id, session_id)
 
 
 def forget_user(user_id: str, client=None) -> None:

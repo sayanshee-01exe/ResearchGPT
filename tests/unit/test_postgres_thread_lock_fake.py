@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 
+import anyio
 import psycopg
 import pytest
 
@@ -19,6 +20,7 @@ from backend.thread_lock import (
     lock_connect_kwargs,
     lock_key,
     make_thread_lock,
+    thread_locks,
 )
 
 URL = "postgresql://papeer:s3cret-pw@db.internal:5432/papeer"
@@ -273,7 +275,8 @@ def test_release_with_a_wrong_or_stale_token_is_a_no_op(make_lock, server):
 
 def test_two_cleanup_paths_at_once_release_exactly_once(make_lock, server):
     lock = make_lock(max_connections=1)
-    token, _ = running(lock, "a")
+    token, execution = running(lock, "a")
+    lock.end(execution)  # done: release and close may both proceed
     barrier = threading.Barrier(3)
     results = []
 
@@ -347,10 +350,11 @@ def test_a_hung_heartbeat_makes_renew_false_and_a_late_success_never_revives_it(
 
 def test_heartbeat_and_release_at_once(make_lock, server):
     lock = make_lock(heartbeat_s=0.05, max_connections=1)
-    token, _ = running(lock, "a")
+    token, execution = running(lock, "a")
     conn = server.conns[-1]
     conn.hang = threading.Event()
     wait_for(lambda: conn.heartbeats >= 1)  # a heartbeat is inside its query
+    lock.end(execution)
     box = {}
     releaser = threading.Thread(target=lambda: box.setdefault("ok", lock.release("a", token)))
     releaser.start()
@@ -364,10 +368,11 @@ def test_heartbeat_and_release_at_once(make_lock, server):
 def test_a_heartbeat_that_does_not_stop_keeps_the_entry_and_the_permit(make_lock, server, caplog):
     lock = make_lock(heartbeat_s=0.05, max_connections=1)
     lock.join_wait_s = 0.2
-    token, _ = running(lock, "a")
+    token, execution = running(lock, "a")
     conn = server.conns[-1]
     conn.hang = threading.Event()
     wait_for(lambda: conn.heartbeats >= 1)
+    lock.end(execution)
     with caplog.at_level(logging.ERROR, logger="backend.thread_lock"):
         assert lock.release("a", token) is False
     assert "its heartbeat did not stop; release will be retried" in caplog.text
@@ -528,7 +533,111 @@ def test_repeated_start_and_close_leaves_no_threads(make_lock):
     for _ in range(10):
         lock = make_lock()
         lock.start_monitor()
-        token, _ = running(lock, "a")
-        lock.close()
+        token, execution = running(lock, "a")
+        lock.end(execution)
+        assert lock.close()
     time.sleep(0.2)
     assert threading.active_count() <= before
+
+
+# ── C2c: close is atomic with acquisitions in flight; one shutdown deadline ──
+
+def test_close_waits_for_an_acquisition_in_flight_which_is_then_refused(make_lock, server):
+    lock = make_lock()
+    server.connect_gate = threading.Event()
+    box = {}
+
+    def acquire():
+        try:
+            box["token"] = lock.acquire("a")
+        except Exception as e:
+            box["error"] = e
+
+    worker = threading.Thread(target=acquire)
+    worker.start()
+    assert server.connect_entered.wait(5)
+    closer = threading.Thread(target=lambda: box.setdefault("closed", lock.close(deadline=time.monotonic() + 5)))
+    closer.start()
+    time.sleep(0.2)
+    assert closer.is_alive()  # close waits for the acquisition to finish tracking, it does not skip it
+    server.connect_gate.set()
+    worker.join(5)
+    closer.join(5)
+    assert isinstance(box.get("error"), DatabaseUnavailable) and box["error"].reason == "draining"
+    assert box["closed"] is True
+    assert server.locks == {} and all(c.closed for c in server.conns)
+    assert lock._holders == {} and permits(lock) == lock.max_connections
+
+
+def test_an_acquire_after_close_never_opens_a_connection(make_lock, server):
+    lock = make_lock()
+    assert lock.close(deadline=time.monotonic() + 1)
+    with pytest.raises(DatabaseUnavailable) as info:
+        lock.acquire("a")
+    assert info.value.reason == "draining"
+    assert server.conns == [] and permits(lock) == lock.max_connections
+
+
+def test_close_with_a_stuck_holder_returns_by_its_deadline_and_closes_the_rest(make_lock, server, caplog):
+    lock = make_lock()
+    lock.join_wait_s = 10  # a fresh per-step timeout would take ≥ 10 s
+    executions = {}
+    for sid in ["a", "b", "c", "d"]:
+        token, execution = running(lock, sid)
+        lock.end(execution)  # done, not yet released
+        executions[sid] = (token, execution)
+    stuck = lock._holders["b"]
+    unstick = threading.Event()
+    entered = threading.Event()
+
+    def hold_connection():  # a thread stuck while using b's connection
+        with stuck.conn_mutex:
+            entered.set()
+            unstick.wait(30)
+
+    blocker = threading.Thread(target=hold_connection)
+    blocker.start()
+    assert entered.wait(5)
+    try:
+        started = time.monotonic()
+        with caplog.at_level(logging.ERROR, logger="backend.thread_lock"):
+            closed = lock.close(deadline=started + 0.5)
+        elapsed = time.monotonic() - started
+        assert closed is False and elapsed < 0.5 + 2  # bounded by the one deadline (generous tolerance)
+        assert "b: its connection is busy" in caplog.text
+        assert not stuck.conn.closed and "b" in lock._holders  # kept, never forced
+        assert all(lock._holders.get(s) is None for s in ["a", "c", "d"])
+        assert sum(1 for c in server.conns if c.closed) == 3
+    finally:
+        unstick.set()
+        blocker.join(5)
+
+
+def test_api_shutdown_with_held_locks_and_a_blocked_clean_up_ends_by_its_deadline(server, monkeypatch, caplog):
+    from backend import api
+
+    lock = PostgresThreadLock(URL, connect=server.connect, heartbeat_s=0.05, ttl_s=30, max_connections=8)
+    lock.join_wait_s = 10
+    previous = thread_locks.install(lock)
+    monkeypatch.setattr(api, "CLOSE_LOCK_WAIT_S", 1.0)
+    monkeypatch.setattr(api, "checkpoints", type("C", (), {"close": staticmethod(lambda deadline=None: True)})())
+    monkeypatch.setattr(api, "_active_streams", 0)
+    for sid in ["a", "b", "c", "d"]:  # four chats whose turns ended but were not yet released
+        token, execution = running(lock, sid)
+        lock.end(execution)
+    stuck = lock._holders["c"]
+    stuck.cleanup_mutex.acquire()  # another clean-up of c is wedged
+    try:
+        started = time.monotonic()
+        with caplog.at_level(logging.ERROR):
+            anyio.run(api.shutdown, 0.2, 0.2)
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.2 + 0.2 + 1.0 + 2  # grace + cancel + close wait, plus a generous tolerance
+        assert "another clean-up is still running" in caplog.text
+        assert "its chat locks stay held until the process exits" in caplog.text
+        assert set(lock._holders) == {"c"}  # the three others closed, c kept
+    finally:
+        stuck.cleanup_mutex.release()
+        api._draining.clear()
+        lock.reset()
+        thread_locks.install(previous)

@@ -536,3 +536,28 @@ def test_concurrent_logging_from_many_threads():
         t.join()
     assert errors == []
     assert pending("user-0") + pending("user-1") == 80
+
+
+# ── C2c: forget_session is idempotent (a failed chat delete is retried) ──────
+
+def test_forget_session_after_a_qdrant_failure_deletes_the_points_on_retry(seed, qdrant, emb, make_llm, monkeypatch):
+    seed.turns(USER, SESSION, MESSAGES)
+    llm = llm_with(make_llm, [VLM_FACT])
+    assert consolidate.consolidate_user(USER, client=qdrant, embeddings=emb, llm=llm) == 1
+    assert point_count(qdrant, vectors.SEMANTIC_COLLECTION) == 1
+    assert point_count(qdrant, vectors.EPISODIC_COLLECTION) == 1
+    real = vectors.delete_points
+
+    def qdrant_down(*args, **kwargs):
+        raise RuntimeError("qdrant unreachable")
+
+    monkeypatch.setattr(vectors, "delete_points", qdrant_down)
+    with pytest.raises(RuntimeError):
+        consolidate.forget_session(USER, SESSION, client=qdrant)
+    assert store.session_fact_ids(USER, SESSION)  # the rows that lead to the points are still there
+    monkeypatch.setattr(vectors, "delete_points", real)
+    consolidate.forget_session(USER, SESSION, client=qdrant)  # the retry
+    assert point_count(qdrant, vectors.SEMANTIC_COLLECTION) == 0
+    assert point_count(qdrant, vectors.EPISODIC_COLLECTION) == 0
+    assert store.session_fact_ids(USER, SESSION) == [] and store.episode_for_session(USER, SESSION) is None
+    consolidate.forget_session(USER, SESSION, client=qdrant)  # and again: nothing left, no error

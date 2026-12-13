@@ -85,3 +85,53 @@ def test_two_processes_updating_the_same_file_lose_nothing(tmp_path):
         w.join(60)
         assert w.exitcode == 0
     assert len(store.load(path)) == 100
+
+
+# ── C2c: a delete keeps its mark until every part has succeeded ──────────────
+
+PARTS = ["papers", "checkpoint", "memory"]
+
+
+def run_delete(path, fail=(), resume=False, calls=None):
+    calls = [] if calls is None else calls
+
+    def part(name, result=None):
+        def step(*args):
+            calls.append(name)
+            if name in fail:
+                raise RuntimeError(f"{name} store down")
+            return result
+        return step
+
+    return store.delete_chat(
+        "s1", path=path, mark=store.DELETING, resume=resume,
+        delete_vectors=part("papers", True), delete_checkpoint=part("checkpoint"),
+        forget_memory=part("memory"),
+    )
+
+
+@pytest.mark.parametrize("failing", PARTS)
+def test_any_failed_part_keeps_the_mark_and_a_resumed_retry_finishes(tmp_path, caplog, failing):
+    path = tmp_path / "sessions.json"
+    write(path, {"s1": {"user_id": "u", "last_active": "2026-01-01T00:00:00+00:00"}})
+    calls = []
+    result = run_delete(path, fail={failing}, calls=calls)
+    assert result["outcome"] == "failed" and result["failed"] == [failing]
+    assert calls == PARTS  # every part is still attempted
+    assert store.load(path)["s1"]["status"] == store.DELETING  # kept, hidden
+    assert f"delete of session s1 left marked (deleting): failed parts {failing}" in caplog.text
+    assert run_delete(path)["outcome"] == "gone"  # a plain second delete does not touch it
+    retry = run_delete(path, resume=True)
+    assert retry["outcome"] == "deleted"
+    assert store.load(path) == {}
+    assert run_delete(path, resume=True)["outcome"] == "gone"  # and is idempotent afterwards
+
+
+def test_a_lost_lock_mid_delete_keeps_the_mark(tmp_path):
+    path = tmp_path / "sessions.json"
+    write(path, {"s1": {"user_id": "u"}})
+    held = iter([True, True, False])
+    with pytest.raises(store.LockLost):
+        store.delete_chat("s1", path=path, mark=store.DELETING, still_held=lambda: next(held),
+                          delete_vectors=lambda s: True, delete_checkpoint=lambda s: None)
+    assert store.load(path)["s1"]["status"] == store.DELETING

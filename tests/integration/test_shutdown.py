@@ -118,7 +118,8 @@ def test_shutdown_waits_for_a_stream_that_finishes_in_time(env):
     assert env.api.active_streams() == 0
 
 
-def test_shutdown_with_an_active_stream_is_bounded_and_the_turn_is_repaired(env):
+def test_shutdown_with_an_active_stream_is_bounded_and_the_turn_is_repaired(env, monkeypatch):
+    monkeypatch.setattr(env.api, "CLOSE_LOCK_WAIT_S", 1.0)
     env.chat("which options are compared?")
     env.model.gate = threading.Event()
     env.model.entered.clear()
@@ -131,7 +132,9 @@ def test_shutdown_with_an_active_stream_is_bounded_and_the_turn_is_repaired(env)
 
         started = time.monotonic()
         anyio.run(env.api.shutdown, 0.3, 0.3)  # neither hangs nor raises
-        assert 0.6 <= time.monotonic() - started < 3
+        # One deadline: grace + cancel wait + the lock wait (0.3 + 0.3 + 1),
+        # with 2 s of slack for a slow machine.
+        assert 0.6 <= time.monotonic() - started < 0.3 + 0.3 + 1.0 + 2.0
         # Asked to stop, the turn said so at once, while its step still runs.
         worker.join(10)
         assert out["events"][-1] == {"type": "error", "code": "shutting_down",
@@ -165,10 +168,11 @@ def record_shutdown(env, monkeypatch):
     lock = thread_locks.impl
     for name in ("close_writes", "close"):
         real = getattr(lock, name)
-        monkeypatch.setattr(lock, name, lambda real=real, name=name: (order.append(f"locks.{name}"), real())[1])
+        monkeypatch.setattr(lock, name, lambda *a, real=real, name=name, **k: (
+            order.append(f"locks.{name}"), real(*a, **k))[1])
     store = env.api.checkpoints
     real_close = store.close
-    monkeypatch.setattr(store, "close", lambda *a: (order.append("store.close"), real_close(*a))[1])
+    monkeypatch.setattr(store, "close", lambda *a, **k: (order.append("store.close"), real_close(*a, **k))[1])
     return order
 
 
@@ -278,3 +282,33 @@ def test_the_lease_never_reaches_responses_or_logs(env, monkeypatch, caplog):
     for token in tokens:
         assert token not in json.dumps(events) and token not in json.dumps(shown)
         assert token not in caplog.text
+
+
+# ── C2c: one deadline, computed once, for every step (fake clock) ────────────
+
+@pytest.mark.parametrize("wedged", [False, True])
+def test_every_shutdown_step_shares_one_deadline(env, monkeypatch, wedged):
+    """The clock jumps 5 s per reading, so waits expire without real time
+    passing. However many readings each step takes, the store, the locks and
+    the lock threads all get the same deadline: start + grace + cancel +
+    CLOSE_LOCK_WAIT_S, never a fresh timeout from their own start."""
+    ticks = iter(range(1000, 10**6, 5))
+    clock = lambda: float(next(ticks))  # noqa: E731
+    lock = thread_locks.impl
+    if wedged:  # a turn that ignores its cancel: the lock must stay held
+        token = lock.acquire("wedged")
+        assert lock.begin(lock.execution("wedged", token))
+    seen = {}
+
+    def record(name, result):
+        return lambda *a, **k: (seen.__setitem__(name, k.get("deadline")), result)[1]
+
+    monkeypatch.setattr(env.api.checkpoints, "close", record("store", True))
+    monkeypatch.setattr(lock, "close", record("locks", True))
+    monkeypatch.setattr(lock, "stop_threads", record("threads", None))
+    grace, cancel = 30.0, 10.0
+    anyio.run(lambda: env.api.shutdown(grace, cancel, clock=clock))
+    expected = 1000 + grace + cancel + env.api.CLOSE_LOCK_WAIT_S
+    assert seen["store"] == expected
+    assert seen["locks" if not wedged else "threads"] == expected
+    assert ("locks" in seen) is (not wedged)  # a wedged turn never has its lock closed

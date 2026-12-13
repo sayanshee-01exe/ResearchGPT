@@ -123,9 +123,13 @@ def test_a_lease_for_another_chat_is_refused(setup):
 
 def test_an_old_execution_cannot_write_after_a_new_token_holds_the_chat(setup):
     old_token, _, old_config = turn(setup.lock)
-    with setup.lock._mutex:  # the old turn's lock is lost (another worker took the chat)
-        setup.lock._mark_lost(setup.lock._holders["chat-1"], "test")
-    setup.lock.release("chat-1", old_token)
+    with setup.lock._mutex:
+        # The old turn's lock is lost and the chat moves on to a new holder
+        # while the old turn is still running (with Postgres: its connection
+        # dropped and another worker took the chat). A running execution is
+        # never released (A1), so the registry entry is dropped directly.
+        holder = setup.lock._holders.pop("chat-1")
+        setup.lock._mark_lost(holder, "test")
     new_token, _, new_config = turn(setup.lock)
     with pytest.raises(LockLost):
         run(setup.graph, old_config)

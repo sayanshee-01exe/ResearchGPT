@@ -11,15 +11,13 @@
 
 With DATABASE_URL the chat lock is a Postgres advisory lock shared with the
 API, so this command skips any chat the API is answering. Without it (SQLite)
-the lock is per process: this command's lock cannot see the API's live turns.
-It is safe without that:
-- Pruning deletes, per thread and in one write transaction, only rows older
-  than the latest checkpoint. A live turn reads the latest and only adds
-  newer ones.
-- Expiry takes only chats idle for days, and its delete is the API's
-  (sessions_store.delete_chat): a chat whose last_active changed is skipped,
-  and the API's own updates to sessions.json take the same file lock.
-The thread lock is still taken, which protects callers inside the API process.
+every --apply run first takes the maintenance lock exclusively
+(backend/checkpointer.py: "<checkpoints file>.maint.lock"), which the API
+holds shared while it runs: with the API up it refuses (exit 1) and changes
+nothing. Dry runs only read and take no lock. Within a run, pruning still
+deletes per thread in one write transaction, and expiry still goes through
+the API's delete (sessions_store.delete_chat), which keeps a chat marked
+until every part of it is gone.
 """
 
 import argparse
@@ -33,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from backend import sessions_store
-from backend.checkpointer import database_url, describe_target
+from backend.checkpointer import database_url, describe_target, take_maintenance_lock
 from backend.guardrails.output import describe_error
 from backend.thread_lock import ThreadBusy, ThreadLock, holding, thread_locks
 
@@ -174,12 +172,16 @@ def _locked_delete(action: str, sid: str, done: str, locks: ThreadLock,
     next run finishes it."""
     try:
         with holding(locks, sid) as token:
-            outcome = delete(lambda: locks.write_allowed(sid, token))["outcome"]
+            result = delete(lambda: locks.write_allowed(sid, token))
     except ThreadBusy:
         return Result(action, sid, "skipped_busy")
     except Exception as e:
         logger.error("deleting chat %s failed: %s", sid, describe_error(e))
         return Result(action, sid, "failed", detail=describe_error(e))
+    outcome = result["outcome"]
+    if outcome == "failed":
+        # Partial: the chat stays marked (hidden) and the next run retries it.
+        return Result(action, sid, "failed", *size, detail="failed: " + ", ".join(result["failed"]))
     status = done if outcome == "deleted" else _OUTCOMES[outcome]
     return Result(action, sid, status, *size)
 
@@ -385,6 +387,27 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None,
         return 1 if any(r.status == "failed" for r in results) else 0
     print(f"{mode}: {checkpoints_path}, {sessions_path}, CHAT_TTL_DAYS={ttl_days:g}")
 
+    # Destructive SQLite maintenance needs the exclusive maintenance lock,
+    # taken before SQLite is opened; the API holds it shared while it runs.
+    # Dry runs only read, and take no lock.
+    maintenance_fd = None
+    if args.apply:
+        maintenance_fd = take_maintenance_lock(checkpoints_path, exclusive=True)
+        if maintenance_fd is None:
+            message = (f"refused: the API (or another maintenance run) is using {checkpoints_path}; "
+                       "stop it first. Nothing was changed.")
+            logger.error(message)
+            print(message)
+            return 1
+    try:
+        return _run_sqlite(args, checkpoints_path, sessions_path, ttl_days, now)
+    finally:
+        if maintenance_fd is not None:
+            os.close(maintenance_fd)
+
+
+def _run_sqlite(args: argparse.Namespace, checkpoints_path: Path, sessions_path: Path,
+                ttl_days: float, now: datetime | None) -> int:
     size_before = _file_bytes(checkpoints_path)
     conn = connect(checkpoints_path, apply=args.apply)
     results: list[Result] = []

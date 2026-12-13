@@ -18,6 +18,17 @@ class FakeVectors:
         return True
 
 
+class FakeMemory:
+    def __init__(self):
+        self.forgotten = []
+        self.fail = False
+
+    def __call__(self, user_id, session_id):
+        if self.fail:
+            raise RuntimeError("memory store unreachable")
+        self.forgotten.append(session_id)
+
+
 class FakeCheckpointer:
     def __init__(self):
         self.deleted = []
@@ -36,7 +47,9 @@ def env(tmp_path, monkeypatch):
 
     vectors = FakeVectors()
     checkpointer = FakeCheckpointer()
+    memory = FakeMemory()
     monkeypatch.setattr(api, "delete_session_vectors", vectors)
+    monkeypatch.setattr(api, "forget_session", memory)
     monkeypatch.setattr(api.graph, "checkpointer", checkpointer, raising=False)
 
     client = TestClient(api.app)
@@ -56,6 +69,7 @@ def env(tmp_path, monkeypatch):
         "session": session_id,
         "vectors": vectors,
         "checkpointer": checkpointer,
+        "memory": memory,
         "register": register,
         "sessions_file": tmp_path / "sessions.json",
     }
@@ -112,15 +126,28 @@ def test_double_delete_is_404_the_second_time(env):
     assert again.status_code == 404
 
 
-def test_session_is_kept_when_the_embeddings_cannot_be_deleted(env):
-    """Otherwise the collection is orphaned with no way to retry."""
-    env["vectors"].fail = True
+@pytest.mark.parametrize("part", ["vectors", "checkpointer", "memory"])
+def test_a_failed_part_keeps_the_chat_marked_and_hidden_for_a_retry(env, part, caplog):
+    """B3: any part failing leaves the "deleting" mark, so nothing is
+    orphaned: the record stays (hidden) and maintenance retries it."""
+    if part == "checkpointer":
+        def fail(thread_id):
+            raise RuntimeError("checkpoint store unreachable")
+        env["checkpointer"].delete_thread = fail
+    else:
+        env[part].fail = True
     response = env["client"].delete(f"/api/sessions/{env['session']}", headers=env["headers"])
 
     assert response.status_code == 502
-    assert "embedding" in response.json()["detail"].lower()
-    still_there = [s["id"] for s in env["client"].get("/api/sessions", headers=env["headers"]).json()]
-    assert env["session"] in still_there
+    assert response.json()["detail"] == (
+        "Could not finish deleting this chat. It is hidden now; cleanup will be retried by the next maintenance run."
+    )
+    listed = [s["id"] for s in env["client"].get("/api/sessions", headers=env["headers"]).json()]
+    assert env["session"] not in listed
+    assert env["client"].get(f"/api/sessions/{env['session']}/messages", headers=env["headers"]).status_code == 404
+    record = json.loads(env["sessions_file"].read_text())[env["session"]]
+    assert record["status"] == "deleting"
+    assert f"delete of session {env['session']} left marked (deleting)" in caplog.text
 
 
 def test_deleting_one_session_leaves_the_others(env):

@@ -145,7 +145,9 @@ def test_deleting_a_session_removes_its_memory(env):
     assert points(env, vectors.EPISODIC_COLLECTION, a) == 1
 
 
-def test_memory_failure_does_not_block_session_delete(env, monkeypatch):
+def test_a_memory_failure_keeps_the_deleted_chat_marked_and_hidden(env, monkeypatch):
+    """B3: a partial delete is a failed delete; the chat stays hidden and
+    marked, and maintenance retries its cleanup."""
     _, ah = env["a"]
     session_id = env["client"].post("/api/sessions", headers=ah).json()["id"]
 
@@ -154,8 +156,10 @@ def test_memory_failure_does_not_block_session_delete(env, monkeypatch):
 
     monkeypatch.setattr(env["api"], "forget_session", boom)
     response = env["client"].delete(f"/api/sessions/{session_id}", headers=ah)
-    assert response.status_code == 200 and response.json()["memory_deleted"] is False
+    assert response.status_code == 502
+    assert response.json()["detail"] == env["api"].DELETE_INCOMPLETE
     assert env["client"].get("/api/sessions", headers=ah).json() == []
+    assert env["api"].load_sessions()[session_id]["status"] == "deleting"
 
 
 # ── Turn logging ─────────────────────────────────────────────────────────────

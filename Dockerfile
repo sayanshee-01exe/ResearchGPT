@@ -38,4 +38,8 @@ EXPOSE 8000
 # makes uvicorn PID 1, so it gets SIGTERM itself (dash, /bin/sh here, does
 # not forward it). --timeout-graceful-shutdown bounds uvicorn's own wait for
 # open requests before the app's shutdown runs (see README: Shutdown).
+# Probes: /api/health is liveness (the process answers; it never touches the
+# database), /api/ready is readiness (503 while draining or while the
+# checkpoint store cannot answer). Restart on liveness only: a database
+# outage must take the instance out of rotation, not restart-loop it.
 CMD ["sh", "-c", "exec uvicorn backend.api:app --host 0.0.0.0 --port ${PORT:-8000} --timeout-graceful-shutdown ${SHUTDOWN_GRACE_S:-10}"]

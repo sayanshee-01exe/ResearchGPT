@@ -20,6 +20,7 @@ including a second worker's blocked pg_advisory_lock call, which in turn waits
 for the first worker's lock. Postgres does not detect that cycle; both hang.
 """
 
+import fcntl
 import functools
 import hashlib
 import logging
@@ -29,6 +30,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -167,12 +169,79 @@ def describe_target(url: str) -> str:
 CLOSE_LOCK_WAIT_S = 5.0
 
 
+# ── SQLite maintenance lock ──────────────────────────────────────────────────
+# The API and `python -m backend.maintenance` are separate processes on one
+# SQLite file. A flock on "<checkpoints file>.maint.lock" keeps destructive
+# maintenance (prune, vacuum, expiry with --apply) away from a running API:
+# the API holds it SHARED from before it opens SQLite until it has closed it;
+# maintenance takes it EXCLUSIVE, non-blocking, before opening SQLite, and
+# refuses if the API (or another maintenance run) holds it. Paths are made
+# canonical (absolute, symlinks resolved) so both sides lock the same file.
+# Postgres needs none of this: there the per-chat advisory locks coordinate.
+
+def maintenance_lock_path(db_path: str | os.PathLike) -> Path:
+    return Path(os.path.realpath(os.path.abspath(os.fspath(db_path))) + ".maint.lock")
+
+
+def take_maintenance_lock(db_path: str | os.PathLike, *, exclusive: bool) -> int | None:
+    """The lock's file descriptor (closing it releases the lock), or None
+    when another process holds it in a conflicting mode. Never blocks."""
+    fd = os.open(maintenance_lock_path(db_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _shared_maintenance_lock(db_path: str | os.PathLike, wait_s: float) -> int:
+    """The API's shared lock; while maintenance holds it exclusively, retried
+    for up to wait_s, then startup fails."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        fd = take_maintenance_lock(db_path, exclusive=False)
+        if fd is not None:
+            return fd
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"maintenance is running on {os.path.realpath(os.path.abspath(os.fspath(db_path)))}; "
+                "start the app again once it has finished"
+            )
+        time.sleep(0.1)
+
+
 class Checkpoints:
     """The saver plus what the app needs around it."""
 
-    def __init__(self, saver: Any, kind: str, target: str, *, pool: Any = None, conn: Any = None):
+    def __init__(self, saver: Any, kind: str, target: str, *, pool: Any = None, conn: Any = None,
+                 maintenance_fd: int | None = None):
         self.saver, self.kind, self.target = saver, kind, target
         self._pool, self._conn = pool, conn
+        self._maintenance_fd = maintenance_fd
+
+    def check_ready(self) -> None:
+        """Readiness: raise DatabaseUnavailable unless the store answers a
+        real query now. SQLite: the file opened read-only (its own short-lived
+        connection, never the saver's) and its schema read; Postgres: a pool
+        query (check_available)."""
+        if self._pool is not None:
+            self.check_available()
+            return
+        if self.kind != "sqlite":
+            return
+        uri = Path(self.target).resolve().as_uri() + "?mode=ro"  # spaces and the like are escaped
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=2)
+            try:
+                conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error as e:
+            raise DatabaseUnavailable("unreachable") from e
 
     def check_available(self) -> None:
         """Raise DatabaseUnavailable unless a query can run now. SQLite: always fine."""
@@ -195,23 +264,38 @@ class Checkpoints:
         with self._pool.connection() as conn:
             yield conn
 
-    def close(self, timeout: float = CLOSE_LOCK_WAIT_S) -> bool:
+    def close(self, timeout: float = CLOSE_LOCK_WAIT_S, deadline: float | None = None) -> bool:
         """Under the saver's own lock, taken with a timeout (never waited for
         without bound), so no checkpoint call is cut off midway; a call that
         starts afterwards fails, and its turn is repaired later. True when the
-        lock was taken: no checkpoint call was running at close."""
+        lock was taken: no checkpoint call was running at close.
+
+        deadline (a time.monotonic() value, from shutdown): every wait here
+        uses the time left until it instead of a fresh timeout."""
+        deadline = time.monotonic() + timeout if deadline is None else deadline
+
+        def left() -> float:
+            return max(0.0, deadline - time.monotonic())
+
         lock = getattr(self.saver, "lock", None)
-        got = lock.acquire(timeout=timeout) if lock is not None else False
+        got = lock.acquire(timeout=left()) if lock is not None else False
         try:
             if self._pool is not None:
                 # Connections still checked out are only closed when returned.
-                self._pool.close(timeout=timeout)
+                self._pool.close(timeout=left())
             if self._conn is not None and got:  # never close SQLite under a running statement
                 self._conn.close()
+                self._release_maintenance_lock()
         finally:
             if got:
                 lock.release()
         return got
+
+    def _release_maintenance_lock(self) -> None:
+        """Only once SQLite is closed; otherwise the process exit frees it."""
+        fd, self._maintenance_fd = self._maintenance_fd, None
+        if fd is not None:
+            os.close(fd)
 
 
 def make_checkpointer(
@@ -223,8 +307,15 @@ def make_checkpointer(
 ) -> Checkpoints:
     url = database_url() if url is None else url.strip()
     if not url:
-        conn = sqlite3.connect(sqlite_path, check_same_thread=False)
-        return Checkpoints(SqliteSaver(conn), "sqlite", str(sqlite_path), conn=conn)
+        # The maintenance lock first: SQLite is never opened while
+        # destructive maintenance runs on it.
+        fd = _shared_maintenance_lock(sqlite_path, DB_CONNECT_TIMEOUT_S)
+        try:
+            conn = sqlite3.connect(sqlite_path, check_same_thread=False)
+        except BaseException:
+            os.close(fd)
+            raise
+        return Checkpoints(SqliteSaver(conn), "sqlite", str(sqlite_path), conn=conn, maintenance_fd=fd)
     return _postgres(url, pool_factory, connect)
 
 

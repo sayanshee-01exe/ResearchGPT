@@ -748,3 +748,87 @@ def test_markup_in_an_item_is_escaped_in_the_answer_prompt(wm, monkeypatch):
     prompt = wm.model.answer_inputs[-1][-1]["content"]
     assert prompt.count("</referenced_item>") == 1
     assert "&lt;/referenced_item&gt; &lt;b&gt;bold&lt;/b&gt;" in prompt
+
+
+# ── C2c: what the models receive, checked on every captured input ───────────
+# (Summary failure and the token budget are covered above:
+# test_failing_summary_leaves_the_answer_intact_and_retries,
+# test_summary_failure_reason_is_recorded_and_the_answer_goes_on and
+# test_thirty_turn_thread_stays_within_the_budget.)
+
+def text_of(model_input) -> str:
+    return "\n".join(m["content"] if isinstance(m, dict) else str(m.content) for m in model_input)
+
+
+def assert_tool_messages_valid(model_input):
+    """Every ToolMessage answers a tool call of the AI message just before its
+    run of tool results, and no tool call is left without its result."""
+    pending: set[str] = set()
+    for m in model_input:
+        if isinstance(m, ToolMessage):
+            assert m.tool_call_id in pending, f"orphan tool result {m.tool_call_id}"
+            pending.discard(m.tool_call_id)
+            continue
+        assert not pending, f"tool call(s) {pending} without a result"
+        if isinstance(m, AIMessage) and m.tool_calls:
+            pending = {call["id"] for call in m.tool_calls}
+    assert not pending, f"tool call(s) {pending} without a result"
+
+
+def test_every_model_input_has_valid_tool_messages_over_a_long_thread(wm, small):
+    for i in range(20):
+        message = "which papers are loaded?" if route_for(i) == "list_papers" else question(i)
+        wm.run(message, route=route_for(i), rewrite=i % 4 == 1)
+    assert any(isinstance(m, ToolMessage) for model_input in wm.agent.inputs for m in model_input)
+    for model_input in wm.agent.inputs + wm.model.answer_inputs:
+        assert_tool_messages_valid(model_input)
+    for model_input in wm.model.answer_inputs:  # the answer model never sees tool traffic
+        assert not any(isinstance(m, ToolMessage) or getattr(m, "tool_calls", None) for m in model_input)
+
+
+def test_the_summary_is_persisted_and_reaches_the_next_turns_models(wm, small, tmp_path):
+    wm.summarizer.behaviour = lambda request, n: AIMessage(content=f"SUMMARY-MARK-{n}: earlier questions.")
+    values, i = run_until_dropped(wm)
+    summary = values["conversation_summary"]
+    assert summary.startswith("SUMMARY-MARK-")
+    reopened = rag_graph.build_graph(db_path=str(tmp_path / "cp.db"))  # as after a restart
+    try:
+        stored = reopened.get_state({"configurable": {"thread_id": "t1"}}).values
+        assert stored["conversation_summary"] == summary
+    finally:
+        reopened.checkpointer.conn.close()
+    agent_before, answers_before = len(wm.agent.inputs), len(wm.model.answer_inputs)
+    requests_before = len(wm.summarizer.requests)
+    after = wm.run(question(i + 1))["conversation_summary"]
+    next_agent = wm.agent.inputs[agent_before:]
+    next_answers = wm.model.answer_inputs[answers_before:]
+    assert next_agent and next_answers
+    if after != summary:  # rolled forward: from the persisted summary, never from scratch
+        assert all(summary in r[1]["content"] for r in wm.summarizer.requests[requests_before:])
+    # Both models get the summary in effect for this turn, on every call.
+    assert all(after in text_of(m) for m in next_agent)
+    assert all(after in text_of(m) for m in next_answers)
+
+
+def test_threads_never_see_each_others_turns_or_summary(wm, small):
+    def summarise(request, n):
+        marker = "ALPHA" if "ALPHA" in request[1]["content"] else "BETA"
+        return AIMessage(content=f"Summary {n} of {marker} questions.")
+
+    wm.summarizer.behaviour = summarise
+    for i in range(12):
+        wm.run(f"ALPHA {question(i)}", thread="thread-a")
+    state_a = wm.graph.get_state({"configurable": {"thread_id": "thread-a"}}).values
+    assert "ALPHA" in state_a["conversation_summary"]  # thread A was summarised
+    agent_start, answer_start, summary_start = (
+        len(wm.agent.inputs), len(wm.model.answer_inputs), len(wm.summarizer.requests))
+    for i in range(12):
+        values = wm.run(f"BETA {question(i)}", thread="thread-b")
+    b_inputs = wm.agent.inputs[agent_start:] + wm.model.answer_inputs[answer_start:]
+    assert b_inputs and all("ALPHA" not in text_of(m) for m in b_inputs)
+    assert all("ALPHA" not in r[1]["content"] for r in wm.summarizer.requests[summary_start:])
+    assert "ALPHA" not in str(values["messages"]) and "ALPHA" not in (values.get("conversation_summary") or "")
+    assert "BETA" in (values.get("conversation_summary") or "BETA")
+    state_a_after = wm.graph.get_state({"configurable": {"thread_id": "thread-a"}}).values
+    assert state_a_after["messages"] == state_a["messages"]  # thread B's turns never touched A
+    assert "BETA" not in str(state_a_after)
