@@ -10,7 +10,8 @@ from backend.rag_graph import merge_docs
 
 
 def chunk(text, title="Paper A", start=0):
-    return Document(page_content=text, metadata={"title": title, "start_index": start})
+    # Real chunks carry their file's source; without one, identity is unknown.
+    return Document(page_content=text, metadata={"title": title, "start_index": start, "source": f"/up/{title}.pdf"})
 
 
 def test_identical_chunks_are_not_added_twice():

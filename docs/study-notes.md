@@ -11,13 +11,13 @@ rewritten; a new PR adds a line at the top of the Changelog and its full entry b
 
 ## System map
 
-Current architecture, after PR P2a-1:
+Current architecture, after PR P2a-2a:
 
 1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events.
 2. **Accounts**: `users.json` and JWT login; chat records live in `sessions.json` (file lock, atomic saves).
 3. **A chat turn**: input guard, rate limit, chat lock, then the LangGraph graph (`backend/rag_graph.py`).
 4. **Graph**: router, load_memory, then retrieve (agent + tools) / direct / verify claim / recall, then answer, then prune_history.
-5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. PDFs (and arXiv PDFs) are cleaned and split per section first (`backend/chunking.py`: running headers/footers and TOC blocks removed; `section`, `section_kind`, `page`/`page_end`, `doc_id` on every chunk). Every search returns its cosine `retrieval_score`. Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
+5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. PDFs (and arXiv PDFs) are cleaned and split per section first (`backend/chunking.py`: running headers/footers and TOC blocks removed; `section`, `section_kind`, `page`/`page_end`, `doc_id` on every chunk). Every paper search asks for 3 × k candidates and keeps at most k: valid scores only, structural fragments out, a per-search cutoff (top − 0.15, floor 0.20), section ranking for limitation questions, contained duplicates of the same document out (`backend/retrieval_quality.py`); each search is numbered per turn and a chunk keeps every search's score (`origin_scores`). Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
 6. **Chat history**: LangGraph checkpoints in SQLite, or Postgres with `DATABASE_URL` (`backend/checkpointer.py`).
 7. **Working memory** (`backend/context.py`, `backend/followup.py`): token budgets, rolling summary, "the first one" resolution.
 8. **Long-term memory** (`backend/memory/`): facts, session summaries and skills in SQLite (truth, schema v1) + Qdrant (index), consolidated in the background. A fact passes a deterministic gate (`policy.py`) and a logical validator (`validate.py`) before it is stored with its slots and provenance; failed turns back off and are abandoned after about a day.
@@ -36,6 +36,7 @@ Current architecture, after PR P2a-1:
 | Assertion slots | The parts of a fact that must each match the evidence: attribute, value, polarity, temporal, scope. |
 | Atomic save | Write a temp file, then rename it over the old one, so a reader sees the old file or the new one, never half. |
 | Backoff | Wait longer between each retry (0.5 s, 1 s, 2 s) so a struggling service gets room to recover. |
+| Candidate pool | The extra candidates a search fetches (3 × k) so that filtering can drop some and still keep up to k. |
 | Canonical attribute | A name from a closed list per category (`answer_length`, `programming_language_preference`, …); aliases map onto it. |
 | Checkpoint | LangGraph's saved state of a chat thread after each graph step: messages plus other state. |
 | Checkpointer / saver | The object that reads and writes checkpoints (`SqliteSaver`, `PostgresSaver`). |
@@ -45,11 +46,13 @@ Current architecture, after PR P2a-1:
 | Connection pool | A set of open database connections reused across requests instead of opening one per request. |
 | Connection pooler | A proxy in front of Postgres (PgBouncer) that shares server sessions; breaks session-level advisory locks in transaction mode. |
 | Consolidation | Background job that turns logged chat turns into long-term facts and session summaries. |
+| Contained duplicate | A chunk whose words appear, in order, inside another kept chunk of the same document (≥ 90 % of it); safe to drop because nothing is lost. |
 | Context window / token budget | The most tokens of history sent to a model call; older turns are dropped or summarised. |
 | Cosine similarity | How closely two vectors point the same way: 1 same, 0 unrelated, -1 opposite. Qdrant returns it as the search score here. |
 | Deadline (single) | One absolute end time computed once; every later step waits only for the time left, never a fresh timeout. |
 | Deterministic check | A rule in code (regex, comparison), no model call, so it always gives the same answer. |
 | doc_id | The first 16 hex characters of a SHA-256 of a document's extracted text; the same text always gives the same id. |
+| Document identity | Whether two chunks come from the same document: same title plus the same `doc_id` or source file. A title alone never decides; unknown keeps both. |
 | Draining | Shutdown phase where the server refuses new work (503) and lets running work finish. |
 | Dry run | Show what a command would change without changing anything. |
 | Durability | Whether a statement is a lasting trait or standing preference, not a request about the current answer. |
@@ -82,6 +85,8 @@ Current architecture, after PR P2a-1:
 | Readiness probe | "Can it serve traffic now?" (`/api/ready`). Failing it means take it out of rotation, not restart. |
 | Recovery | Repairing a checkpoint left by an interrupted turn so the chat works again. |
 | Redaction | Replacing secrets (API keys, tokens) with `[redacted]` before output or logs. |
+| Relevance cutoff (margin + floor) | Keep a chunk only if its score is close to its own search's best (margin) and not too low overall (floor). |
+| Retrieval origin | The number of the search (this turn) that found a chunk; `origin_scores` keeps each search's own score. |
 | Retry-After | HTTP header telling the client how many seconds to wait before retrying (with 429 or 503). |
 | Rolling summary | A summary that is updated as old turns fall out of the window, never summarising a turn twice. |
 | Running header / footer | A line printed at the top or bottom of every page (report name, "Page 3 of 9"); noise inside chunks. |
@@ -95,6 +100,7 @@ Current architecture, after PR P2a-1:
 | Source binding | A fact must name the one message its evidence comes from, and the evidence must be found in that message. |
 | Stale writer | An old request still writing after it lost its right to write. |
 | Statement timeout | Postgres cancels a query that runs longer than this. |
+| Structural fragment | A chunk that is only structure (headings, TOC lines, report metadata) with no content; dropped before the cutoff. |
 | TCP keepalive | Small probes on an idle connection so a dead peer is noticed. |
 | TOC block | Three or more consecutive table-of-contents lines (title, dot leaders or wide gap, page number); removed at ingest. |
 | TTL | Time to live: how long something counts as valid without renewal. |
@@ -108,6 +114,7 @@ Current architecture, after PR P2a-1:
 
 | PR | Date | Title |
 |---|---|---|
+| P2a-2a (branch) | 2026-12-15 | [P2a-2a: per-search retrieval filtering and search origins](#pr-p2a-2a-per-search-retrieval-filtering-and-search-origins) |
 | P2a-1 (branch) | 2026-12-15 | [P2a-1: section-aware chunking and scored search](#pr-p2a-1-section-aware-chunking-and-scored-search) |
 | M1a (branch) | 2026-12-13 | [M1a: memory safety, the safe write path](#pr-m1a-memory-safety-the-safe-write-path) |
 | C2c (branch) | 2026-12-13 | [Lock and recovery hardening](#pr-c2c-lock-and-recovery-hardening) |
@@ -119,6 +126,216 @@ Current architecture, after PR P2a-1:
 | #3 | 2026-12-11 | [Guardrails and answer format](#pr-3-guardrails-and-answer-format) |
 | #2 | 2026-12-11 | [Memory follow-ups](#pr-2-memory-follow-ups) |
 | #1 | 2026-12-11 | [Long-term memory (semantic, episodic, procedural)](#pr-1-long-term-memory-semantic-episodic-procedural) |
+
+---
+
+## PR P2a-2a: per-search retrieval filtering and search origins
+
+### 1. PR name, date, branch, commit
+- P2a-2a: per-search retrieval filtering and search origins. Phase 2 (answer quality): P2a-1 chunking (merged, #11), **P2a-2a filtering (this PR)**, P2a-2b final context selection, P2a-3 coverage, P2b conversation. 2026-12-15, not merged yet.
+- Branch `feature/answer-quality-retrieval`, from main `467c8a5` (contains `ebd5d9a` #10 and `467c8a5` #11). Commit `3b698de` (code and tests); the docs commit adds this entry.
+
+### 2. The problem it solves
+- **Fixed breadth.** Every search put its top k chunks into the answer prompt however weak they were. A question the papers can't answer still got 4 chunks, and the eval judge flagged off-topic ones.
+- **Fragments and metadata.** Chunks from older uploads (and anything P2a-1's ingest rules miss) can be just a heading stack, a TOC or "Report Date: …". With a high cosine score, such a chunk took a context slot.
+- **Duplicates.** Only exact duplicates were merged, by (title, offset, text). Two different papers with the same title and text were wrongly merged, and the same passage indexed twice under different offsets was not.
+- **Lost provenance.** When two searches found the same chunk, the second search's score was thrown away, and nothing recorded which search found what.
+- **Out of scope here (P2a-2b):**
+  - a global chunk and token budget;
+  - selection across searches;
+  - a guarantee for the best chunk;
+  - comparison balancing, a web cap, safe shortening;
+  - final-context citation checks.
+
+  This PR is not a complete retrieval-quality fix; the merged-document path and answer step are unchanged.
+
+### 3. How it works
+`rag_graph._paper_search` serves both the agent's tool and the direct follow-up search:
+1. **Pool.** k is resolved first (`resolve_k`: Deep mode wins). Qdrant is then asked for `min(50, 3 × k)` candidates: 4 → 12, Deep 12 → 36. `vector_store.search` does not resolve k again, so Deep cannot shrink the pool.
+2. **`retrieval_quality.filter_search`**, in this order:
+   1. **Score check.** The score must be a real number (not bool), finite, and within [-1, 1] plus 1e-6. Otherwise the chunk is dropped (`invalid_score`).
+   2. **Fragments.** A chunk is dropped only if every line is structure **and** at least one line is an *anchor*:
+      - anchors: a known section name, a dot-leader TOC entry, "Contents", or a report-metadata line whose value has its label's shape (a date for Date, a version for Version, a status word, names for Authors);
+      - numbered titles are *weak*: they count only next to an anchor;
+      - an all-caps finding, a single numbered title, algorithm steps or a numeric table is never a fragment.
+   3. **Cutoff.** The top score is taken after step 2. Kept if `score ≥ top − 0.15` and `score ≥ 0.20`, on raw (unrounded) scores, within this search only.
+   4. **Section ranking.** Limitation-type questions add 0.05 to a ranking key for limitations, discussion, conclusion, future_work, error_analysis and ablation chunks; for old chunks, a heading line in the text counts. This is after the cutoff, so it never brings a chunk back.
+   5. **Contained duplicates.** A candidate whose words appear in order inside an already kept chunk of the **same document**, and make up ≥ 90 % of it, is dropped. Kept chunks, from earlier searches too, are never removed.
+   6. **At most k** are kept, with no padding.
+3. **Origins.** `RAGState.retrieval_origins` counts this turn's searches (paper, web, direct). `router_node` sets it to 0, once per turn; a rewrite does not reset it.
+
+   Each kept chunk is a **copy** carrying `retrieval_origin`, `retrieval_kind` ("paper"/"web") and `origin_scores` = `{"<origin>": score}`. Keys are strings, so they are identical after a checkpoint.
+
+   Web results are marked `web` and get no score.
+4. **`merge_docs`.**
+   - The same chunk means the same text, the same offset and `same_document` is True.
+   - `same_document`: different titles, different `doc_id`s or different sources mean different documents. Equal `doc_id`s or equal sources mean the same document. Otherwise it is unknown, and unknown keeps both.
+   - A joined chunk becomes a copy whose `origin_scores` gains the other search's score. Existing scores are never overwritten.
+5. **Rewrites.** The first pass's chunks are still discarded on a rewrite, as before. Only the origin counter carries on.
+
+Synthetic before/after (old = Qdrant's top k as is; new = 3k pool through `filter_search`; old `frag`/`weak`/`dup` count chunks of that kind that reached the context):
+
+| Scenario | old ctx | frag | weak | dup | new ctx | fragments_removed | below_cutoff | duplicates_removed |
+|---|---|---|---|---|---|---|---|---|
+| report question, k=4 | 4 | 2 | 0 | 1 | 3 | 3 | 5 | 1 |
+| weak query, k=4 | 4 | 0 | 4 | 0 | 0 | 0 | 12 | 0 |
+| one strong hit, k=4 | 4 | 0 | 3 | 0 | 1 | 0 | 11 | 0 |
+| limitations question, k=4 | 4 | 1 | 0 | 0 | 3 | 1 | 8 | 0 |
+
+In the limitations scenario the Limitations chunk moves to first place. These are synthetic numbers that show the mechanics; they are not an eval result.
+
+### 4. Key concepts
+- **Relative cutoff.** Cosine scores shift with the query and the corpus, so a chunk is judged against its own search's best. The floor only matters when even the best hit is weak.
+- **Order matters.** Fragments go first, so a heading can't set the bar; the boost comes after the cutoff, so ranking can't revive a weak chunk.
+- **Positive evidence, with an anchor.** A rule built to find headings at ingest is not safe for deleting whole chunks. A deletion therefore needs one line that is certainly structure.
+- **Identity, not similarity.** `doc_id` is a fingerprint of the text, not of the file. The source path tells two uploads apart; a title never decides.
+- **Containment, not Jaccard.** A word-set or shingle overlap can't tell "A beats B" from "B beats A". Containment only removes text a kept chunk already holds.
+- **Provenance per search.** Each search's own score is kept (`origin_scores`), ready for P2a-2b's selection across searches.
+
+### 5. Files changed
+- `backend/retrieval_quality.py` (new): `valid_score`, `is_fragment`, `same_document`, `same_chunk`, `contained_duplicate`, `filter_search`, plus the two settings.
+- `backend/rag_graph.py`:
+  - `_paper_search` and `_stamp_origin`;
+  - identity-aware `merge_docs`;
+  - the `retrieval_origins` state field and its reset in `router_node`;
+  - tools and `_search_papers` advance the origin.
+- `backend/vector_store.py`: the score is no longer rounded.
+- `.env.example`: `RETRIEVAL_REL_MARGIN`, `RETRIEVAL_ABS_FLOOR`.
+- Tests, new: `tests/unit/test_retrieval_quality.py` (72, parametrized) and `tests/unit/test_retrieval_origins.py` (10, real compiled graph, in-memory Qdrant).
+- Tests, adapted:
+  - 8 fakes now give their paper chunks a `retrieval_score`;
+  - `test_merge_docs` chunks carry a source, as real ones do;
+  - expected shapes: the router's update, the pool size, and stamped copies.
+- Docs commit: `README.md` (Retrieval filtering and settings), this file.
+
+### 6. Design decisions
+- **Containment ≥ 90 % instead of 5-shingle Jaccard ≥ 0.9.** Rejected Jaccard plus number and negation checks, because those cannot prove two passages agree (reversed comparisons have the same words and numbers). Cost: reworded duplicates are kept.
+- **An anchor is required for a fragment.** Rejected using `is_heading` alone: it accepts all-caps findings and numbered steps. Cost: a lone "3.1 Model Architecture" chunk stays.
+- **Metadata values must have the label's shape.** Rejected "any Label: value line", which would drop "Status: Training converged successfully."
+- **Unknown identity keeps both chunks.** Rejected merging on title, offset and text alone. Cost: fakes or chunks without source or `doc_id` can repeat. Real chunks always have a source (PyMuPDF, TextLoader and the web loader set it).
+- **Origin keys are strings.** These are JSON-safe and the same after any checkpoint serializer.
+- **Scores unrounded.** Rounding to 6 places could flip a decision right at the cutoff.
+- **Kept as is:** the rewrite discarding first-pass chunks, `MAX_RETRIEVAL_ATTEMPTS`, the single rewrite, and the relevancy check on the first 3 chunks.
+
+### 7. Failure modes and honest limits
+- **Thresholds.** 0.15 and 0.20 are uncalibrated. A corpus with generally low scores could see the floor empty every search; the existing rewrite and "couldn't find" reply then apply.
+- **Lexical duplicates.** Duplicate detection is lexical. It cannot tell whether two passages mean the same thing; it only removes contained text, so reworded repeats stay.
+- **Conservative fragment rule.** A single numbered title, an unknown heading, or metadata with an unusual value ("Version: Final draft") stays in the context.
+- **No global bounds yet.** Up to 3 searches × k chunks can still accumulate per pass (the same bound as before; usually fewer now). There is no token budget, cross-search selection, top-chunk guarantee or web cap; that is P2a-2b.
+- **Web results** are stamped but not filtered or capped.
+- **Interpreting the results.** A negative relevancy verdict and the eval judge are model judgements. These tests use synthetic chunks and fakes: they prove the rules, not answer quality. Contextual Relevancy is unknown until `evaluate.py` is run.
+- **Pre-existing flaky test.** `test_postgres_thread_lock_fake.py::test_two_cleanup_paths_at_once_release_exactly_once` failed once in a full run and once in 6 solo runs (unchanged code, same as on main).
+
+### 8. Tests and mutation checks
+- Default suite: **1802 passed**, 54 deselected; no network, no Postgres. New: 72 filter tests and 10 graph/Qdrant tests.
+- Graph tests (real compiled graph, SQLite checkpoint):
+  - each search gets its own origin, and the count resets each turn;
+  - a chunk found twice keeps both scores after reloading the checkpoint;
+  - a rewrite numbers on and still discards the first pass;
+  - an origin with nothing eligible adds nothing;
+  - filtering everything adds no search (exactly `MAX_RETRIEVAL_ATTEMPTS` calls);
+  - the pool is 12/36 and at most 4/12 chunks stay;
+  - the fake's own documents are unchanged;
+  - in-memory Qdrant is asked for `limit` 12 (36 in Deep mode).
+- Mutations: temporary edits in a scratchpad runner, one at a time, with five test files. Sources were restored byte-identical (checksums), and the full suite was rerun.
+
+| Mutation | Result |
+|---|---|
+| cutoff before fragment removal | killed |
+| boost before cutoff | killed |
+| accept missing paper scores | killed |
+| accept NaN/inf | killed |
+| accept bool scores | killed |
+| score range unchecked | killed |
+| reuse origins across turns | killed |
+| rewrite resets origins | killed |
+| tool does not advance the origin | killed |
+| skip origin-score preservation in merge | killed |
+| merge mutates the kept doc's scores | killed |
+| origin scores dropped (provenance lost) | killed |
+| origin keys as int | killed (by the string-key assertions) |
+| Deep overrides the expanded pool | killed |
+| pool not expanded | killed |
+| exact dedup ignores document identity | killed |
+| ambiguous identity treated as same | killed |
+| near-dup across papers | killed |
+| aggressive near-dup (word sets) | killed |
+| near-dup filtering off | killed |
+| fragment filtering off | killed |
+| fragment = short and no digits | killed |
+| metadata rule ignores value shape | killed |
+| no anchor required | killed |
+| all-caps lines are anchors | killed |
+| wide line with any text is structure | killed |
+| pad to k | killed |
+| floor removed | killed |
+| relative margin removed | killed |
+| section ranking off | killed |
+| k bound removed | killed |
+
+31/31 killed; no survivors and no equivalent mutants. Not run, because the safeguard does not exist in this design:
+- "number-subset check off" and "negation set ignored": containment replaces both;
+- P2a-2b items (budget, top chunk, web cap, shortening, summary log).
+
+### 9. How to verify by hand
+```bash
+cd ResearchGPT
+uv run --offline python -m pytest -q
+uv run --offline python -m pytest -q tests/unit/test_retrieval_quality.py tests/unit/test_retrieval_origins.py tests/unit/test_merge_docs.py
+
+# Filter one synthetic search. PYTHON_DOTENV_DISABLED=1 keeps .env out; Qdrant points at a closed port.
+export PYTHON_DOTENV_DISABLED=1 QDRANT_URL=http://127.0.0.1:9 OPENAI_API_KEY=sk-demo-dummy
+uv run --offline python - <<'PY'
+from langchain_core.documents import Document
+from backend.retrieval_quality import filter_search
+
+def d(text, score):
+    return Document(page_content=text, metadata={"title": "Demo", "source": "/tmp/demo.pdf", "retrieval_score": score})
+
+kept, stats = filter_search([
+    d("3 Method\n3.1 Model Architecture", 0.91),
+    d("The planner cuts latency by 31%.", 0.74),
+    d("The planner cuts latency by 31%", 0.73),
+    d("Status: Training converged successfully.", 0.66),
+    d("Office catering schedule.", 0.41),
+    d("No score here.", float("nan")),
+], k=4, question="How fast is the planner?")
+print([c.page_content for c in kept])
+print(stats)
+PY
+```
+Expected output:
+```
+['The planner cuts latency by 31%.', 'Status: Training converged successfully.']
+{'candidates': 6, 'invalid_score': 1, 'fragments_removed': 1, 'below_cutoff': 1, 'duplicates_removed': 1, 'retained': 2}
+```
+The answer-quality eval is yours to run (it calls OpenAI and writes `eval_results.json`): `uv run python evaluate.py`.
+
+### 10. Interview talking points
+- I made the order of filters an explicit contract (validate, fragments, cutoff, boost, dedup, cap) and gave each step a mutation that swaps it.
+- A per-search relative cutoff instead of a global cosine threshold, because cosine scores are not comparable across queries.
+- I refused to call lexical similarity "duplicate meaning": containment only, with a reversed-conclusion test.
+- Identity before dedup: a content hash is not a file identity, so two uploads of the same text stay apart.
+- Provenance survives the checkpoint: string keys, copies not mutations, tested by reloading from SQLite.
+- 31 of 31 mutations killed, with ~780 changed lines, under the agreed 800.
+
+### 11. New glossary terms
+Candidate pool, contained duplicate, document identity, relevance cutoff (margin + floor), retrieval origin, structural fragment.
+
+### Roadmap (nothing below is started)
+- **P2a-2b**:
+  - enforce the rendered-context budget;
+  - round-robin over origins, never picking a chunk twice;
+  - keep the first eligible origin's best chunk when it fits;
+  - the web cap with the existing relevancy check;
+  - comparison slots within both budgets;
+  - the exact negative-relevance note (a grounded answer or full abstention);
+  - final `retrieved_docs` equal to the rendered context;
+  - citations checked against the final context only;
+  - the missing mutation "citations checked against the candidate pool";
+  - separate INFO metrics for context selection and turn completion.
+- **P2a-3**: aspects, `possible_coverage`, supplementary searches.
+- **P2b**: conversation, format, streaming, /btw, clock, titles.
 
 ---
 

@@ -342,6 +342,15 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `HISTORY_SUMMARY_MODEL` | `gpt-5.4-mini` | Model that writes the summary, called with reasoning effort `none` (another model must accept that) |
 | `HISTORY_LAST_TURN_MAX_TOKENS` | `1500` | The previous turn is sent even over budget; only an answer longer than this is shortened |
 
+### Retrieval settings (optional)
+
+Uncalibrated starting values; startup refuses a value that is not a finite number in range.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `RETRIEVAL_REL_MARGIN` | `0.15` | A chunk is kept only within this cosine distance of its search's best chunk (0 to 1) |
+| `RETRIEVAL_ABS_FLOOR` | `0.20` | ...and only at or above this cosine score (-1 to 1) |
+
 ### Maintenance settings (optional)
 
 | Variable | Default | Purpose |
@@ -846,6 +855,7 @@ frontend/ (React + Vite + TypeScript UI)
                   ├── backend/memory/          — Long-term memory: store, vectors, policy, skills, consolidate, retrieve
                   ├── backend/paper_loader.py  — Multi-source paper loader (PDF, TXT, MD, URL, ArXiv)
                   ├── backend/chunking.py      — PDF cleanup and section-aware splitting (headers/footers, TOC)
+                  ├── backend/retrieval_quality.py — Per-search filtering: scores, fragments, cutoff, duplicates
                   └── backend/models.py        — Pydantic models for routing and structured LLM outputs
 ```
 
@@ -862,9 +872,32 @@ New PDF uploads and arXiv papers are cleaned and split per section before embedd
   numbers, or all-caps titles. A chunk never spans two sections and starts with its heading.
 - Each chunk carries `page`, `page_end`, `section`, `section_kind` (limitations, results, …),
   `doc_id` and `start_index` (offset in the section). The model sees only title and source.
-- Every search stamps `retrieval_score` (Qdrant cosine similarity); chunk selection is unchanged for now.
+- Every search stamps `retrieval_score` (Qdrant cosine similarity), used by the filtering below.
 - One INFO log line per ingest, with counts only.
 - Papers indexed earlier keep their old chunks; nothing is re-indexed.
+
+### Retrieval: Per-search Filtering
+
+Each paper search (`backend/retrieval_quality.py`) asks Qdrant for 3 × k candidates, where k is
+what Deep mode and the agent's request resolve to (4 → 12 candidates, Deep 12 → 36), and keeps at most k:
+1. **Scores.** A paper chunk needs a finite cosine score in [-1, 1]; one without is dropped.
+2. **Fragments.** A chunk made only of structure is dropped before the cutoff, so it cannot set it:
+   known section names, dot-leader TOC entries, "Contents", or report metadata whose value has the
+   label's shape ("Report Date: January 31, 2026"). Findings that only look like structure stay
+   ("Status: Training converged successfully.", an all-caps finding, numbered algorithm steps).
+3. **Cutoff, per search, on raw scores.** Kept if within `RETRIEVAL_REL_MARGIN` of that search's best
+   chunk and at least `RETRIEVAL_ABS_FLOOR`. Never padded; an empty result leads to the existing
+   relevancy check, rewrite and "couldn't find" reply.
+4. **Section ranking.** Limitation-type questions rank Limitations, Discussion, Conclusion, Future
+   Work, Error Analysis and Ablation chunks up a little, after the cutoff.
+5. **Duplicates.** A chunk whose text is contained in an already kept chunk of the same document is
+   dropped. Document identity needs `doc_id` or the source file; a shared title is not enough, and
+   when identity is unclear both chunks stay. This is lexical: it cannot judge whether two different
+   passages mean the same thing, so it never removes reworded text.
+
+Every search in a turn gets an origin number (reset each turn, not by a query rewrite), and a chunk
+found by two searches keeps both scores (`origin_scores`). Not yet in place: a budget on the whole
+context, selection across searches, and a web-result cap.
 
 ### RAG Graph Decision Flow
 

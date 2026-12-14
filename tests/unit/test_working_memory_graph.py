@@ -91,7 +91,7 @@ def wm(tmp_path, monkeypatch):
     monkeypatch.setattr(context, "summary_llm", summarizer)
     searches = []  # the query of every paper search, tool or direct
     monkeypatch.setattr(rag_graph, "vs_search", lambda **k: searches.append(k["query"]) or [
-        Document(page_content="chunk text", metadata={"title": "Paper A"})])
+        Document(page_content="chunk text", metadata={"title": "Paper A", "retrieval_score": 0.9})])
     monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id: ["Paper A"])
     monkeypatch.setattr(memory, "MEMORY_ENABLED", True)
     monkeypatch.setattr(rag_graph, "recall", lambda *a, **k: (

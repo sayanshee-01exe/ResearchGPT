@@ -170,8 +170,9 @@ def search(
 ) -> list[Document]:
     """The k closest chunks, restricted to `titles` when given. Each carries
     metadata["retrieval_score"]: Qdrant's cosine similarity to the query
-    (higher is closer, at most 1), rounded to 6 places. It replaces any stored
-    value, and a stored retrieval_origin is dropped: both describe this
+    (higher is closer, at most 1), unrounded, so a cutoff sees the exact
+    value. It replaces any stored value, and a stored retrieval_origin is
+    dropped: both describe this
     search, never the document. The model never sees them (wrap_document)."""
     hits = get_vectorstore(session_id).similarity_search_with_score(
         query, k=k, filter=title_filter(titles)
@@ -179,6 +180,6 @@ def search(
     docs = []
     for doc, score in hits:
         doc.metadata.pop("retrieval_origin", None)
-        doc.metadata["retrieval_score"] = round(float(score), 6)
+        doc.metadata["retrieval_score"] = float(score)
         docs.append(doc)
     return docs

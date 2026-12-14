@@ -18,7 +18,8 @@ from backend import memory, rag_graph
 from backend.models import RelevancyDecision, RouterDecision
 
 NOT_FOUND = "I wasn't able to find relevant information"
-CHUNK = Document(page_content="FooNet extends 2D alignment to 3D.", metadata={"title": "Paper A"})
+CHUNK = Document(page_content="FooNet extends 2D alignment to 3D.",
+                 metadata={"title": "Paper A", "retrieval_score": 0.9})
 
 
 def tool_call(query="q"):
@@ -111,7 +112,8 @@ def test_safety_net_searches_when_the_agent_still_makes_no_tool_call(g, caplog):
     with caplog.at_level(logging.WARNING, logger="backend.rag_graph"):
         values = g.run("what are the limitations?")
     assert g.searches == ["what are the limitations?"]
-    assert values["retrieval_attempts"] == 1 and values["retrieved_docs"] == [CHUNK]
+    assert values["retrieval_attempts"] == 1
+    assert [d.page_content for d in values["retrieved_docs"]] == [CHUNK.page_content]
     assert values["memory_debug"]["forced_retrieval"] is True
     assert any("no tool call" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
     assert NOT_FOUND not in values["answer"]
@@ -231,6 +233,6 @@ def test_retrieval_tool_defaults_deep_and_corpus_when_the_state_lacks_them(monke
     graph.add_edge(START, "retrieval")
     graph.add_edge("retrieval", END)
     out = graph.compile().invoke(state)
-    assert calls == [{"query": "q", "session_id": "s1", "k": rag_graph.resolve_k(deep=False, requested=4),
-                      "titles": []}]
+    pool = min(rag_graph.MAX_K, rag_graph.POOL_FACTOR * rag_graph.resolve_k(deep=False, requested=4))
+    assert calls == [{"query": "q", "session_id": "s1", "k": pool, "titles": []}]
     assert out["messages"][-1].content == "No relevant documents found in the vector store."
