@@ -7,6 +7,7 @@ from langchain_community.document_loaders import PyMuPDFLoader, TextLoader, WebB
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+from backend.chunking import split_pdf_pages
 from backend.url_guard import resolve_safe_url
 
 _ARXIV_ID_RE = re.compile(r"(\d{4}\.\d{4,5}(?:v\d+)?)")
@@ -29,9 +30,16 @@ def _stamp_title(docs: list[Document], title: str) -> list[Document]:
     return docs
 
 
+def _split_pdf(pages: list[Document]) -> list[Document]:
+    """PDF pages: header/footer and TOC cleanup, then a per-section split
+    (backend/chunking.py). Same chunk size and overlap as every other loader."""
+    chunks, _ = split_pdf_pages(pages, _splitter)
+    return chunks
+
+
 def load_pdf(file_path: str) -> list[Document]:
     docs = PyMuPDFLoader(file_path).load()
-    return _stamp_title(_splitter.split_documents(docs), Path(file_path).stem)
+    return _stamp_title(_split_pdf(docs), Path(file_path).stem)
 
 
 def load_text(file_path: str) -> list[Document]:
@@ -118,7 +126,7 @@ def _load_arxiv_by_id(arxiv_id: str) -> list[Document]:
         if not docs:
             raise ValueError(f"Could not load PDF for ArXiv ID: {arxiv_id}")
         title = (docs[0].metadata.get("title") or "").strip() or _arxiv_api_lookup(arxiv_id)
-        return _stamp_title(_splitter.split_documents(docs), title)
+        return _stamp_title(_split_pdf(docs), title)
     finally:
         if tmp_path:
             Path(tmp_path).unlink(missing_ok=True)

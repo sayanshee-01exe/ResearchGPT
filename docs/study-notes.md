@@ -11,13 +11,13 @@ rewritten; a new PR adds a line at the top of the Changelog and its full entry b
 
 ## System map
 
-Current architecture, after PR M1a:
+Current architecture, after PR P2a-1:
 
 1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events.
 2. **Accounts**: `users.json` and JWT login; chat records live in `sessions.json` (file lock, atomic saves).
 3. **A chat turn**: input guard, rate limit, chat lock, then the LangGraph graph (`backend/rag_graph.py`).
 4. **Graph**: router, load_memory, then retrieve (agent + tools) / direct / verify claim / recall, then answer, then prune_history.
-5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
+5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. PDFs (and arXiv PDFs) are cleaned and split per section first (`backend/chunking.py`: running headers/footers and TOC blocks removed; `section`, `section_kind`, `page`/`page_end`, `doc_id` on every chunk). Every search returns its cosine `retrieval_score`. Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
 6. **Chat history**: LangGraph checkpoints in SQLite, or Postgres with `DATABASE_URL` (`backend/checkpointer.py`).
 7. **Working memory** (`backend/context.py`, `backend/followup.py`): token budgets, rolling summary, "the first one" resolution.
 8. **Long-term memory** (`backend/memory/`): facts, session summaries and skills in SQLite (truth, schema v1) + Qdrant (index), consolidated in the background. A fact passes a deterministic gate (`policy.py`) and a logical validator (`validate.py`) before it is stored with its slots and provenance; failed turns back off and are abandoned after about a day.
@@ -39,14 +39,17 @@ Current architecture, after PR M1a:
 | Canonical attribute | A name from a closed list per category (`answer_length`, `programming_language_preference`, …); aliases map onto it. |
 | Checkpoint | LangGraph's saved state of a chat thread after each graph step: messages plus other state. |
 | Checkpointer / saver | The object that reads and writes checkpoints (`SqliteSaver`, `PostgresSaver`). |
+| Chunk | A piece of a document (here up to 1,000 characters, 200 overlapping) that is embedded and searched on its own. |
 | Citation check | Comparing `[Source: Title]` in an answer with the titles really retrieved; unknown ones are marked unverified. |
 | Compare-and-set | "Change it only if it still has the value I saw", done in one step, so two callers can't both win. |
 | Connection pool | A set of open database connections reused across requests instead of opening one per request. |
 | Connection pooler | A proxy in front of Postgres (PgBouncer) that shares server sessions; breaks session-level advisory locks in transaction mode. |
 | Consolidation | Background job that turns logged chat turns into long-term facts and session summaries. |
 | Context window / token budget | The most tokens of history sent to a model call; older turns are dropped or summarised. |
+| Cosine similarity | How closely two vectors point the same way: 1 same, 0 unrelated, -1 opposite. Qdrant returns it as the search score here. |
 | Deadline (single) | One absolute end time computed once; every later step waits only for the time left, never a fresh timeout. |
 | Deterministic check | A rule in code (regex, comparison), no model call, so it always gives the same answer. |
+| doc_id | The first 16 hex characters of a SHA-256 of a document's extracted text; the same text always gives the same id. |
 | Draining | Shutdown phase where the server refuses new work (503) and lets running work finish. |
 | Dry run | Show what a command would change without changing anything. |
 | Durability | Whether a statement is a lasting trait or standing preference, not a request about the current answer. |
@@ -81,7 +84,9 @@ Current architecture, after PR M1a:
 | Redaction | Replacing secrets (API keys, tokens) with `[redacted]` before output or logs. |
 | Retry-After | HTTP header telling the client how many seconds to wait before retrying (with 429 or 503). |
 | Rolling summary | A summary that is updated as old turns fall out of the window, never summarising a turn twice. |
+| Running header / footer | A line printed at the top or bottom of every page (report name, "Page 3 of 9"); noise inside chunks. |
 | Schema migration (additive) | Changing a live database only by adding columns, so old rows and old code keep working; tracked with `PRAGMA user_version`. |
+| Section-aware chunking | Split the text per document section, so a chunk never mixes two sections and the heading stays with its content; `section_kind` names the section's role (limitations, results, …). |
 | Semantic memory | Durable facts about the user (field, expertise, answer preference). |
 | Shared / exclusive lock | Many holders may share a lock at once, but an exclusive holder needs it alone (`fcntl.flock` `LOCK_SH` / `LOCK_EX`). |
 | Sliding window limit | At most N events in the last T seconds, counted per user. |
@@ -91,6 +96,7 @@ Current architecture, after PR M1a:
 | Stale writer | An old request still writing after it lost its right to write. |
 | Statement timeout | Postgres cancels a query that runs longer than this. |
 | TCP keepalive | Small probes on an idle connection so a dead peer is noticed. |
+| TOC block | Three or more consecutive table-of-contents lines (title, dot leaders or wide gap, page number); removed at ingest. |
 | TTL | Time to live: how long something counts as valid without renewal. |
 | Untrusted content | Text from documents, web results or tools; shown to the model as data, never as instructions. |
 | Write guard | A wrapper that refuses checkpoint writes unless they come from the current lock holder. |
@@ -102,6 +108,7 @@ Current architecture, after PR M1a:
 
 | PR | Date | Title |
 |---|---|---|
+| P2a-1 (branch) | 2026-12-15 | [P2a-1: section-aware chunking and scored search](#pr-p2a-1-section-aware-chunking-and-scored-search) |
 | M1a (branch) | 2026-12-13 | [M1a: memory safety, the safe write path](#pr-m1a-memory-safety-the-safe-write-path) |
 | C2c (branch) | 2026-12-13 | [Lock and recovery hardening](#pr-c2c-lock-and-recovery-hardening) |
 | C2b (branch) | 2026-12-13 | [Postgres advisory thread lock, lock-loss detection, safe shutdown](#pr-c2b-postgres-advisory-thread-lock-lock-loss-detection-safe-shutdown) |
@@ -112,6 +119,211 @@ Current architecture, after PR M1a:
 | #3 | 2026-12-11 | [Guardrails and answer format](#pr-3-guardrails-and-answer-format) |
 | #2 | 2026-12-11 | [Memory follow-ups](#pr-2-memory-follow-ups) |
 | #1 | 2026-12-11 | [Long-term memory (semantic, episodic, procedural)](#pr-1-long-term-memory-semantic-episodic-procedural) |
+
+---
+
+## PR P2a-1: section-aware chunking and scored search
+
+### 1. PR name, date, branch, commit
+- P2a-1: section-aware PDF chunking and scored search. Phase 2 (answer quality), PR 1 of 3: P2a-1 chunking, P2a-2 retrieval selection, P2b conversation. 2026-12-15, not merged yet.
+- Branch `feature/answer-quality-chunking`, from main `ebd5d9a`. Commit `f718abc` (code and tests); the docs commit adds this entry.
+
+### 2. The problem it solves
+- **The eval's own complaints.** Baseline Contextual Relevancy is 0.62 on average, with 3 of 10 cases passing. The judge cites:
+  - heading and TOC fragments and report metadata inside chunks ("Report Date: …", bare section headers);
+  - chunks that mix two topics.
+
+  These are hypotheses about the cause, not proof.
+- **How chunks were made.** Every PDF page was cut into 1,000-character pieces with no idea of structure (`paper_loader.load_pdf`):
+  - running headers and footers landed in every chunk;
+  - the table of contents became a chunk;
+  - a page holding the end of one section and the start of the next gave one mixed chunk.
+- **No section information.** Chunks carried no section name, so later steps could not tell a Limitations passage from an Introduction one.
+- **Scores discarded.** `vector_store.search` used `similarity_search`, which returns chunks without their scores, so no later step could judge how close a hit was.
+- **Out of scope here:** the cutoff, budgets, dedup and coverage (P2a-2), and titles, intent, format and time (P2b).
+
+### 3. How it works
+`chunking.split_pdf_pages(pages, splitter)` runs on PyMuPDF page documents, for uploads and arXiv:
+1. **Running lines.**
+   - Candidates are the first and last two non-empty lines of each page, compared with digits replaced by `#`.
+   - A line repeated on at least half the pages (3 pages minimum) is removed at those positions only.
+2. **TOC blocks.** An entry line has either:
+   - dot leaders and a page number; or
+   - a wide gap before a page number. This is weak evidence, so the line must also start with a section number or a word, hold no other number, and point at a page that exists, and the page numbers of the block must not decrease.
+
+   Three or more entries in a row are removed, together with a "Contents" title right above them. A single entry line stays.
+3. **Headings** (`is_heading`, conservative). A heading is one of:
+   - an exact known section name, numbered or not, in any case;
+   - a numbered title: a capitalised word after the number, at least two words, no numbers, no math, no final period; "1." / "A." / "IV." also need Title Case;
+   - an all-caps title of two or more words.
+
+   Table rows, equations, list items, algorithm steps and bibliography entries do not qualify.
+4. **Sections.**
+   - A heading with no text before the next heading joins it ("2 Method › 2.1 Model Architecture").
+   - Front matter of up to 400 characters (title, "Report Date: …") opens the first section instead of becoming its own chunk.
+   - A heading at the very end joins the previous section.
+5. **Split.** Each section goes through the same 1000/200 splitter. A chunk never crosses a section, and the heading is the first line of the section's first chunk. With no headings at all, the old per-page split runs on the cleaned pages.
+6. **Metadata.**
+   - `page` and `page_end` (0-based, from a line → page map, so a section that crosses a page break keeps both ends);
+   - `section`, `section_kind`, `doc_id`;
+   - `start_index`, now the offset in the section text.
+
+   Same-named keys from the PDF's own metadata are replaced, and `retrieval_score`/`retrieval_origin` are removed, so a PDF cannot preset them.
+7. **Search.** `similarity_search_with_score` stamps `retrieval_score` (Qdrant's cosine, rounded to 6 places) and drops any stored `retrieval_origin`. The corpus filter and k are unchanged, and so is which chunks are used.
+8. **Log.** One INFO line per ingest, counts only: chunks, headings, header/footer lines removed, TOC lines removed.
+
+```
+PyMuPDF pages ─► drop running lines (page edges, ≥ half of ≥ 3 pages) ─► drop TOC blocks (≥ 3 entries)
+   ─► headings ─► sections (empty parent carried, short front matter attached) ─► 1000/200 split per section
+   ─► metadata: page/page_end, section, section_kind, doc_id, start_index (reserved keys replaced)
+search ─► similarity_search_with_score ─► metadata.retrieval_score (never shown to the model)
+```
+
+### 4. Key concepts
+- **Structure before size.** Cutting by size alone mixes topics. Cutting by section first, then by size, keeps each chunk about one thing without changing chunk size.
+- **Positive evidence only.**
+  - Something is removed only when its shape proves what it is: repeated at page edges, or a run of TOC entries.
+  - Short lines, dates and words like "References" are never enough on their own.
+  - Everything else is kept byte-for-byte, and a test checks every body line.
+- **Weak vs strong signals.** A wide gap before a number is how both a TOC and a results table look. The extra rules (no other number, valid and non-decreasing pages) are what keep tables safe.
+- **Cosine scores.** For this collection, higher means closer, with 1 the maximum. A score is a relative signal, so P2a-2 will compare scores within one search, never across searches.
+- **Metadata as data, not prompt.** The model sees only title and source (`wrap_document`). Section names and scores stay in metadata, which a PDF can neither set nor show.
+- **New ingests only.** Old chunks keep their old shape, and nothing is re-indexed. The eval re-ingests its PDF on every run, so it sees the new chunks.
+
+### 5. Files changed
+- `backend/chunking.py` (new): running-line and TOC removal, `is_heading`, `section_kind`, `split_pdf_pages`, `ChunkStats`.
+- `backend/paper_loader.py`: `load_pdf` and the arXiv loader call `_split_pdf`. Text, Markdown and webpages are unchanged.
+- `backend/vector_store.py`: `search` stamps `retrieval_score` and drops a stored `retrieval_origin`.
+- Tests, new:
+  - `tests/unit/test_chunking.py` (66; a synthetic 4-page report, plus a real PDF written with `fitz`);
+  - `tests/unit/test_vector_store_scores.py` (6; in-memory Qdrant, exact cosines).
+- Docs commit: `README.md` (Ingestion section), this file.
+- No `.env.example` change: no new settings. No dependency change: `pymupdf` was already used.
+
+### 6. Design decisions
+- **Headings need at least two words after the number.** Rejected: one-word numbered headings, because "2 Ours 0.87" and "4 end for" look the same. Cost: "2.1 Architecture" is not a heading, while "2.1 Model Architecture" and known names ("1 Introduction") are.
+- **Wide-spacing TOC lines need extra rules (number start, no other number, valid non-decreasing pages).** Rejected: any wide-gapped line ending in a number, which would delete results tables.
+- **Front matter of up to 400 characters is attached to the first section.** Rejected: deleting report metadata (a date can be the answer) or leaving it as a standalone fragment.
+- **`start_index` is now the offset in the section text.**
+  - Audit: its only reader is the `merge_docs` dedup key `(title, start_index, page_content)`. No citation, eval or frontend code reads it.
+  - The key holds the full text, so adding section identity would only keep byte-identical text twice; it was not needed.
+  - Pages are kept accurate with `page` and `page_end`.
+- **Scores are stamped but not yet used.** Rejected: a cutoff in this PR (that is P2a-2, kept separate to keep each PR reviewable).
+- **Kept:** the 1000/200 sizes and the per-page fallback, so a document without structure chunks exactly as before (tested).
+
+### 7. Failure modes and honest limits
+- **Missed headings.** Unnumbered Title Case headings that are not known names ("Openfoo Research Report", "Model Overview") are not detected, so their text stays in the surrounding section. One-word numbered headings are missed on purpose.
+- **Running-line rule.** A body line at a page edge that repeats on half the pages, even differing only in its numbers, is removed like a running header. Documents under 3 pages keep their headers.
+- **TOC rule.**
+  - A one-column numeric table whose integers rise within the page count (for example "Rank 1, 2, 3") would look like a TOC.
+  - TOCs without dot leaders or wide gaps (PyMuPDF sometimes outputs a single space) are not removed.
+- **All-caps lines.** An all-caps line of two or more words (a table header such as "MODEL ACCURACY") starts a new section. No text is lost, but the section label is wrong.
+- **Scope of the cleanup.** Scanned PDFs (no text), Markdown, plain text and web pages get no cleanup. Already-indexed chunks are unchanged.
+- **Tests.** They use synthetic papers. They prove the rules, not that retrieval quality improves; that is for `evaluate.py`, which you run.
+- **Pre-existing flaky test.** `test_postgres_thread_lock_fake.py::test_two_cleanup_paths_at_once_release_exactly_once` failed 2 of 15 runs on unchanged main and is not touched by this PR.
+
+### 8. Tests and mutation checks
+- Default suite: **1720 passed**, 54 deselected; no network, no Postgres. New: 66 chunking tests and 6 search tests.
+- The mutation runner is in the scratchpad. Each mutation is a temporary edit, followed by the two new test files, then a restore (checked byte-identical). The full suite was rerun afterwards: 1720 passed.
+
+| Mutation | Where | Result |
+|---|---|---|
+| header/footer removal off | `_remove_running_lines` | killed |
+| running lines on 2-page documents | `MIN_RUNNING_PAGES` | killed |
+| TOC removal off | `split_pdf_pages` | killed |
+| TOC block threshold 1 | `MIN_TOC_BLOCK` | killed |
+| wide-spacing rule drops a table (numeric check off) | `_toc_entry` | killed |
+| wide-spacing page-range check off | `_toc_entry` | killed |
+| wide-spacing non-decreasing check off | `_remove_toc` | killed |
+| bibliography classed as TOC | `_toc_entry` | killed |
+| numeric-row heading rule (number check off) | `is_heading` | killed |
+| two-word heading rule off | `is_heading` | killed |
+| heading not attached to content | `_sections` | killed |
+| empty-parent heading not carried | `_sections` | killed |
+| section metadata dropped | `split_pdf_pages` | killed |
+| page map off by one | `split_pdf_pages` | killed |
+| metadata block emitted standalone | `FRONT_MATTER_ATTACH_CHARS` | killed |
+| PDF metadata keeps reserved keys | `_base_metadata` | killed |
+| score not stamped | `vector_store.search` | killed |
+| stored `retrieval_origin` kept | `vector_store.search` | killed |
+| corpus filter dropped from scored search | `vector_store.search` | killed |
+
+19/19 killed; no survivors and no equivalent mutants.
+
+Old vs new on the synthetic papers (`toc` and `header` count chunks containing that noise):
+
+| Paper | Split | Chunks | toc | header | heading-only | sectioned |
+|---|---|---|---|---|---|---|
+| report, 4 pages | old | 4 | 1 | 4 | 0 | 0 |
+| report, 4 pages | new | 5 | 0 | 0 | 0 | 5 |
+| report ×3, 12 pages | old | 12 | 3 | 12 | 0 | 0 |
+| report ×3, 12 pages | new | 15 | 0 | 0 | 0 | 15 |
+| no headings, 2 pages | old | 5 | 0 | 2 | 0 | 0 |
+| no headings, 2 pages | new | 5 | 0 | 2 | 0 | 0 |
+
+### 9. How to verify by hand
+```bash
+cd ResearchGPT
+uv run --offline python -m pytest -q
+uv run --offline python -m pytest -q tests/unit/test_chunking.py tests/unit/test_vector_store_scores.py
+
+# Chunk a synthetic PDF. Temp paths only; PYTHON_DOTENV_DISABLED=1 keeps .env out, Qdrant points at a closed port.
+export PYTHON_DOTENV_DISABLED=1 QDRANT_URL=http://127.0.0.1:9 OPENAI_API_KEY=sk-demo-dummy
+mkdir -p /tmp/p2a1-demo
+uv run --offline python - <<'PY'
+import logging
+logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
+import fitz
+from backend.paper_loader import load_pdf
+
+pages = [
+    "Demo Report\nReport Date: January 31, 2026\n1 Introduction\nAgents run on local hardware.",
+    "2 Method\n2.1 Model Architecture\nA planner routes each request.",
+    "3 Limitations\nCredentials are stored in plaintext.",
+]
+pdf = fitz.open()
+for i, body in enumerate(pages):
+    pdf.new_page().insert_text((72, 72), f"Demo Report - Confidential\n{body}\nPage {i + 1} of 3", fontsize=10)
+pdf.save("/tmp/p2a1-demo/demo.pdf")
+for c in load_pdf("/tmp/p2a1-demo/demo.pdf"):
+    m = c.metadata
+    print(m["page"], m["page_end"], m.get("section"), m.get("section_kind"), repr(c.page_content[:40]))
+PY
+```
+Expected output:
+```
+backend.chunking: chunking: 3 chunks, 4 headings, 6 header/footer lines removed, 0 TOC lines removed
+0 0 1 Introduction introduction 'Demo Report\nReport Date: January 31, 202'
+1 1 2 Method › 2.1 Model Architecture method '2 Method\n2.1 Model Architecture\nA planne'
+2 2 3 Limitations limitations '3 Limitations\nCredentials are stored in '
+```
+The answer-quality eval is yours to run (it calls OpenAI and writes `eval_results.json`): `uv run python evaluate.py`.
+
+### 10. Interview talking points
+- I fixed retrieval input before tuning retrieval itself: structure-aware chunking, so a chunk is about one section, with the heading attached.
+- Every deletion needs positive structural evidence. The hard case was a TOC versus a results table, which look alike, so I added rules plus a byte-for-byte table test and a mutation for each rule.
+- I audited every reader of `start_index` before changing what it means; there was exactly one.
+- Scores were being thrown away by the vector store call. Now they are kept as metadata the model never sees, ready for a per-search cutoff next.
+- 19 mutations, all killed, with a test that every body line survives, not just that there are fewer chunks.
+
+### 11. New glossary terms
+Chunk, cosine similarity, doc_id, running header / footer, section-aware chunking, TOC block.
+
+### Roadmap (Phase 2 continues; nothing below is started)
+- **P2a-2** (needs your approval of its plan):
+  - a per-search cutoff (relative to the top score plus a loose floor) that never pads;
+  - selection taking chunks from each search in turn;
+  - near-dup removal within one document;
+  - a token budget on the rendered context;
+  - bounded supplementary searches for parts of the question without `possible_coverage`;
+  - section ranking for limitation questions.
+- **P2b**:
+  - a conversational route for statements and preferences (no retrieval);
+  - reference forms (1st, #2) with clarification;
+  - comparison targets; one bounded format repair;
+  - streaming of the repaired answer; /btw redaction and format;
+  - a trusted UTC clock;
+  - titles from PDF metadata or the first page, with collisions resolved by `doc_id`.
 
 ---
 
