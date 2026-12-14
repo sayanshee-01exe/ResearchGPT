@@ -845,8 +845,26 @@ frontend/ (React + Vite + TypeScript UI)
                   ├── backend/vector_store.py  — Qdrant Cloud vector store with cached embeddings
                   ├── backend/memory/          — Long-term memory: store, vectors, policy, skills, consolidate, retrieve
                   ├── backend/paper_loader.py  — Multi-source paper loader (PDF, TXT, MD, URL, ArXiv)
+                  ├── backend/chunking.py      — PDF cleanup and section-aware splitting (headers/footers, TOC)
                   └── backend/models.py        — Pydantic models for routing and structured LLM outputs
 ```
+
+### PDF Ingestion: Section-aware Chunking
+
+New PDF uploads and arXiv papers are cleaned and split per section before embedding
+(`backend/chunking.py`); text, Markdown and web pages are split as before.
+- Removed only on structural evidence:
+  - running headers and footers: a line at a page edge repeated on at least half of 3 or more pages;
+  - table-of-contents blocks: 3 or more entry lines, with dot leaders, or wide gaps whose page
+    numbers are valid and never decrease, so a numeric results table is never taken for a TOC.
+- Everything else is kept as is, including tables, equations, dates, bibliography and report metadata.
+- Headings are conservative: known section names, numbered titles of two or more words without
+  numbers, or all-caps titles. A chunk never spans two sections and starts with its heading.
+- Each chunk carries `page`, `page_end`, `section`, `section_kind` (limitations, results, …),
+  `doc_id` and `start_index` (offset in the section). The model sees only title and source.
+- Every search stamps `retrieval_score` (Qdrant cosine similarity); chunk selection is unchanged for now.
+- One INFO log line per ingest, with counts only.
+- Papers indexed earlier keep their old chunks; nothing is re-indexed.
 
 ### RAG Graph Decision Flow
 
