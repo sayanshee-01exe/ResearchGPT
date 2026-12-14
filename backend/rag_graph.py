@@ -29,8 +29,9 @@ from backend.guardrails.titles import clean_web_title
 from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE, wrap, wrap_documents
 from backend.memory.retrieve import preference_memory, recall
 from backend.models import ClaimVerificationResult, RelevancyDecision, RouterDecision
+from backend.retrieval_quality import POOL_FACTOR, filter_search, same_chunk
+from backend.vector_store import MAX_K, resolve_k
 from backend.vector_store import list_papers as vs_list_papers
-from backend.vector_store import resolve_k
 from backend.vector_store import search as vs_search
 
 load_dotenv()
@@ -65,6 +66,9 @@ class RAGState(MessagesState):
     # (backend/followup.py), or None. Set by router_node every turn.
     followup_ref: dict | None
     retrieved_docs: list[Document]
+    # Searches made this turn (paper and web): the next search's origin
+    # number. Reset by router_node only, so a rewrite's searches get new numbers.
+    retrieval_origins: int
     retrieval_attempts: int
     claim_verdict: str | None
     claim_source: str | None
@@ -172,6 +176,7 @@ def router_node(state: RAGState) -> dict:
         "original_query": query,
         "turn_start_id": getattr(last, "id", None),
         "followup_ref": ref,
+        "retrieval_origins": 0,
     }
     if resolved:
         # What the search, the relevancy check and a rewrite work from; the
@@ -345,20 +350,57 @@ class WebSearchInput(BaseModel):
 # ── Tools ─────────────────────────────────────────────────────────────────────
 
 def merge_docs(current: list, new: list) -> list:
-    """Append `new` to `current`, dropping chunks that are already there.
+    """Append `new` to `current`, joining chunks that are already there.
 
     The agent retrieves more than once per turn (and again after a query
     rewrite), so without this the same chunk is fed to the answer prompt
-    several times and the model repeats whole paragraphs back.
+    several times and the model repeats whole paragraphs back. Same chunk =
+    same text and offset in the same document (same_chunk); when the metadata
+    cannot tell two documents apart, both are kept. The kept copy gains the
+    other search's origin score; no score is overwritten, no input changed.
     """
-    merged, seen = [], set()
+    merged: list = []
     for doc in list(current or []) + list(new or []):
-        key = (doc.metadata.get("title"), doc.metadata.get("start_index"), doc.page_content)
-        if key in seen:
+        i = next((i for i, kept in enumerate(merged) if same_chunk(kept, doc)), None)
+        if i is None:
+            merged.append(doc)
             continue
-        seen.add(key)
-        merged.append(doc)
+        kept = merged[i]
+        scores = {**(doc.metadata.get("origin_scores") or {}), **(kept.metadata.get("origin_scores") or {})}
+        if scores != (kept.metadata.get("origin_scores") or {}):
+            merged[i] = Document(id=kept.id, page_content=kept.page_content,
+                                 metadata={**kept.metadata, "origin_scores": scores})
     return merged
+
+
+def _stamp_origin(docs: list[Document], origin: int, kind: str = "paper") -> list[Document]:
+    """Copies marked with the search that found them. origin_scores maps the
+    origin (a string, the same before and after a checkpoint) to its score."""
+    return [
+        Document(id=d.id, page_content=d.page_content, metadata={
+            **d.metadata, "retrieval_origin": origin, "retrieval_kind": kind,
+            **({"origin_scores": {str(origin): d.metadata["retrieval_score"]}} if kind == "paper" else {}),
+        })
+        for d in docs
+    ]
+
+
+def _paper_search(state: dict, query: str, requested: int | None = None) -> list[Document]:
+    """One paper search: a pool of POOL_FACTOR x k candidates (k as Deep mode
+    and the request resolve it), filtered down to at most k (filter_search)."""
+    k = resolve_k(deep=bool(state.get("deep", False)), requested=requested)
+    docs = vs_search(
+        query=query,
+        session_id=state["session_id"],
+        k=min(MAX_K, POOL_FACTOR * k),
+        titles=state.get("corpus") or [],
+    )
+    kept, stats = filter_search(
+        docs, k, question=f"{state.get('original_query') or ''} {query}",
+        kept=state.get("retrieved_docs") or [],
+    )
+    logger.debug("search filter: %s", stats)
+    return _stamp_origin(kept, state.get("retrieval_origins", 0))
 
 
 def _available_papers(session_id: str, corpus: list[str] | None) -> str:
@@ -387,7 +429,6 @@ def list_papers_node(state: RAGState) -> dict:
 def retrieve_from_vectorstore(
     query: str,
     k: int,
-    session_id: Annotated[str, InjectedState("session_id")],
     current_docs: Annotated[list, InjectedState("retrieved_docs")],
     state: Annotated[dict, InjectedState],
     tool_call_id: Annotated[str, InjectedToolCallId],
@@ -396,18 +437,15 @@ def retrieve_from_vectorstore(
     # The whole state, not InjectedState("deep") / ("corpus"): those raise
     # KeyError when a caller (evaluate.py) leaves the fields out. The
     # defaults are the API's.
-    docs = vs_search(
-        query=query,
-        session_id=session_id,
-        k=resolve_k(deep=bool(state.get("deep", False)), requested=k),
-        titles=state.get("corpus") or [],
-    )
+    docs = _paper_search(state, query, requested=k)
+    origins = {"retrieval_origins": state.get("retrieval_origins", 0) + 1}
     if not docs:
-        return [ToolMessage(content="No relevant documents found in the vector store.", tool_call_id=tool_call_id)]
+        return [ToolMessage(content="No relevant documents found in the vector store.", tool_call_id=tool_call_id),
+                Command(update=origins)]
     summary = f"Retrieved {len(docs)} chunk(s) from the vector store."
     return [
         ToolMessage(content=summary, tool_call_id=tool_call_id),
-        Command(update={"retrieved_docs": merge_docs(current_docs, docs)}),
+        Command(update={"retrieved_docs": merge_docs(current_docs, docs), **origins}),
     ]
 
 
@@ -428,18 +466,22 @@ def web_search(
     optimized_query: str,
     max_results: int,
     current_docs: Annotated[list, InjectedState("retrieved_docs")],
+    state: Annotated[dict, InjectedState],
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> list:
     """Search the web for current or supplementary information using Tavily."""
     client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
     results = client.search(optimized_query, max_results=max_results)
+    origin = state.get("retrieval_origins", 0)
     if not results.get("results"):
-        return [ToolMessage(content="No web results found.", tool_call_id=tool_call_id)]
-    web_docs = web_documents(results["results"])
+        return [ToolMessage(content="No web results found.", tool_call_id=tool_call_id),
+                Command(update={"retrieval_origins": origin + 1})]
+    # Web results have no similarity score; they are marked, never scored.
+    web_docs = _stamp_origin(web_documents(results["results"]), origin, kind="web")
     summary = f"Found {len(web_docs)} web result(s) for: {optimized_query}"
     return [
         ToolMessage(content=summary, tool_call_id=tool_call_id),
-        Command(update={"retrieved_docs": merge_docs(current_docs, web_docs)}),
+        Command(update={"retrieved_docs": merge_docs(current_docs, web_docs), "retrieval_origins": origin + 1}),
     ]
 
 
@@ -512,18 +554,14 @@ def _search_papers(state: RAGState, query: str) -> dict:
     attempt. A failed search is logged and counts as an attempt that found
     nothing, so the turn ends in the usual "nothing found" reply."""
     try:
-        docs = vs_search(
-            query=query,
-            session_id=state["session_id"],
-            k=resolve_k(deep=bool(state.get("deep"))),
-            titles=state.get("corpus"),
-        )
+        docs = _paper_search(state, query)
     except Exception:
         logger.exception("direct paper search failed")
         docs = []
     return {
         "retrieved_docs": merge_docs(state.get("retrieved_docs") or [], docs),
         "retrieval_attempts": state.get("retrieval_attempts", 0) + 1,
+        "retrieval_origins": state.get("retrieval_origins", 0) + 1,
     }
 
 

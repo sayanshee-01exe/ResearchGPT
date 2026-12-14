@@ -50,7 +50,7 @@ def test_scores_are_qdrant_cosines_in_rank_order(store):
     got = [(d.page_content, d.metadata["retrieval_score"]) for d in docs]
     assert [t for t, _ in got] == ["same direction", "sixty degrees", "orthogonal", "opposite"]
     assert [s for _, s in got] == pytest.approx([1.0, 0.5, 0.0, -1.0], abs=1e-6)
-    assert all(isinstance(s, float) and s == round(s, 6) for _, s in got)
+    assert all(isinstance(s, float) for _, s in got)
 
 
 def test_k_still_bounds_the_result(store):

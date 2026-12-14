@@ -13,6 +13,7 @@ import re
 import uuid
 
 import pytest
+from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from backend import context, memory, paper_loader, rag_graph
@@ -47,7 +48,9 @@ class Search:
         wanted = keywords(query)
         scored = [(len(wanted & keywords(c.page_content)), i) for i, c in enumerate(self.chunks)]
         # Like similarity search: always the k best, even with nothing shared.
-        return [self.chunks[i] for _, i in sorted(scored, key=lambda s: (-s[0], s[1]))][:k]
+        best = [self.chunks[i] for _, i in sorted(scored, key=lambda s: (-s[0], s[1]))][:k]
+        # One score for all: the keyword ranking above is the test's relevance.
+        return [Document(page_content=c.page_content, metadata={**c.metadata, "retrieval_score": 0.9}) for c in best]
 
 
 class RequiredAgent:

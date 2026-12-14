@@ -80,7 +80,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(rag_graph, "router_chain", type("R", (), {
         "invoke": staticmethod(lambda q: RouterDecision(route="retrieve"))})())
     monkeypatch.setattr(rag_graph, "vs_search", lambda **k: [
-        Document(page_content="chunk text", metadata={"title": "Paper A"})])
+        Document(page_content="chunk text", metadata={"title": "Paper A", "retrieval_score": 0.9})])
     monkeypatch.setattr(rag_graph, "recall", lambda *a, **k: ("", {}, ""))
     monkeypatch.setattr(memory, "MEMORY_ENABLED", True)
     logged = []
