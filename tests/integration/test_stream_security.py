@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage
 
+from backend import lifecycle
 from backend.deadlines import Work
 from backend.guardrails import ratelimit
 from backend.guardrails.output import redact
@@ -93,7 +94,7 @@ def shown(response):
 
 
 def nothing_held(env):
-    return (ratelimit.chat_slots.held(env.user_id), thread_locks.is_busy(env.sid), env.api.active_streams()) == (0, False, 0)
+    return (ratelimit.chat_slots.held(env.user_id), thread_locks.is_busy(env.sid), len(lifecycle.running.operations())) == (0, False, 0)
 
 
 # ── Events of a chat turn ────────────────────────────────────────────────────
@@ -207,10 +208,7 @@ def test_a_client_that_leaves_ends_the_redaction_and_nothing_held_is_sent(env, m
                                       {"id": env.user_id}, lease)
     else:
         monkeypatch.setattr(env.api, "handle_btw", raising(*pieces))
-        box = []
-        monkeypatch.setattr(env.api, "ClosingStreamingResponse", lambda events, **k: box.append(events))
-        env.api._btw_response(env.api.BtwRequest(message="q"), {"id": env.user_id})
-        [stream] = box
+        stream = env.api._btw_events(env.api.BtwRequest(message="q"), {"id": env.user_id}, Work(90))
     while "It is " not in next(stream):
         pass
     made[0].feed(OWN[:20])
@@ -316,7 +314,7 @@ def test_a_request_that_never_runs_takes_no_slot(env, monkeypatch, path):
     assert events(post(env, path, {"message": "hi"}))[-1]["type"] == "done"
 
 
-@pytest.mark.parametrize("step", ["_require_owned_session", "check_input", "execution", "_chat_events", "_Turn", "_TurnResponse"])
+@pytest.mark.parametrize("step", ["_require_owned_session", "check_input", "execution", "_chat_events", "_Turn", "_AnswerResponse"])
 def test_a_failure_before_the_response_exists_gives_everything_back(env, monkeypatch, step):
     def fail(*args, **kwargs):
         raise RuntimeError("no")
@@ -340,6 +338,6 @@ def test_a_blocked_message_gives_its_slot_back_and_logs_no_model_text(env, monke
 
 
 def test_btw_that_cannot_build_its_response_gives_its_slot_back(env, monkeypatch):
-    monkeypatch.setattr(env.api, "ClosingStreamingResponse", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no")))
+    monkeypatch.setattr(env.api, "_AnswerResponse", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no")))
     assert btw(env).status_code == 500
     assert nothing_held(env)

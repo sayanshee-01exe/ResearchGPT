@@ -3,6 +3,7 @@ compiled graph with a provider that misbehaves (tests/fake_provider.py), and a
 graph blocked in work nothing can interrupt."""
 
 import json
+import math
 import threading
 import time
 
@@ -12,7 +13,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from qdrant_client.http.exceptions import ResponseHandlingException
 
-from backend import api, context, deadlines, guardrails, rag_graph
+from backend import api, context, deadlines, guardrails, lifecycle, rag_graph
 from backend.guardrails import ratelimit
 from backend.memory import consolidate, retrieve
 from backend.recovery import INTERRUPTED_TEXT
@@ -50,7 +51,7 @@ def user_id(env):
 
 
 def nothing_held(env):
-    return (ratelimit.chat_slots.held(user_id(env)), thread_locks.is_busy(env.sid), api.active_streams()) == (0, False, 0)
+    return (ratelimit.chat_slots.held(user_id(env)), thread_locks.is_busy(env.sid), len(lifecycle.running.operations())) == (0, False, 0)
 
 
 def stand_in(monkeypatch, name, call):
@@ -122,8 +123,7 @@ def test_what_ends_a_turn_also_ends_its_provider_call(graph_env, provider, monke
     elif ending == "lock lost":
         lose_lock(env.sid)
     else:
-        for execution in thread_locks.impl.executions():
-            execution.cancel.set()
+        lifecycle.running.cancel_all()
     wait_for(lambda: nothing_held(env))
     assert time.monotonic() - started < 3
     thread.join(10)
@@ -248,9 +248,11 @@ def test_btw_gives_its_slot_back_after_its_work_has_stopped(gate_env, monkeypatc
 
     monkeypatch.setattr(api, "handle_btw", lambda q: (yield from handle(q)))
     slot = api.chat_rate_limit({"id": gate_env.user_id})
-    response = api._holding(lambda: api._btw_response(api.BtwRequest(message="q"), {"id": gate_env.user_id}),
-                            releases=(lambda: order.append("slot released"), slot.release))
-    assert api.active_streams() == 1
+    real_release = slot.release
+    slot.release = lambda: (order.append("slot released"), real_release())
+    answer = api._Answer(slot, 90)
+    response = answer.response(api._btw_events(api.BtwRequest(message="q"), {"id": gate_env.user_id}, answer.work))
+    assert len(lifecycle.running.operations()) == 1
     sent = []
 
     async def send(message):
@@ -274,7 +276,7 @@ def test_btw_gives_its_slot_back_after_its_work_has_stopped(gate_env, monkeypatc
     anyio.run(main)
     assert order[-1] == "slot released" and order.count("slot released") == 1
     assert order.count("provider closed") == len(kept)
-    assert (ratelimit.chat_slots.held(gate_env.user_id), api.active_streams()) == (0, 0)
+    assert (ratelimit.chat_slots.held(gate_env.user_id), len(lifecycle.running.operations())) == (0, 0)
 
 
 # ── What runs beside an answer ───────────────────────────────────────────────
@@ -305,4 +307,5 @@ def test_background_memory_does_not_inherit_the_answers_deadline(monkeypatch):
     monkeypatch.setattr(consolidate, "_run_if_due", lambda user_id: seen.append(deadlines._scope.get()))
     with deadlines.active(deadlines.Work(0)):
         consolidate.maybe_consolidate("u").join(5)
-    assert seen == [None]
+    [scope] = seen
+    assert scope.outer is None and scope.left() == math.inf

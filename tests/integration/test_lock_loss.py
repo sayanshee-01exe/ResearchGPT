@@ -13,8 +13,7 @@ import anyio
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import sessions_store
-from backend.deadlines import Work
+from backend import lifecycle, sessions_store
 from backend.guardrails import ratelimit
 from backend.thread_lock import InProcessThreadLock, thread_locks
 
@@ -178,7 +177,7 @@ def test_an_old_turn_cannot_log_memory_or_name_the_chat_under_a_new_holder(env):
     new_token = lock.acquire(env.sid)
     env.graph.state_gate.set()
     thread.join(10)
-    wait_for(lambda: env.api.active_streams() == 0)
+    wait_for(lambda: len(lifecycle.running.operations()) == 0)
     assert env.calls["log_turn"] == 0 and env.calls["named"] == 0
     assert lock.holds(env.sid, new_token)  # the old turn's clean-up left the new holder alone
     lock.release(env.sid, new_token)
@@ -197,8 +196,10 @@ def test_a_client_gone_before_the_body_starts_still_frees_lock_and_slot(env):
     }
 
     async def main():
-        async def receive():
-            return {"type": "http.request", "body": body, "more_body": False}
+        requests = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():  # as a server's: after the body, nothing until the client leaves
+            return requests.pop() if requests else await anyio.sleep_forever()
 
         async def send(message):
             if message["type"] == "http.response.start":
@@ -212,7 +213,7 @@ def test_a_client_gone_before_the_body_starts_still_frees_lock_and_slot(env):
     anyio.run(main)
     wait_for(lambda: not thread_locks.is_busy(env.sid) and slots(env) == 0)
     assert env.graph.streams == 0
-    assert env.api.active_streams() == 0
+    assert len(lifecycle.running.operations()) == 0
 
 
 def disconnecting_chat(env, disconnect: threading.Event):
@@ -304,6 +305,10 @@ def test_a_failing_last_active_update_does_not_stop_lock_and_slot_cleanup(env, m
 def test_cleanup_runs_exactly_once_when_several_paths_end_the_turn(env):
     from backend.api import _Turn
 
+    removed = []
+    real_remove = lifecycle.running.remove
+    lifecycle.running.remove = lambda operation: (removed.append(operation), real_remove(operation))
+
     class Locks(InProcessThreadLock):
         released = 0
 
@@ -317,18 +322,20 @@ def test_cleanup_runs_exactly_once_when_several_paths_end_the_turn(env):
         def release(self):
             Slot.released += 1
 
-    locks = Locks()
-    token = locks.acquire("s")
-    turn = _Turn(locks, "s", token, locks.execution("s", token), iter(["data: {}\n\n"]), Slot(), Work(180))
+    thread_locks.install(Locks())
+    turn = _Turn(Slot(), "s")
+    turn.take_lock()
+    turn.response(iter(["data: {}\n\n"]))
 
     async def main():
         async with anyio.create_task_group() as tg:
             for _ in range(3):
                 tg.start_soon(turn.finish)
+            turn.cancel()
 
     anyio.run(main)
     assert turn.finished.wait(5)
-    assert Locks.released == 1 and Slot.released == 1
+    assert (Locks.released, Slot.released, len(removed)) == (1, 1, 1) and lifecycle.running.operations() == []
 
 
 def test_chat_rechecks_the_chat_under_the_lock(env, monkeypatch):
@@ -414,7 +421,7 @@ def test_a_delete_that_loses_its_lock_midway_is_finished_by_maintenance(env, mon
 
 
 def test_a_draining_server_answers_503_to_chat_btw_and_delete(env):
-    env.api._draining.set()
+    lifecycle.running.drain()
     body = {"code": "service_unavailable", "message": "The server is restarting. Please try again in a moment."}
     for response in (
         chat(env),

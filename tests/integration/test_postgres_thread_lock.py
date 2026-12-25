@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, ToolMessage
 
-from backend import checkpointer, maintenance, memory, rag_graph, sessions_store
+from backend import checkpointer, lifecycle, maintenance, memory, rag_graph, sessions_store
 from backend.checkpointer import LEASE_KEY, DatabaseUnavailable, guard_writes, make_checkpointer
 from backend.models import RelevancyDecision, RouterDecision
 from backend.thread_lock import (
@@ -260,7 +260,6 @@ def app_env(pg_url, tmp_path, monkeypatch):
     monkeypatch.setattr(api, "graph", graph)
     monkeypatch.setattr(api, "checkpoints", store)
     monkeypatch.setattr(api, "generate_session_name", lambda message: "Postgres Test")
-    monkeypatch.setattr(api, "_active_streams", 0)
 
     client = TestClient(api.app)
     signup = client.post("/api/auth/signup", json={
@@ -279,7 +278,7 @@ def app_env(pg_url, tmp_path, monkeypatch):
     yield env
     if env.model.gate is not None:
         env.model.gate.set()
-    wait_for(lambda: api.active_streams() == 0)
+    wait_for(lambda: len(lifecycle.running.operations()) == 0)
     store.close()
     lock.reset()
 
@@ -434,7 +433,6 @@ def test_shutdown_keeps_a_running_turns_lock_until_it_stops(app_env, caplog):
     thread.join(20)
     assert events(box["result"])[-1]["code"] == "shutting_down"
     wait_for(lambda: held_in_pg_locks(app_env.url, sid) == 0)  # freed once the turn stopped
-    app_env.api._draining.clear()
 
 
 def test_shutdown_with_a_checked_out_pool_connection_is_bounded(app_env):
@@ -456,7 +454,6 @@ def test_shutdown_with_a_checked_out_pool_connection_is_bounded(app_env):
     assert app_env.lock._shut  # nothing was running: the lock connections were closed
     hold.set()
     borrower.join(10)
-    app_env.api._draining.clear()
 
 
 def test_a_client_disconnect_keeps_the_lock_until_the_execution_stops(app_env, monkeypatch):

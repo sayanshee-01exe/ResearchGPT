@@ -19,7 +19,7 @@ from starlette.requests import Request
 from starlette.routing import Mount
 from starlette.staticfiles import StaticFiles
 
-from backend import guardrails
+from backend import guardrails, lifecycle
 from backend.auth import make_token
 from backend.guardrails import admission, ratelimit, uploads
 from tests.integration.test_stream_security import FakeGraph, env, own_secret, post  # noqa: F401
@@ -124,7 +124,7 @@ def test_an_upload_that_is_not_allowed_is_not_read(app, monkeypatch, why, status
     elif why == "hourly limit":
         monkeypatch.setattr(guardrails, "RATE_INGEST_PER_HOUR", 0)
     elif why == "restarting":
-        app.api._draining.set()
+        lifecycle.running.drain()
     else:
         app.api.users.USERS_FILE.write_text("{broken", encoding="utf-8")
     connection = app.send(path, part(), END, **kwargs)

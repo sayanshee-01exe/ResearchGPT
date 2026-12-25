@@ -11,7 +11,8 @@ POLL_S. The blocked call itself ends, in its own thread.
 - active(work): this thread works for it. limit(seconds): a shorter deadline
   inside; it can never outlast the one around it.
 - Both live in a context variable. LangGraph copies the context into its worker
-  threads; a plain executor does not, so use submit().
+  threads; a plain executor does not, so use submit(). It also makes the answer
+  own the helper: its slot is kept until the helper has really returned.
 
 Not covered, because Python cannot interrupt them: DNS lookups, SQLite and file
 calls, CPU-bound work. Nor cancelled at once: opening a connection (per address
@@ -21,6 +22,7 @@ finish, and bill, the request.
 """
 
 import contextvars
+import functools
 import io
 import math
 import os
@@ -30,7 +32,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Executor, Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -86,9 +88,92 @@ class Work:
         self._cancelled = threading.Event()
         self._timed_out = False
         self._complete = False
+        self._unbroken = self._interrupted = False
+        self.reason: Any = None  # why it was interrupted; the first reason stays
+        self._helpers: set[Future] = set()
+        self._helpers_sealed = False
+        self._helper_ended = threading.Condition(self._lock)
 
     def cancel(self) -> None:
         self._cancelled.set()
+
+    def interrupt(self, reason: Any = None) -> bool:
+        """cancel(), unless the answer is complete: False then. One decision
+        with complete_answer() and unbroken(), so an answer is either complete
+        or interrupted, and a protected step runs whole or not at all (the
+        cancel then takes effect at its end). The reason is there before
+        anyone can see the cancel, and never replaces an earlier end."""
+        with self._lock:
+            if self._complete:
+                return False
+            if self.reason is None and not self._timed_out:
+                self.reason = reason
+            self._interrupted = True
+            if not self._unbroken:
+                self._cancelled.set()
+            return True
+
+    @contextmanager
+    def unbroken(self) -> Iterator[None]:
+        with self._lock:
+            if self.cancelled:
+                raise Stopped("cancelled")
+            self._unbroken = True
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._unbroken = False
+                if self._interrupted:
+                    self._cancelled.set()
+
+    # ── helper threads ──
+
+    def start_helper(self, executor: Executor, call: Callable[[], Any]) -> Future:
+        """Owned from before the executor hears of it until it has returned or
+        can never start; refused once the answer is cancelled or its clean-up
+        has begun. The future is our own: an executor that fails to start a
+        thread raises, and yet has queued the call and may still run it."""
+        helper: Future = Future()
+
+        def run() -> None:
+            if not helper.set_running_or_notify_cancel():
+                return  # dropped while it waited in the queue
+            try:
+                result = call()
+            except BaseException as e:
+                helper.set_exception(e)
+            else:
+                helper.set_result(result)
+
+        with self._lock:
+            if self._helpers_sealed or self.cancelled:
+                raise Stopped("cancelled")
+            self._helpers.add(helper)
+        helper.add_done_callback(self._forget_helper)
+        try:
+            executor.submit(run)
+        except BaseException:
+            helper.cancel()  # does nothing if it runs all the same: then it stays owned
+            raise
+        return helper
+
+    def _forget_helper(self, future: Future) -> None:
+        with self._lock:
+            self._helpers.discard(future)
+            self._helper_ended.notify_all()
+
+    def seal_helpers(self) -> None:
+        """No new ones, and none that has not started yet."""
+        with self._lock:
+            self._helpers_sealed = True
+            waiting = list(self._helpers)
+        for future in waiting:
+            future.cancel()
+
+    def wait_helpers(self, timeout: float) -> bool:
+        with self._lock:
+            return self._helper_ended.wait_for(lambda: not self._helpers, timeout)
 
     @property
     def cancelled(self) -> bool:
@@ -110,9 +195,9 @@ class Work:
 
     def complete_answer(self) -> bool:
         """The answer is written; only optional work is left, so the deadline
-        no longer applies. False: it had already been declared timed out."""
+        no longer applies. False: it had already timed out or been cancelled."""
         with self._lock:
-            self._complete = not self._timed_out
+            self._complete = not (self._timed_out or self.cancelled)
             return self._complete
 
     def check(self) -> None:
@@ -164,24 +249,30 @@ def limit(seconds: float):
     return _entered(_inner(seconds))
 
 
-def within(work: Work, events: Iterator[Any]) -> Iterator[Any]:
-    """`events` with every step run for `work`. Entered per step: each one may
-    run in another pooled thread, and none may keep the deadline afterwards."""
-    try:
-        while True:
-            with active(work):
-                try:
-                    event = next(events)
-                except StopIteration:
-                    return
-            yield event
-    finally:
-        events.close()
-
-
 def submit(executor: Executor, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future:
-    """executor.submit, with the caller's deadline and cancel flag."""
-    return executor.submit(contextvars.copy_context().run, fn, *args, **kwargs)
+    """executor.submit, with the caller's deadline and cancel flag, as a helper
+    its answer owns."""
+    call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
+    work = _current_work()
+    return executor.submit(call) if work is None else work.start_helper(executor, call)
+
+
+def _current_work() -> Work | None:
+    scope = _scope.get()
+    return scope.work if scope is not None else None
+
+
+def check() -> None:
+    """Between the phases of a job: Stopped if it was cancelled."""
+    work = _current_work()
+    if work is not None:
+        work.check()
+
+
+def unbroken():
+    """Work.unbroken() of the work this thread does, if it does any."""
+    work = _current_work()
+    return nullcontext() if work is None else work.unbroken()
 
 
 def allowed(until: float, error: Callable[[str], BaseException]) -> float:

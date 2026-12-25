@@ -62,7 +62,8 @@ DB_LOCK_RELEASE_WAIT_S = env_number("DB_LOCK_RELEASE_WAIT_S", "10", minimum=0, m
 IDLE_CHECK_S = 30.0
 STALE_BEATS = 4  # no good heartbeat for this many intervals: the lock counts as lost
 HEARTBEAT_RETRY_S = 1.0
-RELEASE_RETRY_S = 1.0
+RELEASE_RETRY_S = 1.0  # then doubling, up to:
+RELEASE_RETRY_MAX_S = 30.0
 
 BUSY_BODY = {"code": "thread_busy", "message": "This chat is still answering. Please wait a moment."}
 
@@ -85,7 +86,6 @@ class Execution:
         self.state = CREATED
         self.in_flight = 0
         self.done = threading.Event()
-        self.cancel = threading.Event()
 
     def __repr__(self) -> str:
         return f"Execution({self.session_id!r}, {self.state})"
@@ -944,36 +944,54 @@ thread_locks = ThreadLocks()
 
 
 def release_until_done(lock: Any, session_id: str, token: str) -> None:
-    """Release, retrying until the lock's clean-up is complete."""
+    """Release, retrying until the lock's clean-up is complete, however long
+    that takes: only the wait between two tries has a limit. Until then its
+    holder stays registered, the chat answers 409, never a second turn, and
+    with Postgres its connection keeps its permit (so there are never more
+    retry threads than permits). A release that never succeeds needs a restart:
+    the shutdown closes the connection itself, through the same clean-up, and
+    the process exit ends whatever is left (Postgres then frees the lock)."""
+    wait = RELEASE_RETRY_S
     while True:
         try:
             if lock.release(session_id, token):
                 return
         except Exception as e:
             logger.error("releasing the lock on %s failed: %s; retrying", session_id, describe_error(e))
-        time.sleep(RELEASE_RETRY_S)
+        time.sleep(wait)
+        wait = min(2 * wait, RELEASE_RETRY_MAX_S)
 
 
-def release_soon(lock: Any, session_id: str, token: str) -> None:
-    """Release now; if the clean-up is incomplete, finish it in a thread."""
+def release_soon(lock: Any, session_id: str, token: str, released: Callable[[], None] = lambda: None) -> None:
+    """Release now; if the clean-up is incomplete, finish it in a thread, the
+    only one that retries this lock. `released` is called once, when the lock
+    really is."""
+    def retry() -> None:
+        release_until_done(lock, session_id, token)
+        released()
+
     try:
         if lock.release(session_id, token):
-            return
+            return released()
     except Exception as e:
         logger.error("releasing the lock on %s failed: %s; retrying", session_id, describe_error(e))
-    threading.Thread(target=release_until_done, args=(lock, session_id, token),
-                     name="thread-lock-release", daemon=True).start()
+    threading.Thread(target=retry, name="thread-lock-release", daemon=True).start()
 
 
 @contextmanager
-def holding(lock: Any, session_id: str) -> Iterator[str]:
+def holding(lock: Any, session_id: str, released: Callable[[], None] = lambda: None) -> Iterator[str]:
     """Hold the thread for the block, which counts as its running execution;
     ThreadBusy when another request has it. If the execution cannot start
     (begin refused or raised), everything acquired is given back and LockLost
-    is raised: the block never runs."""
-    token = lock.acquire(session_id)
-    if token is None:
-        raise ThreadBusy(session_id)
+    is raised: the block never runs. `released` is called once, when the lock
+    is not held any more (or was never got), which may be after the block."""
+    try:
+        token = lock.acquire(session_id)
+        if token is None:
+            raise ThreadBusy(session_id)
+    except BaseException:
+        released()
+        raise
     execution = lock.execution(session_id, token)
 
     def give_back() -> None:
@@ -983,7 +1001,7 @@ def holding(lock: Any, session_id: str) -> Iterator[str]:
             if execution is not None:
                 lock.end(execution)
         finally:
-            release_soon(lock, session_id, token)
+            release_soon(lock, session_id, token, released)
 
     try:
         started = execution is not None and lock.begin(execution)
@@ -997,4 +1015,4 @@ def holding(lock: Any, session_id: str) -> Iterator[str]:
         yield token
     finally:
         lock.end(execution)
-        release_soon(lock, session_id, token)
+        release_soon(lock, session_id, token, released)

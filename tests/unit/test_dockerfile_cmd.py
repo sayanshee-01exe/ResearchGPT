@@ -1,5 +1,5 @@
 """The Dockerfile's CMD, run through a real `sh` with a stub uvicorn: the
-shutdown bound expands from the environment, and uvicorn replaces the shell
+port expands from the environment, and uvicorn replaces the shell
 (exec), so SIGTERM reaches it directly."""
 
 import json
@@ -30,17 +30,19 @@ def run(tmp_path, **env):
     return process.pid, json.loads(out)
 
 
-def test_the_shutdown_bound_and_port_come_from_the_environment(tmp_path):
-    _, seen = run(tmp_path, SHUTDOWN_GRACE_S="7", PORT="9123")
+def test_the_port_comes_from_the_environment(tmp_path):
+    _, seen = run(tmp_path, PORT="9123")
     argv = seen["argv"]
-    assert argv[argv.index("--timeout-graceful-shutdown") + 1] == "7"
     assert argv[argv.index("--port") + 1] == "9123"
 
 
-def test_the_defaults_apply_when_unset(tmp_path):
+def test_uvicorn_waits_until_the_app_has_told_its_answers_to_stop(tmp_path):
+    from backend import api
+
     _, seen = run(tmp_path)
     argv = seen["argv"]
-    assert argv[argv.index("--timeout-graceful-shutdown") + 1] == "10"
+    bound = int(argv[argv.index("--timeout-graceful-shutdown") + 1])
+    assert bound == 16 > api.SHUTDOWN_GRACE_S + api.SHUTDOWN_CANCEL_WAIT_S  # both at their pinned defaults
     assert argv[argv.index("--port") + 1] == "8000"
 
 

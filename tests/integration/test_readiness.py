@@ -8,6 +8,7 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import lifecycle
 from backend.checkpointer import Checkpoints, DatabaseUnavailable
 
 
@@ -69,7 +70,7 @@ def test_not_ready_when_the_file_is_unreadable_or_not_a_database(client, tmp_pat
 def test_not_ready_while_draining(client, tmp_path, monkeypatch):
     api, http = client
     monkeypatch.setattr(api, "checkpoints", sqlite_store(tmp_path / "cp.db"))
-    api._draining.set()
+    lifecycle.running.drain()
     response = http.get("/api/ready")
     assert response.status_code == 503 and response.headers["Retry-After"] == "5"
     assert response.json() == api.DRAINING_BODY

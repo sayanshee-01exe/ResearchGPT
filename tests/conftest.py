@@ -179,22 +179,25 @@ def _fresh_rate_limits():
     (DATABASE_URL is pinned empty), and a shutdown a test ran is undone."""
     import sys
 
+    from backend import lifecycle
     from backend.guardrails import ratelimit
     from backend.thread_lock import InProcessThreadLock, thread_locks
 
+    def not_shutting_down():
+        lifecycle.running = lifecycle.Registry()
+        api = sys.modules.get("backend.api")
+        if api is not None:
+            api._shutdown = None
+
     ratelimit.reset_all()
     thread_locks.install(InProcessThreadLock())
-    api = sys.modules.get("backend.api")
-    if api is not None:
-        api._draining.clear()
+    not_shutting_down()
     yield
     ratelimit.reset_all()
     lock = thread_locks.install(InProcessThreadLock())
     if lock is not None:
         lock.reset()
-    api = sys.modules.get("backend.api")
-    if api is not None:
-        api._draining.clear()
+    not_shutting_down()
 
 
 @pytest.fixture(autouse=True)

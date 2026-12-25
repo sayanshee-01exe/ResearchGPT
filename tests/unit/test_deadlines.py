@@ -14,8 +14,8 @@ import httpx
 import pytest
 import tiktoken
 
-from backend import deadlines
-from backend.deadlines import Stopped, Work, active, allowed, limit, submit, within
+from backend import api, deadlines
+from backend.deadlines import Stopped, Work, active, allowed, limit, submit
 from tests.fake_provider import FakeProvider, reply, stall
 
 
@@ -33,8 +33,6 @@ def left(until=float("inf")):
 # ── Budgets ──────────────────────────────────────────────────────────────────
 
 def test_defaults():
-    from backend import api
-
     assert (deadlines.CONNECT_TIMEOUT_S, deadlines.IDLE_TIMEOUT_S, deadlines.CALL_DEADLINE_S,
             deadlines.RETRIES, deadlines.RETRY_AFTER_MAX_S, deadlines.POLL_S) == (5, 45, 90, 1, 5, 0.25)
     assert (api.CHAT_TURN_DEADLINE_S, api.CHAT_BTW_DEADLINE_S, api.CHAT_TITLE_DEADLINE_S) == (180, 90, 5)
@@ -125,7 +123,7 @@ def test_a_deadline_reaches_worker_threads_only_through_submit():
 
 
 def test_every_step_of_a_stream_works_for_its_answer_and_leaves_nothing_behind():
-    work, seen = Work(30), []
+    seen = []
 
     def events():
         try:
@@ -135,14 +133,15 @@ def test_every_step_of_a_stream_works_for_its_answer_and_leaves_nothing_behind()
         finally:
             seen.append("closed")
 
-    stream = within(work, events())
-    for _ in range(2):  # each step in another thread, as Starlette runs them
-        thread = threading.Thread(target=contextvars.Context().run, args=(next, stream))
+    answer = api._Answer(type("Slot", (), {"release": lambda self: None})(), 30)
+    answer.response(events())
+    for _ in range(2):  # each step in another thread, as the response runs them
+        thread = threading.Thread(target=contextvars.Context().run, args=(answer._step,))
         thread.start()
         thread.join()
     assert deadlines._scope.get() is None
-    stream.close()
-    assert seen == [work, work, "closed"]
+    answer.give_up()
+    assert seen == [answer.work, answer.work, "closed"]
 
 
 # ── The tokenizer file ───────────────────────────────────────────────────────
