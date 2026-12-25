@@ -11,11 +11,12 @@ rewritten; a new PR adds a line at the top of the Changelog and its full entry b
 
 ## System map
 
-Current architecture, after PR S1c:
+Current architecture, after PR S1b-2b-1:
 
 1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events, and count as finished only after `done` (`frontend/src/answerStream.ts`). Only a 401 drops the login token; a 503, 500 or network failure keeps it and shows a retry screen.
 2. **Accounts and chat records**: `users.json` (JWT login) and `sessions.json`, both only through `backend/json_store.py`: every record checked, one lock per file across processes (at most 5 s wait), atomic saves with mode 0600. A damaged file is refused (503), never read as empty or overwritten. Login and signup are limited per client address before any password work (`backend/guardrails/auth_throttle.py`); a proxy's address header counts only from `RATE_TRUSTED_PROXIES`.
 3. **A chat turn**: request admission (`backend/guardrails/admission.py`: login token, request rate, size and time of the body, all before anything is parsed), valid body, rate limit and slot, chat lock, input guard, then the LangGraph graph (`backend/rag_graph.py`). Every answer, chat or `/btw`, is redacted as it streams and before it is stored; `graph_state` is an allow-list.
+   Every call to a model, web search, embeddings or Qdrant, and every whole answer, has an end time (`backend/deadlines.py`); lock and slot are given back only when the work has stopped.
 4. **Graph**: router, load_memory, then retrieve (agent + tools) / direct / verify claim / recall, then answer, then prune_history.
 5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. PDFs (and arXiv PDFs) are cleaned and split per section first (`backend/chunking.py`: running headers/footers and TOC blocks removed; `section`, `section_kind`, `page`/`page_end`, `doc_id` on every chunk). Every paper search asks for 3 × k candidates and keeps at most k: valid scores only, structural fragments out, a per-search cutoff (top − 0.15, floor 0.20), section ranking for limitation questions, contained duplicates of the same document out (`backend/retrieval_quality.py`); each search is numbered per turn and a chunk keeps every search's score (`origin_scores`). Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
 6. **Chat history**: LangGraph checkpoints in SQLite, or Postgres with `DATABASE_URL` (`backend/checkpointer.py`).
@@ -32,8 +33,10 @@ Current architecture, after PR S1c:
 | Term | Meaning |
 |---|---|
 | Abandoned execution | A turn that got its lock but never started; releasing it marks it done so it can never start later. |
+| Absolute deadline | One fixed end time for a whole piece of work, retries included; unlike a timeout it never starts again. |
 | Admission | Deciding what a request may cost before any work is done for it. |
 | Advisory lock | A lock in Postgres that means nothing to the data itself; apps agree to respect it. `pg_try_advisory_lock(key)` takes it without waiting. |
+| Ambiguous failure | The connection broke after a request was sent, so nobody knows whether it was carried out. |
 | Assertion slots | The parts of a fact that must each match the evidence: attribute, value, polarity, temporal, scope. |
 | Atomic save | Write a temp file, then rename it over the old one, so a reader sees the old file or the new one, never half. |
 | Backoff | Wait longer between each retry (0.5 s, 1 s, 2 s) so a struggling service gets room to recover. |
@@ -51,6 +54,7 @@ Current architecture, after PR S1c:
 | Consolidation | Background job that turns logged chat turns into long-term facts and session summaries. |
 | Contained duplicate | A chunk whose words appear, in order, inside another kept chunk of the same document (≥ 90 % of it); safe to drop because nothing is lost. |
 | Context window / token budget | The most tokens of history sent to a model call; older turns are dropped or summarised. |
+| Cooperative cancellation | The work looks at a flag now and then and stops by itself; nothing stops it from outside. |
 | Corrupt store | A data file that exists but can't be trusted (empty, cut short, not JSON, or a malformed record). Refused, not read as empty. |
 | Cosine similarity | How closely two vectors point the same way: 1 same, 0 unrelated, -1 opposite. Qdrant returns it as the search score here. |
 | Deadline (single) | One absolute end time computed once; every later step waits only for the time left, never a fresh timeout. |
@@ -74,6 +78,7 @@ Current architecture, after PR S1c:
 | Hermetic test | A test that touches no real network, database or keys; same result on every machine. |
 | Holdback | Text a stream filter keeps back because it may still become a secret. |
 | Idempotent | Running it twice has the same effect as once (safe to retry). |
+| Idle timeout | A limit on silence. Every byte starts it again, so it does not limit the whole. |
 | Inode | The file itself, behind its name. Renaming a new file over an old one keeps the name but changes the inode, and locks belong to the inode. |
 | Interrupted turn | A turn that died midway, leaving partial messages in the checkpoint. |
 | Interval union | Joining overlapping matches into one stretch before replacing anything. |
@@ -130,6 +135,7 @@ Current architecture, after PR S1c:
 
 | PR | Date | Title |
 |---|---|---|
+| S1b-2b-1 (branch) | 2026-12-25 | [S1b-2b-1: provider deadlines](#pr-s1b-2b-1-provider-deadlines) |
 | S1c (branch) | 2026-12-25 | [S1c: request admission and body-size limits](#pr-s1c-request-admission-and-body-size-limits) |
 | S1b-2a (branch) | 2026-12-25 | [S1b-2a: streaming redaction and honest endings](#pr-s1b-2a-streaming-redaction-and-honest-endings) |
 | S1b-1 (branch) | 2026-12-25 | [S1b-1: login limits and safe error text](#pr-s1b-1-login-limits-and-safe-error-text) |
@@ -146,6 +152,200 @@ Current architecture, after PR S1c:
 | #3 | 2026-12-11 | [Guardrails and answer format](#pr-3-guardrails-and-answer-format) |
 | #2 | 2026-12-11 | [Memory follow-ups](#pr-2-memory-follow-ups) |
 | #1 | 2026-12-11 | [Long-term memory (semantic, episodic, procedural)](#pr-1-long-term-memory-semantic-episodic-procedural) |
+
+---
+
+## PR S1b-2b-1: provider deadlines
+
+### 1. PR name, date, branch, commit
+- S1b-2b, part 1 of 3: a time limit on every call to a model, web search, embeddings and Qdrant, and on every whole answer. 2026-12-25, not merged yet.
+- Branch `feature/s1b2-provider-reliability`, from main `e0865fa` (contains S1a, S1b-1, S1b-2a and S1c). Commit `ebe4f43` (code, tests, `.env.example`); the docs commit adds this entry.
+
+### 2. The problem it solves
+1. A read timeout only limits silence. A server that sends one byte now and then kept a call open for ever: with a timeout of 0.5 s, calls were still running after 4 s (measured).
+2. The OpenAI client waited up to 600 s per attempt and tried three times. One turn makes up to 11 model calls, so the worst case was hours.
+3. When the client left or the lock was lost, the blocked call ran on.
+4. A user's slot expired after 120 s even while the answer still ran. A user limited to 2 answers could start a third and a fourth.
+5. A search that timed out could end in "I found nothing", as if the papers had been searched.
+
+### 3. How it works
+- **The clock sits under the clients, on the socket.** The libraries build their own HTTP clients as before; `bounded()` then replaces the piece that opens connections. Every wait on a socket is cut into parts of 0.25 s. After each part it asks: silent for too long? call over? answer over or cancelled?
+- **A short wait that ends empty loses nothing.** Received bytes stay in the socket or the TLS layer. When sending, a part that timed out sent nothing (or, under TLS, is completed by sending the same bytes again), so no byte is repeated or skipped.
+- **`Work`** is one answer: one absolute end time and one cancel flag. **`limit(seconds)`** sets a shorter time inside it, and can never extend what is around it. Both travel in a context variable; `submit()` carries it into thread pools, which do not copy it themselves.
+- **`Stopped`** says that the whole answer is over. It is not an `Exception`, so no "the search failed, carry on without it" can swallow it.
+- **When an answer ends** (done, late, client gone, lock lost, shutdown): the user's stream ends first, then its work is cancelled, and lock and slot are given back only when the last step has really stopped. Late work can write no more checkpoints.
+- **The title comes after the answer is complete.** From then on the turn's end time no longer counts. The title has 5 s of its own; if it fails, only the title is lost.
+
+| What | Limit | Tries |
+|---|---|---|
+| Open a connection | 5 s per address, then 5 s for the TLS handshake | |
+| Silence | 45 s | |
+| One model call, all streamed text included | 90 s | 2 |
+| History summary / message check | 6 s / 3 s | 1 |
+| Fact validation (background) | 60 s | 2 |
+| Web search | 20 s | 1 |
+| Paper search, embedding the question included | 20 s | embedding 2, Qdrant 1 |
+| Embeddings / one Qdrant call | 30 s / 30 s | 2 / 1 |
+| Memory recall: embedding / Qdrant | 2 s / 2 s | 1 |
+| Whole answer / `/btw` / title | 180 s / 90 s / 5 s | |
+
+### 4. Key concepts
+Absolute deadline, idle timeout, context variable, cooperative cancellation, ambiguous failure.
+
+### 5. Files changed
+| File | Change |
+|---|---|
+| `backend/deadlines.py` | New: `Work`, `limit`, the socket clock, the only retries, the client settings, the tokenizer download |
+| `backend/api.py` | Limits for the turn, `/btw` and the title; `timed_out` event; `/btw` gives its slot back however early the client leaves |
+| `backend/guardrails/ratelimit.py` | Slots without an expiry |
+| `backend/checkpointer.py`, `backend/thread_lock.py` | No checkpoint write for an answer that is over |
+| `backend/rag_graph.py`, `btw_handler.py`, `context.py`, `vector_store.py`, `guardrails/input_guard.py`, `memory/` | Their clients use the new settings; a late search is an error, not an empty result |
+| `.env.example`, `README.md` | The 7 settings; `RATE_CHAT_LEASE_S` is gone, and a warning at startup says so if it is still set |
+| `tests/` | 3 new test files, a misbehaving provider and proxy on loopback sockets; 9 old test files follow the changes; `conftest.py` refuses to look up outside names |
+
+### 6. Design decisions
+- **Change the connection, not the clients.** Passing our own transport to httpx would have switched off `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` without a word. Now routing, certificate checks and redirects stay what the library decided.
+- **Fail loudly on an unknown library version.** There is no public way to do this, so private parts of httpx 0.28.1, httpcore 1.0.9 and qdrant-client 1.17.1 are used, and one function of tiktoken 0.12.0 is replaced. `requirements.txt` pins the same four versions; check them again before every upgrade. If one is missing, the app does not start; if a connection has no clock, the call fails.
+- **One place retries.** The SDKs' own retries are off. At most one retry, within the same end time, only before any of the answer has arrived. Qdrant calls are not repeated by the transport: a write may already have been applied. The memory job repeats its own Qdrant calls once, which is safe because the ids are the same.
+- **A silent provider is not asked again**, and neither is one that asks for more than 5 s of patience.
+- **A slot belongs to its owner until released.** A longer expiry would only move the problem. That made the known `/btw` leak permanent, so its fix moved here from part 2.
+- **A tunnel through an HTTPS proxy has its own small socket class.** httpcore waits there once per piece received, so a trickle had no end. A second small wrapper closes a connection whose request failed; httpcore kept a proxy tunnel with a failed handshake in its pool for good.
+- **The one other retry** is the memory job's, for its Qdrant calls: 2 attempts there times 1 in the transport. Its model and embedding calls use the transport's retry only. Turns that still fail are tried again later and given up after about a day, as before.
+- **The tokenizer download runs in the thread that needs it, one at a time.** No background thread can pile up. After a failure everyone fails at once for 10 s instead of queueing.
+
+### 7. Failure modes and honest limits
+Five different moments, which are easy to mix up:
+
+| Moment | What holds |
+|---|---|
+| The user's answer ends | At the limit plus about 0.1 s, even while a step is still blocked (chat). `/btw` ends when its step does |
+| The network call stops | Within one 0.25 s poll while sending, receiving or waiting for a connection. Opening a connection: up to 5 s per address and 5 s for TLS, never past the limit |
+| The worker returns | After the current step; see the exceptions below |
+| The provider stops | Not known. It may finish and bill the request. A repeated model or embedding call may be billed twice |
+| Everything is given back | When the last step has stopped, not before |
+
+- **Cannot be interrupted:** DNS lookups, SQLite, file access, CPU work (parsing, tokenizing), a Postgres call in progress. Such a step keeps its lock and slot, a warning is logged every 10 s, and only a restart helps if it never ends. The next question then repairs the chat.
+- **A first answer can take longer than 180 s:** the limit does not cover the title (up to 5 s more), storing the answer, or a clean-up that has to wait for a blocked step. A DNS lookup that hangs for the title delays the end further.
+- **`/btw` after the client has left** runs on until its next piece of text or its 90 s, and keeps its slot until then. Shutdown cannot cancel it either (part 2).
+- **The tokenizer file** is still downloaded when it is not in the cache folder. The download has a limit of 10 s; parsing the file has none. Shipping the file in the image is for OPS-1.
+- **Not covered:** loading papers, web pages and arXiv (part 3 and S2), the async clients that LangChain also builds and this app never uses.
+- **Docker's exact combination is not tested** (FastAPI 0.120.4 with Starlette 0.49.3). Check it before deploying.
+- **SOCKS proxies** need a package that is not installed, as before.
+- **The numbers are estimates**, not tuned on real traffic. All state is per process.
+
+**Behaviour that changed on purpose:** an answer that takes too long ends with `timed_out`; a search that timed out ends the turn with an error; model calls are tried 2 times instead of 3, memory's Qdrant calls 2 instead of 4; "too many answers at once" says to retry in 5 s.
+
+### 8. Tests and mutation checks
+- **Default suite: 2421 passed**, 54 deselected (S1c: 2241), in 8 processes at once. The 54 are the opt-in tests (`postgres`, `live`). One test is flaky, see the next point.
+- **Flaky lock test, not solved:** `test_two_cleanup_paths_at_once_release_exactly_once` failed in 2 of 4 full runs on the final code, one of them after the commit. Repeated 3,000 times on each version it failed in about 17% of the runs on main and 18% on this branch. So the failure is older than this PR; the numbers do not prove that the PR has no effect on how often it happens. Whether the test expects too much or the lock releases something wrongly is open. Part 2 must find out if the lock, its connection and its permit are really given back exactly once.
+- **Older versions:** the whole suite also passes on FastAPI 0.128.0 with Starlette 0.50.0.
+- **Browser: 132 tests, 127 passed, 5 failed**, the same 5 in `delete-thread` that need Qdrant. With its in-memory mode all 11 tests of that file pass.
+- **Real sockets, HTTP and HTTPS:** a provider that is silent, sends comments, tokens or headers for ever, stops reading, never finishes the TLS handshake, breaks off, or answers slowly; and tunnels through an HTTP and an HTTPS proxy. The certificate is made during the test with the `openssl` command; without it those tests are skipped.
+- **The real compiled graph** is stopped in every node that calls a model, and then answers the next question.
+- **Cost of the polling** (loopback, medians): about 6 µs more per request, 1.4 ms more CPU for a stream of 3,000 tokens, 5 ms more for a 5 MB request, 2 ms of CPU per second of waiting.
+- **A cancel was noticed** after 11 to 220 ms in 24 tries. These are measurements, not promises.
+- **Mutations: 72 of 72 killed** in throwaway copies. In the first run ten were not: in five the test hung or cancelled too early, in the other five the test was too weak or the mutation was imprecise. The provider now gives up after 6 s, the tests cancel only once the call has reached the server, and all were run again on the final code.
+- **Tests and review found bugs in the first versions:** Tavily raises a `TimeoutError` of its own, which was not recognised as one; closing one search session would have closed the connections of all others; and the two tunnel problems of section 6 (a trickle ran 6.6 s against a limit of 0.8 s).
+- **The earlier mutation runs were not fully isolated.** With the tokenizer check removed, a test looked up tiktoken's download server through the real system resolver. The block on connections does not stop a name lookup, so it cannot be ruled out that a DNS query left the machine. It was about a public host name; no key or password was involved. Now the test setup itself refuses outside name lookups as well as connections, so removing a safeguard from the app no longer opens that way. A full run of the suite after that, with every lookup recorded, had none to the outside.
+
+| Mutation | Result |
+|---|---|
+| reads ignore the deadline | killed: `test_a_limit_ends_a_call_whatever_the_provider_sends` (1 of 1) |
+| reads wait without polling | killed: `test_cancelling_the_answer_ends_a_call_whatever_the_provider_sends` (1 of 1) |
+| a poll timeout ends the read | killed: `test_an_answer_slower_than_the_poll_arrives_whole` (2 of 2) |
+| silence limit dropped | killed: `test_silence_ends_a_call_before_its_deadline` (1 of 1) |
+| writes wait without polling | killed: `test_a_provider_that_stops_reading_the_request` (2 of 2) |
+| writes ignore the deadline | killed: `test_a_provider_that_stops_reading_the_request` (2 of 2) |
+| an interrupted send is skipped | killed: `test_a_slowly_read_request_arrives_unchanged` (2 of 2) |
+| a partial send counts as whole | killed: `test_a_slowly_read_request_arrives_unchanged` (1 of 2) |
+| TLS handshake without the connect limit | killed: `test_a_tls_handshake_that_never_finishes_ends_by_the_connect_timeout` (1 of 1) |
+| each address gets the full time | killed: `test_every_address_of_a_host_shares_the_deadline` (1 of 1) |
+| connections start for finished answers | killed: `test_nothing_new_is_sent_for_an_answer_that_is_over` (5 of 8) |
+| pool wait ignores the deadline | killed: `test_waiting_for_a_free_connection_is_part_of_the_deadline` (1 of 1) |
+| pool wait not polled | killed: `test_waiting_for_a_free_connection_is_part_of_the_deadline` (1 of 1) |
+| an inner limit extends the outer one | killed: `test_an_inner_limit_shortens_and_never_extends` (1 of 1) |
+| an inner limit forgets its answer | killed: `test_leaving_during_the_title_ends_its_call` (1 of 9) |
+| cancelling is ignored | killed: `test_cancelling_the_answer_ends_a_call_whatever_the_provider_sends` (4 of 4) |
+| Stopped is an ordinary error | killed: `test_the_end_of_an_answer_is_no_failed_search` (1 of 1) |
+| deadline left in the thread | killed: `test_a_deadline_reaches_worker_threads_only_through_submit` (1 of 1) |
+| executor without the context | killed: `test_a_deadline_reaches_worker_threads_only_through_submit` (1 of 1) |
+| history summary outside the answer | killed: `test_the_history_summary_and_memory_recall_work_for_the_answer` (1 of 1) |
+| memory recall outside the answer | killed: `test_the_history_summary_and_memory_recall_work_for_the_answer` (1 of 1) |
+| background memory inherits the deadline | killed: `test_background_memory_does_not_inherit_the_answers_deadline` (1 of 1) |
+| SDK retries on | killed: `test_there_are_never_more_than_two_attempts` (3 of 3) |
+| three attempts | killed: `test_there_are_never_more_than_two_attempts` (3 of 3) |
+| each attempt gets a new deadline | killed: `test_both_attempts_share_one_deadline` (1 of 1) |
+| long Retry-After obeyed | killed: `test_retry_after_formats` (1 of 2) |
+| waits past the deadline | killed: `test_no_wait_that_would_outlast_the_deadline` (1 of 1) |
+| retry sleep not cancellable | killed: `test_cancelling_ends_the_wait_before_a_retry` (1 of 1) |
+| client errors retried | killed: `test_not_repeated` (2 of 2) |
+| a silent provider is asked again | killed: `test_silence_ends_a_call_before_its_deadline` (1 of 1) |
+| Qdrant writes retried | killed: `test_a_qdrant_write_is_never_repeated_by_the_transport` (2 of 2) |
+| stream retried after output | killed: `test_a_stream_that_breaks_after_its_first_token_is_not_repeated` (1 of 1) |
+| proxy variables ignored | killed: `test_a_configured_proxy_is_used_and_has_deadlines` (2 of 2) |
+| proxied calls unbounded | killed: `test_https_through_a_proxy_is_a_tunnel_with_deadlines` (1 of 2) |
+| web search ignores the proxy | killed: `test_a_configured_proxy_is_used_and_has_deadlines` (3 of 3) |
+| OPENAI_PROXY ignored | killed: `test_the_libraries_own_proxy_settings_still_work` (1 of 2) |
+| web search without certificate checks | killed: `test_certificates_and_host_names_are_checked` (1 of 1) |
+| verify=False accepted | killed: `test_turning_certificate_checks_off_is_refused` (1 of 1) |
+| unknown version not noticed | killed: `test_an_unknown_library_version_stops_startup` (1 of 1) |
+| bypassed clock not noticed | killed: `test_a_call_that_would_bypass_the_clock_fails` (1 of 1) |
+| closing a session closes shared connections | killed: `test_closing_one_search_session_leaves_the_others_working` (1 of 1) |
+| a client left unbounded | killed: `test_every_client_of_the_app_is_bounded` (1 of 1) |
+| tokenizer loads in parallel | killed: `test_the_tokenizer_is_loaded_once_however_many_need_it` (1 of 1) |
+| failed tokenizer load repeated by everyone | killed: `test_a_failing_tokenizer_load_is_not_repeated_at_once_and_starts_no_th` (1 of 1) |
+| waiting for the tokenizer unbounded | killed: `test_waiting_for_someone_elses_load_ends_with_the_own_answer` (1 of 1) |
+| tokenizer download as tiktoken ships it | killed: `test_the_download_itself_has_a_deadline_and_the_file_is_checked` (1 of 1) |
+| embedding skips the tokenizer gate | killed: `test_embedding_loads_the_tokenizer_first` (1 of 1) |
+| bad settings accepted | killed: `test_a_bad_setting_stops_startup` (4 of 20) |
+| a slot expires after 120 s | killed: `test_a_slot_outlives_the_old_120_second_lease` (1 of 1) |
+| slot given back at the user's deadline | killed: `test_the_user_is_told_in_time_and_blocked_work_keeps_its_slot` (1 of 1) |
+| releasing frees another slot | killed: `test_concurrency_limit_and_release` (1 of 1) |
+| a full table drops an owner's slot | killed: `test_slot_keys_are_bounded_and_removed` (1 of 1) |
+| user waits for blocked work | killed: `test_the_user_is_told_in_time_and_blocked_work_keeps_its_slot` (1 of 1) |
+| ended turns keep calling | killed: `test_what_ends_a_turn_also_ends_its_provider_call` (3 of 3) |
+| writes after the deadline | killed: `test_an_answer_that_is_over_writes_nothing_more` (1 of 1) |
+| timeout loses its message | killed: `test_the_turns_deadline_stops_the_real_graph_in_every_node` (8 of 8) |
+| title inside the turn's deadline | killed: `test_a_title_that_times_out_costs_only_the_title` (1 of 1) |
+| title without its own limit | killed: `test_a_title_that_times_out_costs_only_the_title` (1 of 1) |
+| cancelled turns ask for a title | killed: `test_a_cancelled_turn_asks_for_no_title` (1 of 1) |
+| late search looks empty | killed: `test_a_search_that_timed_out_is_not_an_empty_result` (1 of 1) |
+| Tavily's own timeout not recognised | killed: `test_a_limit_ends_a_call_whatever_the_provider_sends` (4 of 4) |
+| /btw without a deadline | killed: `test_btw_has_its_own_deadline` (1 of 1) |
+| /btw slot lost when the client leaves early | killed: `test_btw_gives_its_slot_back_after_its_work_has_stopped` (2 of 2) |
+| /btw slot freed before its work stops | killed: `test_btw_gives_its_slot_back_after_its_work_has_stopped` (1 of 2) |
+| tunnel waits start again with every piece | killed: `test_a_trickle_through_a_tunnel_ends_with_the_deadline` (1 of 2) |
+| a failed tunnel keeps its place | killed: `test_a_failed_tunnel_gives_its_place_in_the_pool_back` (2 of 2) |
+| certificate inside a tunnel not checked | killed: `test_certificates_are_checked_inside_a_tunnel` (1 of 2) |
+| tunnel drops what it could not send | killed: `test_a_tunnel_delivers_everything_whole_when_records_are_split_across_` (1 of 2) |
+| tunnel sends without a deadline | killed: `test_a_proxy_that_stops_reading_ends_with_the_deadline` (1 of 4) |
+| odd source breaks the timeout check | killed: `test_an_error_with_an_odd_source_is_no_timeout` (1 of 1) |
+| tests may look names up | killed: `test_an_outside_name_is_not_even_looked_up` (1 of 1) |
+| removed setting ignored silently | killed: `test_the_removed_lease_setting_is_reported_without_its_value` (1 of 1) |
+
+### 9. How to verify by hand
+Loopback sockets and synthetic data only; none of this reads `.env`, a real data file or a live service.
+```bash
+cd ResearchGPT
+export PYTHON_DOTENV_DISABLED=1 DEEPEVAL_TELEMETRY_OPT_OUT=YES
+uv run --offline python -m pytest -q tests/unit/test_deadlines.py tests/unit/test_provider_transport.py tests/integration/test_chat_deadlines.py
+```
+
+### 10. Interview talking points
+- A read timeout is not a deadline: it starts again with every byte.
+- Pass on the end time, not a duration. Then nested limits can only get shorter and retries share one budget.
+- Ending the user's wait and ending the work are two different things. Give resources back after the second.
+- After a connection breaks you cannot know whether a write was applied. Do not repeat it blindly.
+- "I found nothing" and "I could not look" must never sound the same.
+
+### 11. New glossary terms
+Absolute deadline, ambiguous failure, cooperative cancellation, idle timeout.
+
+### Roadmap (nothing below is started)
+- **S1b-2b, part 2:** `/btw` when the client leaves and at shutdown, the order of the shutdown across chat, `/btw` and loading, the flaky lock test, Postgres behaviour with a real test database.
+- **S1b-2b, part 3:** time limits for loading papers, and what to do when a Qdrant write arrives after its rollback.
+- **S2**: SSRF protection. **OPS-1**: exact Docker versions, the tokenizer file in the image, proxy limits.
+- **Not ready for public traffic** until these are closed.
 
 ---
 

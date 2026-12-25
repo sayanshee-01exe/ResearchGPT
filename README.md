@@ -185,7 +185,8 @@ and the behaviour below is verified with real Postgres tests (`-m postgres`, see
   only when the graph has returned, every admitted checkpoint write has finished, and the
   memory log and chat naming (both part of the turn) are done. This holds even if the client
   went away before the answer started. A turn whose step hangs keeps its lock (a WARNING every
-  `DB_LOCK_RELEASE_WAIT_S`) until it returns, or until the process exits.
+  `DB_LOCK_RELEASE_WAIT_S`) until it returns, or until the process exits. If the warning goes on
+  and on, restart the app: that frees lock and slot, and the next question repairs the chat.
 - **Detecting a lost lock (best effort).** A heartbeat thread per held lock checks `pg_locks` on
   that lock's own connection every `DB_LOCK_HEARTBEAT_S`, with a statement timeout and TCP
   keepalives. A broken connection counts as lost at once; another error is retried once. A
@@ -332,7 +333,6 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `UPLOAD_MAX_CHUNKS_PER_SESSION` | `5000` | Indexed chunks per thread, across files, URLs and arXiv papers (413 once exceeded) |
 | `RATE_CHAT_PER_MIN` | `20` | Chat and `/btw` messages per user per minute (sliding window, 429 after) |
 | `RATE_CHAT_CONCURRENT` | `2` | Answers one user can stream at once (429 after) |
-| `RATE_CHAT_LEASE_S` | `120` | A stream's slot is freed after this many seconds even if its connection never closes |
 | `RATE_INGEST_PER_HOUR` | `10` | File uploads, URL loads and arXiv loads per user per hour, combined (429 after) |
 | `RATE_LOGIN_FAILURES` | `10` | Wrong passwords per account and client address in 15 minutes (429 after) |
 | `RATE_LOGIN_IP_FAILURES` | `50` | Wrong passwords per client address in 15 minutes, over all accounts. Four times this many logins of any outcome are admitted |
