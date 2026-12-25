@@ -90,7 +90,8 @@ http://<your-ec2-public-ip>:8000
 > real users: put a TLS reverse proxy in front, close port 8000 to everyone but the proxy, and set the
 > client-address settings (README, *Client address*). Login limits count per connecting address; if
 > Docker shows the app its own gateway address instead of each client's, everyone shares one limit.
-> Check which one your host does.
+> Check which one your host does. The proxy must also limit slow headers, connections and body size
+> (README, *Request limits*), and the container needs about 1.5 GB of free temporary disk for uploads.
 
 ---
 
