@@ -204,6 +204,11 @@ and the behaviour below is verified with real Postgres tests (`-m postgres`, see
   locks (shutdown) refuses while any turn runs, a checkpoint write is in flight or a lock is still
   being acquired, and in that case keeps every connection open. If a lock is lost before its work
   starts, the request gives everything back and answers 503; the work never runs.
+- **A release that fails** (a connection that will not close) is retried by one thread, after 1 s and
+  then ever more slowly, at most every 30 s, **without an end**. Until it succeeds the lock counts as
+  held: the chat answers 409, one of the `DB_LOCK_CONNECTIONS_MAX` places stays taken, and an ERROR is
+  logged at each try. If it never succeeds, restart the service: the shutdown closes the connection
+  itself, or leaves it to the process exit, and Postgres then frees the lock.
 - **Idle turns are never taken over.** `THREAD_LOCK_TTL_S` only logs a WARNING (once per TTL)
   for a held lock with no activity; the lock is kept while its turn may still run.
 - **Capacity.** At most `DB_LOCK_CONNECTIONS_MAX` locks per process. Beyond that, a chat gets
@@ -227,34 +232,48 @@ are still not supported.
 
 #### Shutdown
 
-On SIGTERM, uvicorn first stops accepting connections and waits up to
-`--timeout-graceful-shutdown` (the Dockerfile sets it to `SHUTDOWN_GRACE_S`, and `exec`s uvicorn
-so it receives the signal). Then the app ([backend/api.py](backend/api.py), `shutdown`), in order:
-1. Drains: chat, `/btw`, delete and document loads answer 503 "The server is restarting. Please
-   try again in a moment.", `/api/ready` answers 503, and no new chat lock is taken (one that
-   completes after this is released at once).
-2. Waits until `SHUTDOWN_GRACE_S` has passed for running answers and lock acquisitions.
-3. Asks the rest to stop (they send `shutting_down` "The server is restarting. Please ask again
-   in a moment.") and waits until a further `SHUTDOWN_CANCEL_WAIT_S` has passed.
-4. Refuses new checkpoint writes, waits for admitted ones, then closes the checkpoint store.
-5. Closes the lock connections, but only if every turn has stopped and no checkpoint write
-   may still be running. Otherwise it **keeps them open**, logs an ERROR ("its chat locks stay
-   held until the process exits"), and the process exit closes them. No backend is ever
+The first SIGTERM or SIGINT starts the app's shutdown at once, on the event loop, and is then
+handled by uvicorn as always (it stops accepting connections and waits for the open requests). The
+Dockerfile `exec`s uvicorn so that it receives the signal. In order
+([backend/api.py](backend/api.py), `shutdown`):
+1. **Drains.** Chat, `/btw`, delete, document loads and new memory jobs are refused (503 "The
+   server is restarting. Please try again in a moment."), `/api/ready` answers 503, and no new chat
+   lock is taken. Each of these is registered in one step with this check
+   ([backend/lifecycle.py](backend/lifecycle.py)), so none can slip through.
+2. **Waits** until `SHUTDOWN_GRACE_S` has passed for whatever still runs.
+3. **Asks the rest to stop** and waits until a further `SHUTDOWN_CANCEL_WAIT_S` has passed. Chat
+   and `/btw` clients are still connected and get `shutting_down` "The server is restarting. Please
+   ask again in a moment."; an answer that is already complete still ends with `done`. A load
+   finishes the document it is writing and starts no other; a memory job stops before its write
+   phase or finishes it, and its turns stay pending; a delete is only waited for.
+4. When uvicorn has closed its requests: refuses new checkpoint writes, then closes the checkpoint
+   store and the lock connections, but **only if no turn, delete, load or checkpoint write may
+   still be using them**. Otherwise both stay open, an ERROR names what still runs ("its chat locks
+   stay held until the process exits"), and the process exit closes them. No backend is ever
    terminated.
-6. Stops the heartbeat and monitor threads and joins the turns' finishers.
 
-**One deadline.** Steps 4–6 share a single deadline, computed once when shutdown starts: start +
-`SHUTDOWN_GRACE_S` + `SHUTDOWN_CANCEL_WAIT_S` + 5 s. Each wait (admitted writes, the saver lock,
-the pool, every lock's clean-up, the threads, the finishers) gets only the time left, never a
-fresh timeout, however many locks are held or stuck. A lock whose clean-up is still blocked at
-the deadline is left to the process exit, with an ERROR. So the app's part of a shutdown takes
-at most `SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S + 5` s.
+**Four different ends.** With the defaults, counted from the signal:
 
-Set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` (Railway's default is 0: an immediate kill) to at
-least `2×SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S + 15`, which is **40** with the defaults. That
-covers uvicorn's wait, steps 1–6 (at most `SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S + 5`), and
-10 s of slack. Past the platform's limit, the kill closes every connection, and Postgres frees
-the locks with them.
+| What ends | When |
+|---|---|
+| Clients are told | after `SHUTDOWN_GRACE_S` (10 s) |
+| Uvicorn's own wait (`--timeout-graceful-shutdown`, 16 in the Dockerfile) | 16 s; it then cancels the requests that are left |
+| The app's shutdown | at most `SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S + 5` (20 s): one deadline, fixed at the first signal. Further signals or calls do not move it, and every step only gets the time left |
+| The process | normally right after; **no limit is guaranteed**. A thread blocked in something Python cannot interrupt (DNS, SQLite, a file, CPU work) can keep it alive until that returns or the platform kills it |
+
+**Changing the settings.** Uvicorn's 16 is `SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S + 1` with
+their defaults and is written into the Dockerfile. If you change either setting, change that number
+and the platform's limit too; if uvicorn's wait is the shorter one, clients are cut off without a
+message. These numbers are initial engineering defaults, not tuned on real traffic.
+
+**Without the signal hook** (uvicorn not in the main thread, or another server that sets no Python
+signal handler) everything above still happens, but only once the server has closed its requests:
+answers are then cut off by the server's own limit instead of being told.
+
+Set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` (Railway's default is 0: an immediate kill) to at least
+**40** with the defaults: 16 s and then 20 s in the case without the hook, plus slack. That Railway
+really allows this time has not been verified. Past the platform's limit, the kill closes every
+connection, and Postgres frees the locks with them.
 
 #### Health and readiness
 
@@ -383,8 +402,8 @@ Uncalibrated starting values; startup refuses a value that is not a finite numbe
 | `DB_POOL_MAX` | `4` | Most pooled Postgres connections per process; at least 2 (startup refuses less) |
 | `DB_POOL_TIMEOUT_S` | `5` | Wait for a free pooled connection before answering 503 |
 | `DB_CONNECT_TIMEOUT_S` | `5` | Connect timeout; startup fails after this if Postgres is unreachable |
-| `SHUTDOWN_GRACE_S` | `10` | On shutdown, how long streaming answers get to finish; also uvicorn's `--timeout-graceful-shutdown` in the Dockerfile (0–3600) |
-| `SHUTDOWN_CANCEL_WAIT_S` | `5` | Then, how long answers asked to stop get to stop before the stores close (0–600) |
+| `SHUTDOWN_GRACE_S` | `10` | On shutdown, how long running work gets to finish (0–3600). Uvicorn's `--timeout-graceful-shutdown` in the Dockerfile must stay above this plus the next one |
+| `SHUTDOWN_CANCEL_WAIT_S` | `5` | Then, how long work that was asked to stop gets to stop before the stores close (0–600) |
 | `DB_LOCK_CONNECTIONS_MAX` | `16` | Most chat locks (dedicated Postgres connections) per process; beyond it chat answers 503 (1–1000) |
 | `DB_LOCK_HEARTBEAT_S` | `5` | How often each held chat lock is checked in `pg_locks`; also the lock connections' statement timeout (at most 300) |
 | `DB_LOCK_RELEASE_WAIT_S` | `10` | How long a finished stream waits for its turn to stop before returning; a WARNING repeats at this interval while it keeps running (at most 3600) |
