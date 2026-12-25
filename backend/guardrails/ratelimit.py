@@ -184,10 +184,14 @@ login_pairs = SlidingWindowLimiter()  # failures, per account and address
 login_addresses = SlidingWindowLimiter()  # failures, per address
 login_requests = SlidingWindowLimiter()  # every admitted login, per address
 signups = SlidingWindowLimiter()  # every admitted signup, per address
+# Every request with a body, before it is read: see admission.py. Two tables, so
+# that a flood of addresses cannot fill the one that logged-in users need.
+user_requests = SlidingWindowLimiter()
+address_requests = SlidingWindowLimiter()
 diagnostics = SlidingWindowLimiter()  # log lines, per fixed reason
 
 
 def reset_all() -> None:
     for limiter in (chat_window, chat_slots, ingest_window, login_pairs, login_addresses, login_requests,
-                    signups, diagnostics):
+                    signups, user_requests, address_requests, diagnostics):
         limiter.reset()
