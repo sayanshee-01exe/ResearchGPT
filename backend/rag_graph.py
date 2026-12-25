@@ -24,7 +24,7 @@ from tavily import TavilyClient
 from backend import followup, memory
 from backend.context import REWRITE_ID_PREFIX, prepare_history, prune_removals
 from backend.guardrails.format_check import check_length_limits, decide_length_mode
-from backend.guardrails.output import check_citations, redact
+from backend.guardrails.output import check_citations, describe_failure, redact
 from backend.guardrails.titles import clean_web_title
 from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE, wrap, wrap_documents
 from backend.memory.retrieve import preference_memory, recall
@@ -234,8 +234,8 @@ def load_memory_node(state: RAGState) -> dict:
         context, debug, hint = recall(
             user_id, state.get("session_id"), state.get("query") or "", state.get("route")
         )
-    except Exception:
-        logger.exception("load_memory failed; answering without memory")
+    except Exception as e:
+        logger.error("load_memory failed; answering without memory: %s", describe_failure(e))
         return empty
     return {"memory_context": context, "memory_debug": debug, "memory_hint": hint}
 
@@ -555,8 +555,8 @@ def _search_papers(state: RAGState, query: str) -> dict:
     nothing, so the turn ends in the usual "nothing found" reply."""
     try:
         docs = _paper_search(state, query)
-    except Exception:
-        logger.exception("direct paper search failed")
+    except Exception as e:
+        logger.error("direct paper search failed: %s", describe_failure(e))
         docs = []
     return {
         "retrieved_docs": merge_docs(state.get("retrieved_docs") or [], docs),
@@ -901,7 +901,9 @@ def generate_answer_node(state: RAGState) -> dict:
         ).content
 
     if cited_titles is not None:
-        answer = check_citations(answer, cited_titles)
+        # Redacted first too: a mark or note added here could split a secret,
+        # or hide one cut off at the end. The titles as well, so they compare.
+        answer = check_citations(redact(answer), [redact(t) for t in cited_titles])
     answer = redact(answer)
     return {
         **history_updates,

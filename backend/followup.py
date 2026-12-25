@@ -12,7 +12,7 @@ import re
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from backend.context import is_interrupted_marker, strip_citations
-from backend.guardrails.output import CITATION_RE
+from backend.guardrails.output import CITATION_RE, redact
 from backend.guardrails.input_guard import deterministic_check
 from backend.guardrails.untrusted import _escape_text
 
@@ -212,6 +212,7 @@ def resolve(message: str, messages: list[BaseMessage]) -> dict | None:
     answer = previous_answer(messages)
     if answer is None:
         return {**unresolved, "reason": "no_previous_answer"}
+    answer = redact(answer)  # an old one may not be; before the items are shortened
     # The previous answer cited documents: a paper question, resolved or not.
     unresolved["grounded"] = bool(CITATION_RE.search(answer))
     items = list_items(answer)

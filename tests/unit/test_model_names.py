@@ -68,7 +68,8 @@ def test_session_naming_failure_is_logged(monkeypatch, caplog):
     (record,) = [r for r in caplog.records if r.name == "backend.api"]
     assert record.levelno == logging.WARNING
     assert "session naming failed" in record.getMessage()
-    assert "NotFoundError" in record.getMessage() and "has been deprecated" in record.getMessage()
+    assert "NotFoundError" in record.getMessage() and "status 404" in record.getMessage()
+    assert "has been deprecated" not in record.getMessage()  # the provider's text can quote the request
     assert "dense passage retrieval" not in record.getMessage()  # never the message itself
 
 
@@ -101,7 +102,8 @@ def test_guard_failure_is_logged_with_the_reason(make_llm, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="backend.guardrails.input_guard"):
         assert check_input("What is attention?", llm=make_llm({GuardVerdict: [retired_model_error()]})).action == "allow"
     assert "LLM check failed, allowing" in caplog.text
-    assert "NotFoundError" in caplog.text and "has been deprecated" in caplog.text
+    assert "NotFoundError" in caplog.text and "status 404" in caplog.text
+    assert "has been deprecated" not in caplog.text  # the provider's text can quote the request
 
 
 def test_logged_error_text_is_redacted_and_bounded():

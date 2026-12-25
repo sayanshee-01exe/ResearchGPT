@@ -35,7 +35,7 @@ from langchain_core.messages.utils import count_tokens_approximately
 import openai
 from langchain_openai import ChatOpenAI
 
-from backend.guardrails.output import CITATION_RE, UNCITED_NOTE, UNVERIFIED_NOTE, describe_error, redact
+from backend.guardrails.output import CITATION_RE, UNCITED_NOTE, UNVERIFIED_NOTE, describe_failure, redact
 from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE
 
 logger = logging.getLogger(__name__)
@@ -454,7 +454,7 @@ def _summary_failure(error: Exception | None) -> tuple[str, str]:
         return "empty", "the model returned no usable text"
     if isinstance(error, (TimeoutError, openai.APITimeoutError)):
         return "timeout", f"no reply within {HISTORY_SUMMARY_TIMEOUT_S:g}s ({type(error).__name__})"
-    return "error", describe_error(error)
+    return "error", describe_failure(error)
 
 
 _TURN_MARKER_RE = re.compile(r"\(T(\d+)\b")

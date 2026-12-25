@@ -82,8 +82,8 @@ def test_the_request_actually_sent(sent):
     assert "[Source:" not in body["messages"][1]["content"]
 
 
-def test_a_rejected_request_is_logged_with_the_api_message(sent, caplog, monkeypatch):
-    """An API rejection must show its reason in the log, not just a class name."""
+def test_a_rejected_request_is_logged_with_its_status_and_code(sent, caplog, monkeypatch):
+    """An API rejection shows its reason in the log, but never the API's own text."""
     sent.response = httpx.Response(400, json={"error": {
         "message": "Unsupported parameter: 'example'.", "type": "invalid_request_error",
         "param": "example", "code": "unsupported_parameter"}})
@@ -97,4 +97,5 @@ def test_a_rejected_request_is_logged_with_the_api_message(sent, caplog, monkeyp
     assert (debug["summary_status"], debug["summary_error"]) == ("failed", "error")
     (record,) = [r for r in caplog.records if r.name == "backend.context"]
     assert "BadRequestError" in record.getMessage()
-    assert "Unsupported parameter: 'example'." in record.getMessage()
+    assert "status 400, code unsupported_parameter" in record.getMessage()
+    assert "Unsupported parameter: 'example'." not in record.getMessage()

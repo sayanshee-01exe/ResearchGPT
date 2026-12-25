@@ -25,6 +25,8 @@ export interface ChatMessage {
   graph_state?: Record<string, unknown>;
   pending?: boolean;
   isBtw?: boolean;
+  /** Which question sent from this page it belongs to; none when loaded from the server. */
+  requestId?: number;
   /** Human-readable name of the graph step currently running. */
   stage?: string;
 }

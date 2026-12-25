@@ -100,7 +100,8 @@ def test_messages_answer_500_on_other_errors_and_log_them(env, monkeypatch, capl
     response = env.messages()
     assert response.status_code == 500
     assert response.json()["detail"] == "Could not load this chat's messages. Please try again."
-    assert f"reading the messages of session {env.sid} failed: ValueError: bad state" in caplog.text
+    assert f"reading the messages of session {env.sid} failed: ValueError at " in caplog.text
+    assert "bad state" not in caplog.text
 
 
 def test_messages_are_empty_only_when_the_chat_has_no_checkpoint(env):

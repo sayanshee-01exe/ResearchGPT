@@ -1,11 +1,11 @@
 import functools
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
 import time
-import traceback
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -39,7 +39,7 @@ from backend.checkpointer import (
 )
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
 from backend.guardrails import auth_throttle, ratelimit
-from backend.guardrails.output import StreamRedactor, describe_error, redact
+from backend.guardrails.output import StreamRedactor, describe_error, describe_failure, redact
 from backend.guardrails.untrusted import scan_chunks
 from backend.guardrails.uploads import (
     UploadRejected,
@@ -300,13 +300,7 @@ async def invalid_request(request: Request, exc: RequestValidationError) -> JSON
 
 
 def _log_failure(operation: str, e: Exception) -> None:
-    """What failed, by category. Never the exception's text: it can hold keys,
-    paths, connection strings or a user's data, and redact() knows only some."""
-    status = getattr(e, "status_code", None) or getattr(getattr(e, "response", None), "status_code", None)
-    frames = traceback.extract_tb(e.__traceback__)
-    where = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "unknown"
-    logger.error("%s failed: %s at %s%s", operation, type(e).__name__, where,
-                 f" (status {status})" if isinstance(status, int) else "")
+    logger.error("%s failed: %s", operation, describe_failure(e))
 
 
 def _refuse_while_draining() -> None:
@@ -393,35 +387,64 @@ def generate_session_name(first_message: str) -> str:
                 {"role": "user", "content": first_message[:500]},
             ]
         )
-        return response.content.strip()
+        return redact(response.content.strip())
     except Exception as e:
-        logger.warning("session naming failed, using 'New Session': %s", describe_error(e))
+        logger.warning("session naming failed, using 'New Session': %s", describe_failure(e))
         return "New Session"
 
 
+# What the Graph state panel gets. A list of what is shown, so a new state field
+# stays private until it is added here; ids the server uses for its own
+# bookkeeping (user, chat, turn) are not.
+GRAPH_STATE_FIELDS = (
+    "messages", "query", "original_query", "route", "followup_ref", "deep", "corpus",
+    "retrieved_docs", "retrieval_origins", "retrieval_attempts", "is_relevant", "rewrite_count",
+    "claim_verdict", "claim_source", "superseding_papers", "answer", "conversation_summary",
+    "memory_context", "memory_hint", "memory_debug", "guard_flagged", "guard_debug", "recovered_interrupted",
+)
+DOCUMENT_FIELDS = (
+    "title", "url", "source", "page", "page_end", "section", "section_kind", "suspicious",
+    "retrieval_kind", "retrieval_origin", "retrieval_score", "origin_scores",
+)
+SHOWN_CHARS = 300  # of a message or a document; always cut after redaction, never before
+
+
+def _shown(value: object) -> object:
+    """A copy that is safe to send: every string redacted, only plain JSON.
+    An entry whose key holds a secret is left out (two redacted keys could
+    collide), and of anything unexpected only the type is shown."""
+    if isinstance(value, str):
+        return redact(value)
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None  # NaN is not JSON: the browser would refuse the event
+    if isinstance(value, dict):
+        return {k: _shown(v) for k, v in value.items() if isinstance(k, str) and redact(k) == k}
+    if isinstance(value, (list, tuple, set)):
+        return [_shown(v) for v in value]
+    return f"<{type(value).__name__}>"
+
+
+def _shown_message(message) -> dict:
+    content = _shown(message.content)
+    text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+    return {"type": type(message).__name__, "content": text[:SHOWN_CHARS]}
+
+
+def _shown_document(doc) -> dict:
+    metadata = {k: v for k, v in doc.metadata.items() if k in DOCUMENT_FIELDS}
+    if not str(metadata.get("source", "")).startswith(("http://", "https://")):
+        metadata.pop("source", None)  # a path on the server
+    return {"content": redact(doc.page_content)[:SHOWN_CHARS], "metadata": _shown(metadata)}
+
+
 def _serialize_state(values: dict) -> dict:
-    out = {}
-    for k, v in values.items():
-        if k == "messages":
-            out[k] = [
-                {
-                    "type": type(m).__name__,
-                    "content": (
-                        m.content[:300]
-                        if isinstance(m.content, str)
-                        else repr(m.content)[:300]
-                    ),
-                }
-                for m in (v or [])
-            ]
-        elif k == "retrieved_docs":
-            out[k] = [
-                {"content": d.page_content[:300], "metadata": d.metadata}
-                for d in (v or [])
-            ]
-        else:
-            out[k] = v
-    return out
+    show = {
+        "messages": lambda messages: [_shown_message(m) for m in messages or []],
+        "retrieved_docs": lambda docs: [_shown_document(d) for d in docs or []],
+    }
+    return {k: show.get(k, _shown)(values[k]) for k in GRAPH_STATE_FIELDS if k in values}
 
 
 def _sse(event: dict) -> str:
@@ -435,7 +458,9 @@ def _guard(decision: Decision, user_id: str, endpoint: str) -> dict:
     if decision.action != "allow":
         logger.warning(
             "guard: %s %s message from user %s (%d chars): %s",
-            decision.action, endpoint, user_id, len(decision.text), ", ".join(decision.reasons),
+            decision.action, endpoint, user_id, len(decision.text),
+            # The classifier's reason is model text and can quote the message.
+            ", ".join("llm" if r.startswith("llm:") else r for r in decision.reasons),
         )
     return debug
 
@@ -562,9 +587,11 @@ class ChatSlot:
             ratelimit.chat_slots.release(self.user_id, self.lease)
 
 
-def chat_rate_limit(user: dict = Depends(get_current_user)) -> ChatSlot:
+def chat_rate_limit(user: dict) -> ChatSlot:
     """Chat and /btw: a concurrent-stream slot, then the per-minute window.
-    A refused request does not count against the window."""
+    A refused request does not count against the window. Called by the
+    endpoint, not a dependency: FastAPI runs those before it checks the body,
+    and a slot taken for an invalid one would never be given back."""
     user_id = user["id"]
     lease, wait = ratelimit.chat_slots.acquire(
         user_id, guardrails.RATE_CHAT_CONCURRENT, guardrails.RATE_CHAT_LEASE_S
@@ -736,7 +763,7 @@ class _Turn:
             try:
                 self.events.close()
             except Exception as e:
-                logger.error("closing the turn on %s failed: %s", self.session_id, describe_error(e))
+                logger.error("closing the turn on %s failed: %s", self.session_id, describe_failure(e))
             self.locks.end(self.execution)
             while not self.execution.done.wait(DB_LOCK_RELEASE_WAIT_S):
                 logger.warning("turn on %s: a checkpoint write is still in flight; its lock is kept",
@@ -745,12 +772,12 @@ class _Turn:
                 if self.locks.holds(self.session_id, self.token):  # never for a lock it no longer owns
                     _touch_finished(self.session_id)
             except Exception as e:
-                logger.error("could not record activity for session %s: %s", self.session_id, describe_error(e))
+                logger.error("could not record activity for session %s: %s", self.session_id, describe_failure(e))
             release_until_done(self.locks, self.session_id, self.token)
             try:
                 self.slot.release()
             except Exception as e:
-                logger.error("could not release the chat slot of session %s: %s", self.session_id, describe_error(e))
+                logger.error("could not release the chat slot of session %s: %s", self.session_id, describe_failure(e))
         finally:
             self.finished.set()
             _stream_ended()
@@ -861,7 +888,9 @@ def get_sessions(user: dict = Depends(get_current_user)):
         s for s in load_sessions().values()
         if s.get("user_id") == user["id"] and not sessions_store.is_marked(s)
     ]
-    return sorted(owned, key=lambda s: s["created_at"], reverse=True)
+    owned.sort(key=lambda s: s["created_at"], reverse=True)
+    # Titles are model text too; only this copy is redacted, the file keeps what it has.
+    return [{**s, "name": redact(s.get("name", ""))} for s in owned]
 
 
 @app.post("/api/sessions")
@@ -936,7 +965,7 @@ def get_session_messages(session_id: str, user: dict = Depends(get_current_user)
         state = graph.get_state(config)
     except Exception as e:
         _raise_if_database_down(e)  # 503 with Retry-After
-        logger.error("reading the messages of session %s failed: %s", session_id, describe_error(e))
+        _log_failure(f"reading the messages of session {session_id}", e)
         raise HTTPException(status_code=500, detail="Could not load this chat's messages. Please try again.")
     if not state or not state.values:
         return []  # no checkpoint yet: a chat with no messages
@@ -959,7 +988,9 @@ def get_session_messages(session_id: str, user: dict = Depends(get_current_user)
             if getattr(msg, "tool_calls", None):
                 continue
             turn += 1
-            chats.append({"role": "assistant", "content": content, "turn": turn, "graph_state": {}})
+            # Answers stored before redaction existed, or by weaker rules. Only
+            # this copy: the stored conversation keeps what it has.
+            chats.append({"role": "assistant", "content": redact(content), "turn": turn, "graph_state": {}})
     return chats
 
 
@@ -983,8 +1014,8 @@ def chat(
     session_id: str,
     req: ChatRequest,
     user: dict = Depends(get_current_user),
-    slot: ChatSlot = Depends(chat_rate_limit),
 ):
+    slot = chat_rate_limit(user)
     # One request per thread: a second one gets 409 at once (backend/thread_lock.py).
     try:
         _refuse_while_draining()
@@ -992,11 +1023,15 @@ def chat(
         token = thread_locks.acquire(session_id)
         if token is None:
             raise ThreadBusy(session_id)
+        locks = thread_locks.impl
+        try:
+            execution = locks.execution(session_id, token)
+        except BaseException:
+            release_soon(locks, session_id, token)
+            raise
     except BaseException:
         slot.release()
         raise
-    locks = thread_locks.impl
-    execution = locks.execution(session_id, token)
 
     def give_up() -> None:
         locks.abandon_if_unstarted(execution)
@@ -1020,15 +1055,19 @@ def chat(
         give_up()
         raise
     except Exception as e:
-        logger.error("could not record activity for session %s: %s", session_id, describe_error(e))
+        logger.error("could not record activity for session %s: %s", session_id, describe_failure(e))
+    turn = None
     try:
         # Postgres: 503 now, rather than an error event once the stream has started.
         checkpoints.check_available()
         events = _chat_events(session_id, session, req, user, LockLease(session_id, token))
+        turn = _Turn(locks, session_id, token, execution, events, slot)
+        return _TurnResponse(turn)
     except BaseException:
+        if turn is not None:
+            _stream_ended()
         give_up()
         raise
-    return _TurnResponse(_Turn(locks, session_id, token, execution, events, slot))
 
 
 def _touch_finished(session_id: str) -> None:
@@ -1036,7 +1075,7 @@ def _touch_finished(session_id: str) -> None:
     try:
         sessions_store.touch(SESSIONS_FILE, session_id)
     except Exception as e:
-        logger.error("could not record activity for session %s: %s", session_id, describe_error(e))
+        logger.error("could not record activity for session %s: %s", session_id, describe_failure(e))
 
 
 TURN_FAILED_MESSAGE = "Something went wrong while answering. Please ask again."
@@ -1056,6 +1095,7 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
     # When the user said it: the statement time of anything memory learns
     # from this message (logging happens only after the answer).
     message_at = memory_store.now_iso()
+    redactor = StreamRedactor()  # this answer's own
 
     def still_held() -> None:
         if not thread_locks.write_allowed(session_id, lease.token):
@@ -1094,7 +1134,6 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
         }
 
         response_text = ""  # raw model text, for de-duplicating the stream
-        redactor = StreamRedactor()
         # A retrieve-and-verify turn runs several nodes back to back, each its
         # own LLM call, so nothing streams for 10s or more. "debug" reports a
         # task *before* it runs, which is what lets the UI show live progress
@@ -1132,7 +1171,7 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
             safe = redactor.feed(new_text)
             if safe:
                 yield _sse({"type": "token", "content": safe})
-        tail = redactor.flush()
+        tail = redactor.finish()
         if tail:
             yield _sse({"type": "token", "content": tail})
 
@@ -1158,8 +1197,8 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
                 maybe_consolidate(user["id"])
             except LockLost:
                 raise
-            except Exception:
-                logger.exception("could not log turn for long-term memory")
+            except Exception as e:
+                _log_failure(f"logging the turn on session {session_id} for memory", e)
 
         session_name = None
         if is_first_message:
@@ -1175,7 +1214,7 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
             try:
                 update_sessions(name_it)
             except StoreError as e:  # the answer is complete: only its title is lost, until the next turn
-                logger.error("could not name session %s: %s", session_id, describe_error(e))
+                logger.error("could not name session %s: %s", session_id, describe_failure(e))
                 session_name = None
 
         yield _sse({
@@ -1196,9 +1235,10 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
             logger.warning("chat turn on %s stopped: %s", session_id, e)
             yield _sse(LOCK_LOST_EVENT)
         except Exception as e:
-            logger.error("chat turn failed for session %s: %s", session_id, describe_error(e))
-            logger.debug("chat turn failure traceback", exc_info=True)
+            _log_failure(f"chat turn on session {session_id}", e)
             yield _sse({"type": "error", "message": TURN_FAILED_MESSAGE})
+        finally:
+            redactor.abort()  # failed or cancelled: what it still held is never sent
 
     return event_stream()
 
@@ -1209,8 +1249,8 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
 def btw(
     req: BtwRequest,
     user: dict = Depends(get_current_user),
-    slot: ChatSlot = Depends(chat_rate_limit),
 ):
+    slot = chat_rate_limit(user)
     try:
         _refuse_while_draining()
     except BaseException:
@@ -1231,8 +1271,21 @@ def _btw_response(req: BtwRequest, user: dict) -> StreamingResponse:
             yield _sse({"type": "token", "content": "Please add a question after `/btw`."})
             yield _sse({"type": "done"})
             return
-        for chunk in handle_btw(query):
-            yield _sse({"type": "token", "content": chunk})
+        redactor = StreamRedactor()
+        try:
+            for chunk in handle_btw(query):
+                safe = redactor.feed(chunk)
+                if safe:
+                    yield _sse({"type": "token", "content": safe})
+            tail = redactor.finish()
+        except Exception as e:
+            _log_failure("/btw answer", e)
+            yield _sse({"type": "error", "message": TURN_FAILED_MESSAGE})
+            return
+        finally:
+            redactor.abort()  # failed or cancelled: what it still held is never sent
+        if tail:
+            yield _sse({"type": "token", "content": tail})
         yield _sse({"type": "done"})
 
     return ClosingStreamingResponse(event_stream(), media_type="text/event-stream")
