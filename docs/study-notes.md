@@ -11,11 +11,11 @@ rewritten; a new PR adds a line at the top of the Changelog and its full entry b
 
 ## System map
 
-Current architecture, after PR S1b-2a:
+Current architecture, after PR S1c:
 
 1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events, and count as finished only after `done` (`frontend/src/answerStream.ts`). Only a 401 drops the login token; a 503, 500 or network failure keeps it and shows a retry screen.
 2. **Accounts and chat records**: `users.json` (JWT login) and `sessions.json`, both only through `backend/json_store.py`: every record checked, one lock per file across processes (at most 5 s wait), atomic saves with mode 0600. A damaged file is refused (503), never read as empty or overwritten. Login and signup are limited per client address before any password work (`backend/guardrails/auth_throttle.py`); a proxy's address header counts only from `RATE_TRUSTED_PROXIES`.
-3. **A chat turn**: valid body, rate limit and slot, chat lock, input guard, then the LangGraph graph (`backend/rag_graph.py`). Every answer, chat or `/btw`, is redacted as it streams and before it is stored; `graph_state` is an allow-list.
+3. **A chat turn**: request admission (`backend/guardrails/admission.py`: login token, request rate, size and time of the body, all before anything is parsed), valid body, rate limit and slot, chat lock, input guard, then the LangGraph graph (`backend/rag_graph.py`). Every answer, chat or `/btw`, is redacted as it streams and before it is stored; `graph_state` is an allow-list.
 4. **Graph**: router, load_memory, then retrieve (agent + tools) / direct / verify claim / recall, then answer, then prune_history.
 5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. PDFs (and arXiv PDFs) are cleaned and split per section first (`backend/chunking.py`: running headers/footers and TOC blocks removed; `section`, `section_kind`, `page`/`page_end`, `doc_id` on every chunk). Every paper search asks for 3 × k candidates and keeps at most k: valid scores only, structural fragments out, a per-search cutoff (top − 0.15, floor 0.20), section ranking for limitation questions, contained duplicates of the same document out (`backend/retrieval_quality.py`); each search is numbered per turn and a chunk keeps every search's score (`origin_scores`). Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
 6. **Chat history**: LangGraph checkpoints in SQLite, or Postgres with `DATABASE_URL` (`backend/checkpointer.py`).
@@ -32,10 +32,12 @@ Current architecture, after PR S1b-2a:
 | Term | Meaning |
 |---|---|
 | Abandoned execution | A turn that got its lock but never started; releasing it marks it done so it can never start later. |
+| Admission | Deciding what a request may cost before any work is done for it. |
 | Advisory lock | A lock in Postgres that means nothing to the data itself; apps agree to respect it. `pg_try_advisory_lock(key)` takes it without waiting. |
 | Assertion slots | The parts of a fact that must each match the evidence: attribute, value, polarity, temporal, scope. |
 | Atomic save | Write a temp file, then rename it over the old one, so a reader sees the old file or the new one, never half. |
 | Backoff | Wait longer between each retry (0.5 s, 1 s, 2 s) so a struggling service gets room to recover. |
+| Backpressure | A reader that is full makes the sender wait, instead of storing what it cannot use yet. |
 | Bind mount (single file) | Mounting one host file into a container. It cannot be replaced by a rename, so atomic saves fail there; mount its folder instead. |
 | Candidate pool | The extra candidates a search fetches (3 × k) so that filtering can drop some and still keep up to k. |
 | Canonical attribute | A name from a closed list per category (`answer_length`, `programming_language_preference`, …); aliases map onto it. |
@@ -104,6 +106,7 @@ Current architecture, after PR S1b-2a:
 | Semantic memory | Durable facts about the user (field, expertise, answer preference). |
 | Shared / exclusive lock | Many holders may share a lock at once, but an exclusive holder needs it alone (`fcntl.flock` `LOCK_SH` / `LOCK_EX`). |
 | Sidecar lock file | A separate, permanent `<file>.lock` that writers lock, because the data file itself is replaced at every save. |
+| Slow-body attack | Sending a request body a byte at a time, or not at all, to keep a server's places taken. |
 | Sliding window limit | At most N events in the last T seconds, counted per user. |
 | SSE | Server-Sent Events: one HTTP response that streams `data: {...}` lines. |
 | Soft delete (mark) | Mark a record as being deleted first, so everything treats it as gone, then remove its data. |
@@ -127,6 +130,7 @@ Current architecture, after PR S1b-2a:
 
 | PR | Date | Title |
 |---|---|---|
+| S1c (branch) | 2026-12-25 | [S1c: request admission and body-size limits](#pr-s1c-request-admission-and-body-size-limits) |
 | S1b-2a (branch) | 2026-12-25 | [S1b-2a: streaming redaction and honest endings](#pr-s1b-2a-streaming-redaction-and-honest-endings) |
 | S1b-1 (branch) | 2026-12-25 | [S1b-1: login limits and safe error text](#pr-s1b-1-login-limits-and-safe-error-text) |
 | S1a (branch) | 2026-12-25 | [S1a: storage safety and Docker skills](#pr-s1a-storage-safety-and-docker-skills) |
@@ -142,6 +146,172 @@ Current architecture, after PR S1b-2a:
 | #3 | 2026-12-11 | [Guardrails and answer format](#pr-3-guardrails-and-answer-format) |
 | #2 | 2026-12-11 | [Memory follow-ups](#pr-2-memory-follow-ups) |
 | #1 | 2026-12-11 | [Long-term memory (semantic, episodic, procedural)](#pr-1-long-term-memory-semantic-episodic-procedural) |
+
+---
+
+## PR S1c: request admission and body-size limits
+
+### 1. PR name, date, branch, commit
+- S1c: size, time and number of request bodies, checked before anything is parsed. 2026-12-25, not merged yet.
+- Branch `feature/s1c-request-admission`, from main `cbe436a` (contains S1a, S1b-1 and S1b-2a). Commit `a49c28c` (code, tests, `.env.example`); the docs commit adds this entry.
+
+### 2. The problem it solves
+1. FastAPI reads and parses a body before it runs any dependency. So the login, the limits and the message-length check all came too late: without an account, a 96 MB body took the process from 186 MB to 1.2 GB (measured for S1b-2a).
+2. The one size check covered uploads only and trusted `Content-Length`. A chunked upload skipped it.
+3. An upload was stored in the temporary folder before the login and the hourly limit were checked.
+4. Invalid requests were never counted.
+5. A body that stopped arriving could keep its connection open for ever.
+
+### 3. How it works
+- **One ASGI middleware** (`Admission`), inside CORS and outside everything else. For a route with a rule: whom the request counts against (a verified token names a user, everything else its address), requests per minute, then the 401, the headers, a place, and only then the body.
+- **Each `receive()` is counted and timed.** The limit applies to the bytes that arrive, whatever the headers say. Every wait is cut to what is left of both clocks: 15 s without a byte, and one end time for the whole body. A byte restarts the first clock, an empty message does not; nothing moves the end time.
+- **JSON** is collected up to its limit and handed on once. **Uploads** are never collected: the endpoint's own dependencies check the account, the hourly limit and the chat, and only then read the first byte.
+- **Places** are separate for logged-in users, logins and uploads:
+
+  | | Taken | Given back |
+  |---|---|---|
+  | Chat, `/btw`, URLs, arXiv | before the body is read | first line of the endpoint, after parsing and before any slow work; or with an error answer |
+  | Login, signup | before the body is read | when the answer starts, so after the password check |
+  | Upload | before the body is read | when the request is over and its files are closed |
+
+- **Files** of an upload are closed, which deletes them, in one `finally`: done, refused, too slow, unreadable, client gone or cancelled.
+- **Routes** are matched by the router's own code, so no other spelling of a path reaches an endpoint without its rule. A route without a rule gets the smallest limits.
+
+### 4. Key concepts
+Admission, backpressure, slow-body attack, streaming a body through a counter, separate pools.
+
+### 5. Files changed
+| File | Change |
+|---|---|
+| `backend/guardrails/admission.py` | New: settings, rules, places, the counting `receive()`, the middleware |
+| `backend/guardrails/uploads.py` | `received_files`: reads an upload within its limits and always closes its files |
+| `backend/api.py` | Middleware and its error answer; uploads read by a dependency; places given back; old size check removed |
+| `backend/guardrails/ratelimit.py`, `backend/auth.py` | Two more windows; the header parsing shared |
+| `.env.example`, `README.md`, `DOCKER_GUIDE.md` | The 12 settings, what the limits do and do not do |
+| `tests/` | 2 new files; `conftest.py` pins the settings; one login test lifts the new limit so that it still tests its own |
+
+### 6. Design decisions
+- **Pure ASGI, not `BaseHTTPMiddleware`.** It can count each message, and streamed answers pass through one layer less than before.
+- **Check the token twice.** The middleware needs to know whom to count, without storage. The endpoint still looks up the account; the middleware never replaces that.
+- **A request with a bad token counts against its address**, not against the user it names. Otherwise anyone could use up another user's allowance.
+- **Count first, then look at the headers.** Otherwise refused requests would be free.
+- **Places without an expiry.** A lease could end while the work goes on; `finally` cannot be skipped.
+- **Uploads use up the hourly allowance before they are read.** Refunding a broken one would allow endless retries.
+- **Limits that depend on no header.** The first version took a body with neither length nor chunked encoding for empty. uvicorn never sends one, another server could.
+
+### 7. Failure modes and honest limits
+- **Not complete protection against denial of service.** Slow headers, idle connections, the number of connections and attacks from many addresses are the proxy's job.
+- **Request smuggling is not covered.** The app sees a request only after the server has split the connection; refusing contradictory lengths is a second check, not the defence.
+- **Places can be occupied.** Two accounts can hold all 4 upload places, 4 addresses all 20 login places for up to 30 s at a time, and 4 accounts all 20 JSON places. Others get a 503 meanwhile. Uploads keep theirs while papers are indexed, and that has no time limit yet.
+- **More than 5 logins at the same moment from one address** (a shared office network) get a 429 and must try again. Accepted for now: a higher default needs measurements first.
+- **A refused upload may have been stored in part.** Guaranteed is a bounded size, no indexing, and that its files are deleted.
+- **No guaranteed memory limit for the process.** The 25-fold growth of parsed JSON is the worst measured, not a bound. FastAPI keeps the raw bytes and the parsed body until the endpoint returns; a stream runs after that, loading URLs or arXiv papers before.
+- **Disk:** 4 uploads of 126 MB plus 4 copies of 25 MB are 604 MB. Keep about 1.5 GB free.
+- **The defaults are estimates**, not tuned on real traffic. All counters are per process and start again after a restart.
+- **On a slow network** a client that is still sending when it is refused may see a connection error instead of the message.
+- **A private Starlette attribute is used:** `MultiPartParser._files_to_close_on_error`, the parser's own list of the files it opened. When parsing fails there is no form object, and nothing public names the files. If a new version renames it, every upload fails and the upload tests say so. It is there in Starlette 1.0.0 and 0.50.0; Docker's 0.49.3 was not tested.
+- **Not verified:** Docker's FastAPI 0.120.4 with Starlette 0.49.3, and Railway's proxy.
+
+**Behaviour that changed on purpose:** an invalid request without a login gets 401, not 422; an interrupted upload uses up one of the hour's 10 loads; more than 20 files in one upload are refused as a whole; a chat body over 256 KB gets a 413 instead of the friendly "too long" answer; more than 5 logins at once from one address get a 429.
+
+### 8. Tests and mutation checks
+- **Default suite: 2241 passed**, 54 deselected (S1b-2a: 2104). The 54 are the opt-in tests (`postgres`, `live`).
+- **Older versions:** on FastAPI 0.128.0 with Starlette 0.50.0 the 313 selected tests pass (admission, streams, locks, uploads, login limits, errors, storage).
+- **Browser: 132 tests in the repository, all run: 127 passed, 5 failed.** The 5 are in `delete-thread` and need Qdrant; the same 5 failed before this PR. With its in-memory mode, in a throwaway copy, all 11 tests of that file pass. A separate scratch test in Chromium could read the message of all 40 refusals over a direct local connection.
+- **Real sockets:** in the suite, with both of uvicorn's parsers (h11 and httptools).
+- **Mutations: 62 of 62 killed** in throwaway copies, each against the test meant for it, with the reason read. In the first run two survived: a test that sent only unreadable JSON, and one that looked for a secret in the wrong case. Both tests were made stricter, and all were run again on the committed code.
+- **The review before the commit found no bug in the code.** It added 14 tests for guarantees that only scratch probes had covered: exact end times, refused requests that do not prolong the wait, no second read of a body, 45 refused uploads in a row, and other spellings of a path with the built frontend mounted. 1,500 randomly damaged uploads (scratch) left no file open and caused no server error.
+- **The suite pins the production defaults** in `conftest.py`, and a test compares the code with `.env.example`. The pins change none of the blocks on network, Postgres, real data, `.env`, Qdrant or models.
+
+| Mutation | Result |
+|---|---|
+| admission after parsing (not installed) | killed: `test_an_oversized_anonymous_body_is_never_parsed` (2 of 2) |
+| received bytes not counted | killed: `test_the_limit_is_exact` (7 of 7) |
+| chunked bodies not limited | killed: `test_the_limit_is_exact` (7 of 7) |
+| declared size not checked early | killed: `test_the_limit_is_exact` (6 of 6) |
+| whole-upload limit removed | killed: `test_a_refused_upload_ingests_nothing_and_leaves_no_file` (1 of 11) |
+| oversized body still handed on | killed: `test_the_limit_is_exact` (6 of 14) |
+| limit off by one | killed: `test_the_limit_is_exact` (6 of 14) |
+| limit off by one, other way | killed: `test_the_limit_is_exact` (12 of 14) |
+| body collected before it is refused | killed: `test_an_endless_body_is_not_collected_past_the_limit` (1 of 1) |
+| repeated length accepted | killed: `test_an_invalid_or_repeated_length_is_refused_unread` (2 of 9) |
+| length next to chunked accepted | killed: `test_a_length_next_to_chunked_or_of_absurd_size_is_refused_unread` (1 of 1) |
+| wrong length accepted | killed: `test_a_length_that_is_not_the_bodys_is_refused` (4 of 4) |
+| compressed body accepted | killed: `test_only_plain_bodies_are_accepted` (4 of 6) |
+| unlisted routes not limited | killed: `test_the_limit_is_exact` (4 of 17) |
+| rule missing for a route | killed: `test_every_route_that_takes_a_body_has_a_rule` (1 of 1) |
+| idle limit removed | killed: `test_a_body_that_stops_coming_is_given_up` (3 of 3) |
+| deadline removed | killed: `test_a_body_that_stops_coming_is_given_up` (4 of 4) |
+| one receive not bounded by the deadline | killed: `test_a_body_that_stops_coming_is_given_up` (2 of 2) |
+| empty messages reset the idle clock | killed: `test_empty_messages_are_not_activity` (1 of 1) |
+| every byte restarts the deadline | killed: `test_a_trickle_does_not_extend_the_deadline` (2 of 2) |
+| clock runs on after the body | killed: `test_the_clock_stops_with_the_body` (1 of 1) |
+| place kept after a disconnect | killed: `test_a_client_that_leaves_gets_no_answer_and_keeps_no_place` (4 of 4) |
+| place given back twice | killed: `test_a_place_is_given_back_once` (1 of 1) |
+| requests not counted per address | killed: `test_requests_refused_for_any_reason_count` (6 of 6) |
+| headers checked before counting | killed: `test_requests_refused_for_any_reason_count` (3 of 6) |
+| bad tokens not counted | killed: `test_requests_refused_for_any_reason_count` (3 of 7) |
+| unverified token names the user | killed: `test_a_forged_token_never_counts_against_the_user_it_names` (1 of 1) |
+| expired token accepted by admission | killed: `test_without_a_valid_login_nothing_is_read` (2 of 3) |
+| active limiter history evicted | killed: `test_a_full_table_refuses_new_addresses_and_forgets_no_active_one` (1 of 1) |
+| one table for users and addresses | killed: `test_a_full_table_refuses_new_addresses_and_forgets_no_active_one` (1 of 1) |
+| untrusted forwarded header believed | killed: `test_the_address_comes_from_a_trusted_proxy_only` (1 of 1) |
+| unknown address admitted | killed: `test_an_unknown_address_is_refused_never_unlimited` (1 of 1) |
+| one pool for everybody | killed: `test_anonymous_and_logged_in_requests_have_separate_places` (1 of 1) |
+| anonymous requests not limited at once | killed: `test_anonymous_and_logged_in_requests_have_separate_places` (1 of 1) |
+| one client can take every place | killed: `test_one_client_cannot_take_every_place` (3 of 3) |
+| place given back before parsing | killed: `test_a_place_is_held_while_parsing_and_not_while_answering` (5 of 5) |
+| place kept while answering | killed: `test_a_place_is_held_while_parsing_and_not_while_answering` (4 of 4) |
+| place not given back after parsing | killed: `test_a_place_is_held_while_parsing_and_not_while_answering` (2 of 4) |
+| raw body kept while answering | killed: `test_a_place_is_held_while_parsing_and_not_while_answering` (2 of 4) |
+| upload read before the account check | killed: `test_an_upload_that_is_not_allowed_is_not_read` (3 of 5) |
+| upload read before the hourly limit | killed: `test_an_upload_that_is_not_allowed_is_not_read` (1 of 5) |
+| upload place given back at the answer | killed: `test_an_upload_holds_its_place_until_its_files_are_closed` (1 of 2) |
+| temporary files not closed | killed: `test_a_refused_upload_ingests_nothing_and_leaves_no_file` (9 of 13) |
+| files closed on success only | killed: `test_a_refused_upload_ingests_nothing_and_leaves_no_file` (9 of 13) |
+| only the used files closed | killed: `test_an_upload_holds_its_place_until_its_files_are_closed` (10 of 13) |
+| cut-short upload accepted | killed: `test_a_refused_upload_ingests_nothing_and_leaves_no_file` (3 of 11) |
+| field size not limited | killed: `test_a_refused_upload_ingests_nothing_and_leaves_no_file` (2 of 11) |
+| field count not limited | killed: `test_a_refused_upload_ingests_nothing_and_leaves_no_file` (2 of 11) |
+| file count not limited | killed: `test_a_refused_upload_ingests_nothing_and_leaves_no_file` (2 of 11) |
+| chat slot taken before the body is checked | killed: `test_an_oversized_question_takes_no_slot` (1 of 2) |
+| answers buffered | killed: `test_an_answer_is_sent_piece_by_piece` (4 of 4) |
+| request text in an error | killed: `test_a_refusal_quotes_nothing_the_client_sent` (1 of 1) |
+| second answer after a refusal | killed: `test_the_limit_is_exact` (13 of 14) |
+| connection left open after a refusal | killed: `test_over_real_sockets` (2 of 2) |
+| CORS inside admission | killed: `test_cors_covers_refusals_and_preflights_are_never_limited` (1 of 1) |
+| unannounced body not counted | killed: `test_a_body_no_header_announces_is_counted_too` (3 of 3) |
+| refused requests prolong the refusal | killed: `test_refused_requests_do_not_prolong_the_refusal` (1 of 1) |
+| deadline not checked when data arrives | killed: `test_a_trickle_does_not_extend_the_deadline` (4 of 6) |
+| silence not checked when an empty message arrives | killed: `test_the_silence_limit_is_exact` (1 of 2) |
+| dropped body read again | killed: `test_a_place_is_held_while_parsing_and_not_while_answering` (4 of 4) |
+| listed routes lose their rules | killed: `test_an_oversized_anonymous_body_is_never_parsed` (4 of 5) |
+| bad setting accepted | killed: `test_a_setting_that_is_no_limit_stops_the_start` (4 of 7) |
+
+### 9. How to verify by hand
+Synthetic data only; none of this reads `.env`, a real data file or a live service.
+```bash
+cd ResearchGPT
+export PYTHON_DOTENV_DISABLED=1 DEEPEVAL_TELEMETRY_OPT_OUT=YES
+uv run --offline python -m pytest -q tests/unit/test_admission.py tests/integration/test_request_admission.py
+```
+
+### 10. Interview talking points
+- A check protects only what comes after it. Validation cannot protect against the cost of parsing.
+- `Content-Length` is a claim. Use it to refuse early, never to trust.
+- Two clocks for a slow sender: silence, and one end time that no byte can move.
+- What you hold matters as much as when you let go: until parsing is done, but not while the answer is written.
+- An uncounted refusal is a free attempt.
+
+### 11. New glossary terms
+Admission, backpressure, slow-body attack.
+
+### Roadmap (nothing below is started)
+- **S1b-2b** is next, as described under S1b-2a: provider deadlines, cancelling blocked calls, slot leases, `/btw` at shutdown and when the client leaves early, the flaky lock test. New from S1c: indexing has no time limit, so a stalled one keeps its upload place.
+- **S2**: SSRF protection.
+- **OPS-1**: the exact Docker versions; proxy limits for slow headers, open connections and bodies; which proxy address to trust on Railway.
+- **Later:** limits shared between processes or hosts; CPU and memory under traffic from many addresses.
+- **Not ready for public traffic** until these are closed.
 
 ---
 

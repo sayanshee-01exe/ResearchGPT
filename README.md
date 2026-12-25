@@ -338,6 +338,13 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `RATE_LOGIN_IP_FAILURES` | `50` | Wrong passwords per client address in 15 minutes, over all accounts. Four times this many logins of any outcome are admitted |
 | `RATE_SIGNUP_PER_HOUR` | `20` | Signup attempts per client address per hour, created or not |
 | `RATE_LIMITER_MAX_KEYS` | `10000` | Active keys each limiter remembers; once full, new ones are refused until the oldest expires |
+| `BODY_MAX_AUTH_KB`, `BODY_MAX_CHAT_KB`, `BODY_MAX_JSON_KB` | `16`, `256`, `64` | Largest request body: login and signup, chat and `/btw`, any other JSON (413 otherwise; 1 KB is 1,024 bytes). See [Request limits](#request-limits) |
+| `BODY_REQUESTS_PER_MIN` | `300` | Requests with a body per minute: per user, or per address for login, signup and requests without a valid login (429 after) |
+| `BODY_JSON_PER_KEY` | `5` | JSON bodies one user or address can have arriving or being parsed at once (429 after) |
+| `BODY_JSON_USERS`, `BODY_JSON_ANONYMOUS` | `20`, `20` | The same for all logged-in users together, and for all logins and signups together (503 after) |
+| `BODY_UPLOADS_PER_USER`, `BODY_UPLOADS_TOTAL` | `2`, `4` | Uploads at once, from arrival until they are indexed (429 and 503 after) |
+| `BODY_IDLE_TIMEOUT_S` | `15` | Seconds a body may send nothing (408 after) |
+| `BODY_JSON_DEADLINE_S`, `BODY_UPLOAD_DEADLINE_S` | `30`, `600` | Seconds for a whole JSON body or a whole upload to arrive (408 after) |
 | `RATE_TRUSTED_PROXIES` | (empty) | The reverse proxy's own addresses or networks, comma-separated (see [Client address](#client-address-and-reverse-proxies)) |
 | `RATE_CLIENT_IP_HEADER` | (empty) | The header in which that proxy sends the client address. Set both or neither |
 | `THREAD_LOCK_TTL_S` | `300` | A chat lock silent this long gets a WARNING; without Postgres it is taken over only if its turn never started or has finished, never while it runs (an idle timeout, not a limit on answer length; at most 86400, more than `DB_LOCK_HEARTBEAT_S`) |
@@ -731,27 +738,70 @@ no longer freezes the server for other users. Only `.pdf`, `.txt` and `.md` file
 Files over `UPLOAD_MAX_MB`, files beyond `UPLOAD_MAX_FILES` in one request, and documents that
 would take a thread past `UPLOAD_MAX_CHUNKS_PER_SESSION` are refused. Each refusal is reported
 per file in the usual results list, with a `code` (413/415/422), and the other files still load.
-A request whose `Content-Length` exceeds every file at its limit is refused with 413 before the
-body is parsed; set a matching body-size limit in your reverse proxy as well. The paper's title
-is the file name's stem, never a path.
+A whole upload over `UPLOAD_MAX_FILES` × `UPLOAD_MAX_MB` + 1 MB, or with more than 20 files, is
+refused as one (413 or 400). The paper's title is the file name's stem, never a path.
 
 **Rate limits.** Each user gets `RATE_CHAT_PER_MIN` chat and `/btw` messages per minute,
 `RATE_CHAT_CONCURRENT` answers streaming at once, and `RATE_INGEST_PER_HOUR` document loads per
 hour (each upload request, URL request or arXiv load counts once). Over a limit the API returns
 429 with a `Retry-After` header and the app shows how long to wait. Blocked messages still count,
 so the input guard cannot be probed at full speed. A request with an invalid body (422) takes no
-place among the running answers and does not count: it is refused before any model or storage work,
-but its body has been read and parsed by then (see the next paragraph). The counters live in the API process's memory:
+place among the running answers and does not count here, only among the requests below.
+The counters live in the API process's memory:
 they reset on restart, and with several workers or replicas each keeps its own, so the real limit
 is multiplied. **Move them to Redis (or another shared store) before running more than one
 worker.** `RATE_LOGIN_*`, `RATE_SIGNUP_PER_HOUR`, `RATE_LIMITER_MAX_KEYS` and the proxy settings are
 checked at startup; an unusable value stops the app.
 
-**Request bodies have no size limit yet: do not open the app to the public before this is fixed.**
-Every JSON route, login included, reads and parses the whole body before it checks the login. A 96 MB
-body sent without an account took the process from 186 MB to 1.2 GB and held up all other requests
-for about a second. The upload size check covers file uploads only, and only when the client sends
-`Content-Length`. The fix is planned as a separate change (S1c).
+<a id="request-limits"></a>
+**Request limits** ([backend/guardrails/admission.py](backend/guardrails/admission.py)). FastAPI reads
+and parses a body before it checks the login, so these limits come first, in this order:
+
+1. The login token, where the route needs one: signature and expiry. It only decides whom the request
+   counts against: the user, or the client address if there is no valid token. Whether the account
+   still exists is checked later, by the endpoint.
+2. Requests per minute, per user or per address (429). A request counts before anything else can refuse
+   it, so requests with a bad token (401 after this step), bad headers or a broken body count too. One
+   refused here is not counted again, so asking again does not make the wait longer.
+3. The headers: a `Content-Length` that is invalid, repeated, or sent next to chunked encoding
+   (400) or over the limit (413); a compressed body (415).
+4. A place among the bodies being handled. Logged-in users and logins have separate places.
+5. The body, counted as it arrives, whatever its headers say: size (413), a length that is not the
+   announced one (400), silence and total time (408).
+
+- **JSON** is collected up to its limit, parsed, and its place given back before any answer or paper
+  is worked on. Login and signup keep theirs until the password is checked.
+- **Uploads** are not collected. The account, the hourly limit and the chat are checked before the
+  first byte is read, so an upload that breaks off has used one of the hour's loads. Part of a refused
+  upload may have reached the temporary folder. Its files are deleted however the request ends, and
+  nothing of it is indexed.
+- **Disk and memory at the defaults:** four uploads can hold 504 MB of temporary files plus 100 MB for
+  the file each one is indexing. Keep about 1.5 GB of temporary disk free. In memory they can hold
+  80 MB of small files (those up to 1 MB stay there) and 100 MB for the files being indexed, plus the
+  text taken from them.
+- **JSON memory:** 40 bodies at once are at most 5.3 MB as sent, and more while they are copied.
+  Parsed, the worst body measured took 25 times its size; that is a measurement, not a bound, so there
+  is no guaranteed limit for the process.
+- **More than five logins at the same moment from one address**, such as a shared office network, get a
+  429 and have to be sent again; all logins and signups together have 20 places. The app shows the
+  message and does not retry by itself, and other clients should not retry a failed login automatically
+  either.
+- **The two time limits are separate.** A byte that arrives restarts the 15 seconds of silence allowed;
+  an empty message does not. Nothing moves the end time for the whole body. Both end with the body: they
+  do not limit indexing or the model's answer.
+- The defaults are starting values, estimated from what the app needs. They were not tuned on real
+  traffic. All `BODY_*` settings, `UPLOAD_MAX_MB` and `UPLOAD_MAX_FILES` are checked at startup; an
+  unusable value stops the app.
+
+**What these limits do not do.** They are not protection against every denial of service. Slow request
+*headers*, idle connections, the number of connections and attacks from many addresses must be stopped
+in front of the app. So must request smuggling: the app sees a request only after uvicorn has split
+the connection into requests. Slow logins from four addresses can take all 20 places for up to 30
+seconds at a time, and two accounts can take all four upload places; others get a 503 meanwhile. An
+upload keeps its place while it is indexed, and that has no time limit yet. The limits are per process,
+like those above.
+In a reverse proxy, set a body limit just above the upload limit (126 MB at the defaults), time limits
+for headers and bodies and a connection limit, and turn response buffering off so that answers stream.
 
 **Login and signup limits** ([backend/guardrails/auth_throttle.py](backend/guardrails/auth_throttle.py)).
 - An attempt is recorded before the password is checked, so parallel guesses can't pass the limit.

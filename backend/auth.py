@@ -64,6 +64,13 @@ def make_token(user_id: str, expires_delta: datetime.timedelta | None = None) ->
     return jwt.encode(claims, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
+def bearer_token(authorization: str | None) -> str | None:
+    """The token in an Authorization header, or None if it holds none."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    return authorization[len("bearer "):].strip()
+
+
 def decode_token(token: str) -> str | None:
     """Return the user id from a valid token, or None if it is not usable.
 

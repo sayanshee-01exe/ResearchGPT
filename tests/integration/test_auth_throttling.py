@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import auth, json_store
-from backend.guardrails import auth_throttle, ratelimit
+from backend.guardrails import admission, auth_throttle, ratelimit
 
 EMAIL, PASSWORD, WRONG = "ada@example.com", "hunter2-password", "wrong-password"
 HOME, AWAY = "203.0.113.5", "198.51.100.9"
@@ -104,7 +104,10 @@ def test_the_account_key_uses_the_normalized_email_and_stores_no_address_or_emai
     assert len(key) == 16 and isinstance(key, bytes)
 
 
-def test_parallel_wrong_logins_never_check_more_than_the_limit(env):
+def test_parallel_wrong_logins_never_check_more_than_the_limit(env, monkeypatch):
+    # Or admission, which comes first, would turn most of the burst away itself.
+    monkeypatch.setattr(admission, "JSON_PER_KEY", 30)
+    monkeypatch.setattr(admission, "JSON_ANONYMOUS", 30)
     env.during_check = lambda password: threading.Event().wait(0.03)
     with ThreadPoolExecutor(30) as pool:
         codes = sorted(pool.map(lambda _: env.login().status_code, range(30)))

@@ -14,7 +14,7 @@ from itertools import takewhile
 from pathlib import Path
 
 import anyio
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, field_validator
 from pydantic_core import PydanticCustomError
 
 from backend import guardrails, memory, sessions_store, users
-from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
+from backend.auth import MAX_PASSWORD_BYTES, bearer_token, decode_token, make_token
 from backend.btw_handler import handle_btw
 from backend.checkpointer import (
     CLOSE_LOCK_WAIT_S,
@@ -38,14 +38,14 @@ from backend.checkpointer import (
     make_checkpointer,
 )
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
-from backend.guardrails import auth_throttle, ratelimit
+from backend.guardrails import admission, auth_throttle, ratelimit
 from backend.guardrails.output import StreamRedactor, describe_error, describe_failure, redact
 from backend.guardrails.untrusted import scan_chunks
 from backend.guardrails.uploads import (
     UploadRejected,
     check_chunk_budget,
     max_file_bytes,
-    max_request_bytes,
+    received_files,
     validate,
 )
 from backend.json_store import StoreError, StoreNotDurable
@@ -251,8 +251,13 @@ async def address_unknown(request: Request, exc: auth_throttle.AddressUnknown) -
     return JSONResponse(status_code=503, content=UNAVAILABLE_BODY, headers={"Retry-After": "60"})
 
 
+@app.exception_handler(admission.BodyRefused)
+async def body_refused(request: Request, exc: admission.BodyRefused) -> JSONResponse:
+    return JSONResponse(status_code=exc.status, content={"detail": exc.detail}, headers=exc.headers)
+
+
 @app.exception_handler(ratelimit.Limited)
-async def login_or_signup_limited(request: Request, exc: ratelimit.Limited) -> JSONResponse:
+async def too_many_attempts(request: Request, exc: ratelimit.Limited) -> JSONResponse:
     retry = ratelimit.retry_after_header(exc.wait_s)
     if exc.full:  # the limiter has no room: not this client's doing
         return JSONResponse(status_code=503, content=UNAVAILABLE_BODY, headers={"Retry-After": retry})
@@ -314,28 +319,14 @@ def _raise_if_database_down(error: Exception) -> None:
         raise unavailable from error
 
 
-app.add_middleware(
+app.add_middleware(admission.Admission)
+app.add_middleware(  # last, so outermost: a refusal needs its headers too
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-@app.middleware("http")
-async def limit_upload_size(request: Request, call_next):
-    """Refuse an oversized upload before its body is parsed and spooled to
-    disk. Only works when the client sends Content-Length; a reverse proxy
-    limit is the real backstop."""
-    if request.method == "POST" and request.url.path.endswith("/documents/files"):
-        length = request.headers.get("content-length")
-        if length and length.isdigit() and int(length) > max_request_bytes():
-            return JSONResponse(
-                status_code=413,
-                content={"detail": f"Upload too large: at most {guardrails.UPLOAD_MAX_FILES} files "
-                                   f"of {guardrails.UPLOAD_MAX_MB:g} MB each"},
-            )
-    return await call_next(request)
 
 
 SESSIONS_FILE = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
@@ -551,9 +542,10 @@ def _unauthorized(detail: str = "Not authenticated") -> HTTPException:
 
 def get_current_user(authorization: str | None = Header(default=None)) -> dict:
     """Resolve the bearer token to a user, or raise 401."""
-    if not authorization or not authorization.lower().startswith("bearer "):
+    token = bearer_token(authorization)
+    if token is None:
         raise _unauthorized()
-    user_id = decode_token(authorization[len("bearer "):].strip())
+    user_id = decode_token(token)
     if user_id is None:
         raise _unauthorized("Invalid or expired token")
     user = users.get_user_by_id(user_id)
@@ -1013,8 +1005,10 @@ STAGE_LABELS = {
 def chat(
     session_id: str,
     req: ChatRequest,
+    request: Request,
     user: dict = Depends(get_current_user),
 ):
+    admission.parsed(request)
     slot = chat_rate_limit(user)
     # One request per thread: a second one gets 409 at once (backend/thread_lock.py).
     try:
@@ -1248,8 +1242,10 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
 @app.post("/api/btw")
 def btw(
     req: BtwRequest,
+    request: Request,
     user: dict = Depends(get_current_user),
 ):
+    admission.parsed(request)
     slot = chat_rate_limit(user)
     try:
         _refuse_while_draining()
@@ -1360,12 +1356,38 @@ def get_documents(session_id: str, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=500, detail=LIST_FAILED) from None
 
 
-@app.post("/api/sessions/{session_id}/documents/files")
-def upload_files(
+def _may_upload(
     session_id: str,
-    files: list[UploadFile] = File(...),
     user: dict = Depends(get_current_user),
     _rate: None = Depends(ingest_rate_limit),
+) -> None:
+    """Everything that can refuse an upload without reading it."""
+    _refuse_while_draining()
+    _require_owned_session(session_id, user)
+
+
+async def _uploaded(request: Request, _allowed: None = Depends(_may_upload)) -> AsyncIterator[list[UploadFile]]:
+    """The files of an upload. A dependency, and not a File() parameter:
+    FastAPI would read that one before any check above."""
+    try:
+        async with received_files(request) as files:
+            if not files:
+                raise RequestValidationError([{"type": "missing", "loc": ("body", "files"), "msg": "", "input": None}])
+            yield files
+    except UploadRejected as e:
+        raise HTTPException(status_code=e.code, detail=str(e)) from None
+
+
+UPLOAD_FORM = {"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+    "type": "object", "required": ["files"],
+    "properties": {"files": {"type": "array", "items": {"type": "string", "format": "binary"}}}}}}}}
+
+
+@app.post("/api/sessions/{session_id}/documents/files", openapi_extra=UPLOAD_FORM)
+def upload_files(
+    session_id: str,
+    user: dict = Depends(get_current_user),
+    files: list[UploadFile] = Depends(_uploaded),
 ):
     # A plain def, so FastAPI runs it in its threadpool: parsing, embedding
     # and Qdrant writes block, and on the event loop they froze every user.
@@ -1409,9 +1431,11 @@ def _upload_files(session_id: str, files: list[UploadFile], guard: Callable[[], 
 def load_urls(
     session_id: str,
     req: UrlRequest,
+    request: Request,
     user: dict = Depends(get_current_user),
     _rate: None = Depends(ingest_rate_limit),
 ):
+    admission.parsed(request)
     with _ingesting(session_id, user) as guard:
         results = []
         for url in req.urls:
@@ -1432,9 +1456,11 @@ def load_urls(
 def load_arxiv_paper(
     session_id: str,
     req: ArxivRequest,
+    request: Request,
     user: dict = Depends(get_current_user),
     _rate: None = Depends(ingest_rate_limit),
 ):
+    admission.parsed(request)
     with _ingesting(session_id, user) as guard:
         try:
             docs = load_arxiv(req.query.strip())
