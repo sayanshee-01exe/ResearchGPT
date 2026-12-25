@@ -434,8 +434,8 @@ previous summary into `conversation_summary`. That summary is stored in the chec
   - only turns older than the window are left out; the turns that fit are still sent;
   - the answer goes on, and the answer step does not retry;
   - the next turn tries again;
-  - the reason is logged once, at WARNING, with the exception text (redacted, never the
-    conversation).
+  - the reason is logged once, at WARNING: the error's class, its place in the code, HTTP status
+    and API error code, never its text (it can quote the conversation).
 - The summary is written from conversation text, so it is treated as untrusted:
   - tags and `[Source: …]` citations are stripped and secrets redacted (`redact()`);
   - the model is asked for about 80% of `HISTORY_SUMMARY_MAX_WORDS`, each sentence tagged with
@@ -697,12 +697,33 @@ document carries a `warnings` list, shown in the Documents panel.
 A deterministic post-check (no extra LLM call) compares each citation with the titles of the
 documents actually retrieved: an unknown one becomes `[Source: X (unverified)]` and a note is
 appended, and an answer that cites nothing gets a note that it is not backed by a cited source.
-Every answer, streamed or final, is also filtered: API-key and token patterns (`sk-…`,
-`tvly-…`, GitHub and AWS keys, JWTs, `Bearer …`), the exact values of `OPENAI_API_KEY`,
-`TAVILY_API_KEY`, `QDRANT_API_KEY` and `JWT_SECRET` (when at least 16 characters), and the
-`<user_memory>`/`<skills>` markers are replaced with `[redacted]`. Streamed tokens are held
-back up to the next whitespace (at most 256 characters) so a secret split across chunks is
-still caught; the `done` event carries the checked final answer.
+
+**Redaction** ([backend/guardrails/output.py](backend/guardrails/output.py)). Chat and `/btw`
+answers, streamed or final, have these replaced with `[redacted]`:
+- the exact values of `OPENAI_API_KEY`, `TAVILY_API_KEY`, `QDRANT_API_KEY` and `JWT_SECRET`, when at
+  least 16 characters, whatever characters they contain (a value of whitespace only is ignored);
+- keys and tokens of these shapes, however long: `sk-`/`pk-`/`rk-`/`tvly-` and 16 or more
+  characters, GitHub `gh?_…`, AWS `AKIA…`, JWTs (`eyJ….eyJ…`), `Bearer` and 16 or more characters;
+- the `<user_memory>`/`<skills>` markers.
+
+It works the same however the text is cut into chunks. Text that may still become a secret is held
+back, about 1,040 characters at most while your own secrets are 256 or shorter and more with longer
+ones, however long the answer is. It is dropped if the answer fails. The same text is shown, sent in `done`, stored in the checkpoint and logged to
+memory. An event is redacted before any of it is shortened, and `graph_state` contains only the
+fields listed in `GRAPH_STATE_FIELDS` and `DOCUMENT_FIELDS` (`backend/api.py`): no user or chat ids
+and no file paths of the server.
+
+It is a safety net for known shapes, **not a general data-loss filter**:
+- not recognised: other providers' keys, passwords, `DATABASE_URL`, shorter keys, a lowercase
+  `bearer`, encoded or altered secrets, and `sk-`/`pk-`/`rk-` directly after a letter (so that
+  "task-oriented-dialogue-systems" stays readable);
+- a piece of one of your own secrets is caught only where the answer ends in its first 8 or more
+  characters; a shorter piece, or one in the middle of the text, stays visible;
+- names of those shapes are redacted too, such as `sk-learn-contrib-imbalanced`; a full stop right
+  after a JWT or a `Bearer` token goes with it;
+- **what is already stored is not changed.** Old answers and chat titles are redacted each time they
+  are read, but the original text is still in the checkpoints, `sessions.json` and their backups.
+  Your own messages are shown as you wrote them. If a key was ever in an answer, replace the key.
 
 **Uploads.** The upload endpoint runs in FastAPI's threadpool, so parsing and embedding a paper
 no longer freezes the server for other users. Only `.pdf`, `.txt` and `.md` files are accepted
@@ -718,11 +739,19 @@ is the file name's stem, never a path.
 `RATE_CHAT_CONCURRENT` answers streaming at once, and `RATE_INGEST_PER_HOUR` document loads per
 hour (each upload request, URL request or arXiv load counts once). Over a limit the API returns
 429 with a `Retry-After` header and the app shows how long to wait. Blocked messages still count,
-so the input guard cannot be probed at full speed. The counters live in the API process's memory:
+so the input guard cannot be probed at full speed. A request with an invalid body (422) takes no
+place among the running answers and does not count: it is refused before any model or storage work,
+but its body has been read and parsed by then (see the next paragraph). The counters live in the API process's memory:
 they reset on restart, and with several workers or replicas each keeps its own, so the real limit
 is multiplied. **Move them to Redis (or another shared store) before running more than one
 worker.** `RATE_LOGIN_*`, `RATE_SIGNUP_PER_HOUR`, `RATE_LIMITER_MAX_KEYS` and the proxy settings are
 checked at startup; an unusable value stops the app.
+
+**Request bodies have no size limit yet: do not open the app to the public before this is fixed.**
+Every JSON route, login included, reads and parses the whole body before it checks the login. A 96 MB
+body sent without an account took the process from 186 MB to 1.2 GB and held up all other requests
+for about a second. The upload size check covers file uploads only, and only when the client sends
+`Content-Length`. The fix is planned as a separate change (S1c).
 
 **Login and signup limits** ([backend/guardrails/auth_throttle.py](backend/guardrails/auth_throttle.py)).
 - An attempt is recorded before the password is checked, so parallel guesses can't pass the limit.
@@ -772,10 +801,16 @@ checked at startup; an unusable value stops the app.
    be inside them, and could name any address).
 
 **Error text.** A 422 names the field and the rule in fixed words and never repeats what was sent.
-Failures while listing or loading documents, or clearing memory, answer with fixed text; the log
-gets the operation, the error's class, its place in the code and any HTTP status, not its message.
-Other parts of the app (chat turns, memory, maintenance) still log exception text, some of it with
-only the pattern-based redaction, so treat the logs as private.
+Failures in a chat turn or `/btw`, while listing or loading documents, or clearing memory, answer
+with fixed text; the log gets the operation (with the chat's id), the error's class, its place in
+the code, any HTTP status and API error code, not its message or a traceback. Other parts of the app
+(background memory, locks, storage, maintenance) still log exception text, some of it with only the
+pattern-based redaction, so treat the logs as private.
+
+**How an answer ends.** A stream ends with exactly one `done` or `error`. The app shows an answer as
+finished only after `done`. If the stream stops without one, or the connection breaks, the partial
+text is replaced by a note to ask again; nothing is sent again by itself, and nothing that arrives
+after the end changes the answer.
 
 **One request per thread.** A chat request holds its thread's lock
 ([backend/thread_lock.py](backend/thread_lock.py)) until its turn has stopped. That means it
@@ -812,7 +847,7 @@ If the answer had already been written and only the clean-up was lost, that answ
 - Until the repair, `GET /messages` already shows the note (nothing is written), except while the
   thread is locked: then the turn is live.
 - The repaired turn sets `memory_debug.recovered_interrupted`. An error inside a turn ends the
-  stream with an `error` event; the details go to the log (redacted), never to the user.
+  stream with an `error` event; the log gets what failed, never the error's text.
 
 ---
 

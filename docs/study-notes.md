@@ -11,11 +11,11 @@ rewritten; a new PR adds a line at the top of the Changelog and its full entry b
 
 ## System map
 
-Current architecture, after PR S1b-1:
+Current architecture, after PR S1b-2a:
 
-1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events. Only a 401 drops the login token; a 503, 500 or network failure keeps it and shows a retry screen.
+1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events, and count as finished only after `done` (`frontend/src/answerStream.ts`). Only a 401 drops the login token; a 503, 500 or network failure keeps it and shows a retry screen.
 2. **Accounts and chat records**: `users.json` (JWT login) and `sessions.json`, both only through `backend/json_store.py`: every record checked, one lock per file across processes (at most 5 s wait), atomic saves with mode 0600. A damaged file is refused (503), never read as empty or overwritten. Login and signup are limited per client address before any password work (`backend/guardrails/auth_throttle.py`); a proxy's address header counts only from `RATE_TRUSTED_PROXIES`.
-3. **A chat turn**: input guard, rate limit, chat lock, then the LangGraph graph (`backend/rag_graph.py`).
+3. **A chat turn**: valid body, rate limit and slot, chat lock, input guard, then the LangGraph graph (`backend/rag_graph.py`). Every answer, chat or `/btw`, is redacted as it streams and before it is stored; `graph_state` is an allow-list.
 4. **Graph**: router, load_memory, then retrieve (agent + tools) / direct / verify claim / recall, then answer, then prune_history.
 5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. PDFs (and arXiv PDFs) are cleaned and split per section first (`backend/chunking.py`: running headers/footers and TOC blocks removed; `section`, `section_kind`, `page`/`page_end`, `doc_id` on every chunk). Every paper search asks for 3 × k candidates and keeps at most k: valid scores only, structural fragments out, a per-search cutoff (top − 0.15, floor 0.20), section ranking for limitation questions, contained duplicates of the same document out (`backend/retrieval_quality.py`); each search is numbered per turn and a chunk keeps every search's score (`origin_scores`). Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
 6. **Chat history**: LangGraph checkpoints in SQLite, or Postgres with `DATABASE_URL` (`backend/checkpointer.py`).
@@ -70,9 +70,11 @@ Current architecture, after PR S1b-1:
 | Guardrail | A check around the model: input filtering, output filtering, limits. |
 | Heartbeat | A periodic "am I still OK?" check; missing beats mean something is wrong. |
 | Hermetic test | A test that touches no real network, database or keys; same result on every machine. |
+| Holdback | Text a stream filter keeps back because it may still become a secret. |
 | Idempotent | Running it twice has the same effect as once (safe to retry). |
 | Inode | The file itself, behind its name. Renaming a new file over an old one keeps the name but changes the inode, and locks belong to the inode. |
 | Interrupted turn | A turn that died midway, leaving partial messages in the checkpoint. |
+| Interval union | Joining overlapping matches into one stretch before replacing anything. |
 | Lease (lock lease) | Proof that you hold a lock (here a `LockLease` object with a secret token). |
 | Legacy (unverified) fact | A fact stored before validation existed; kept, filtered at read time and shown as "(unverified)". |
 | Liveness probe | "Is the process alive?" (`/api/health`). Failing it means restart. |
@@ -110,6 +112,7 @@ Current architecture, after PR S1b-1:
 | Statement timeout | Postgres cancels a query that runs longer than this. |
 | Structural fragment | A chunk that is only structure (headings, TOC lines, report metadata) with no content; dropped before the cutoff. |
 | TCP keepalive | Small probes on an idle connection so a dead peer is noticed. |
+| Terminal event | The one event that says how a stream ended (`done` or `error`). |
 | TOC block | Three or more consecutive table-of-contents lines (title, dot leaders or wide gap, page number); removed at ingest. |
 | Trusted proxy | The reverse proxy whose client-address header the app believes, recognised by the address it connects from. |
 | TTL | Time to live: how long something counts as valid without renewal. |
@@ -124,6 +127,7 @@ Current architecture, after PR S1b-1:
 
 | PR | Date | Title |
 |---|---|---|
+| S1b-2a (branch) | 2026-12-25 | [S1b-2a: streaming redaction and honest endings](#pr-s1b-2a-streaming-redaction-and-honest-endings) |
 | S1b-1 (branch) | 2026-12-25 | [S1b-1: login limits and safe error text](#pr-s1b-1-login-limits-and-safe-error-text) |
 | S1a (branch) | 2026-12-25 | [S1a: storage safety and Docker skills](#pr-s1a-storage-safety-and-docker-skills) |
 | P2a-2a (branch) | 2026-12-15 | [P2a-2a: per-search retrieval filtering and search origins](#pr-p2a-2a-per-search-retrieval-filtering-and-search-origins) |
@@ -138,6 +142,215 @@ Current architecture, after PR S1b-1:
 | #3 | 2026-12-11 | [Guardrails and answer format](#pr-3-guardrails-and-answer-format) |
 | #2 | 2026-12-11 | [Memory follow-ups](#pr-2-memory-follow-ups) |
 | #1 | 2026-12-11 | [Long-term memory (semantic, episodic, procedural)](#pr-1-long-term-memory-semantic-episodic-procedural) |
+
+---
+
+## PR S1b-2a: streaming redaction and honest endings
+
+### 1. PR name, date, branch, commit
+- S1b-2a: redaction of streamed answers, clean events and history, `/btw` failures, answers that end early, slot order. S1b-2 was split: **S1b-2a (this PR)**, then S1b-2b (provider deadlines, shutdown and clean-up of `/btw`). 2026-12-25, not merged yet.
+- Branch `feature/s1b2-streaming-security`, from main `3d1ce3e` (contains S1a and S1b-1). Commit `9b38ec9` (code, tests, browser-test setting); the docs commit adds this entry.
+
+### 2. The problem it solves
+Each was reproduced on the old code first, with made-up secrets:
+1. A streamed answer could leak a key: a chunk of 256 or more characters ending inside it, a long JWT, one of our own secrets with a space in it, or an answer cut off inside one.
+2. `KEY_sk-…`, `ghp_…_x` and `AKIA…xyz` were not recognised, streamed or not.
+3. The `done` event carried raw text in `graph_state` (documents, messages, claim source, memory) and the chat's title, plus user and chat ids and temporary file paths. Texts were cut to 300 characters before anyone looked for secrets.
+4. `/btw` was not redacted at all, and a failure just stopped the stream.
+5. Old answers were shown as stored.
+6. A failed turn was logged with the provider's text, and with a full traceback at DEBUG.
+7. In the app, an answer that stopped halfway looked finished.
+8. Two requests with an invalid body used up both of a user's slots for two minutes.
+
+### 3. How it works
+- **One engine for stream and whole text** (`StreamRedactor`; `redact()` is one run of it). It finds every match on the *original* text, joins the ones that overlap, and only then replaces. So no replacement can uncover a piece of another secret, and what is streamed equals what is stored.
+- **Three parts per format:** the shortest text that is certainly a secret, what may follow it, and what may still *become* one. Text of the third kind is held back. Once a secret is certain, its marker is sent and the rest is dropped as it arrives, so length does not matter.
+- **Three operations:** `feed()`, `finish()` once on success, `abort()` on failure or cancellation. Only `finish()` releases held text. After either, nothing comes out. Each answer has its own.
+- **Events:** `graph_state` is built from a list of allowed fields. Every string inside is redacted, then cut. An entry whose *key* holds a secret is left out; of an unknown object only the type is shown.
+- **Storage:** the answer is redacted before the citation notes are added and again after, then stored. Old answers and titles are redacted when read; the stored text is not touched.
+- **Logs:** operation, error class, code line, HTTP status, and the API error code if it is one of eight known ones. No error text, no traceback, and of the guard model's reason only the word `llm`.
+- **Slots:** taken inside the endpoint, after the body is valid; given back if anything fails before the response exists.
+- **App:** `answerStream.ts` ends each answer exactly once: done, refused, failed, cut off, connection lost or cancelled. It keeps reading to the close, because only then is the chat free on the server.
+
+### 4. Key concepts
+Interval union, holdback, terminal event, allow-list, redaction on read.
+
+### 5. Files changed
+| File | Change |
+|---|---|
+| `backend/guardrails/output.py` | New engine, `describe_failure` |
+| `backend/api.py` | Allowed fields, clean events, history and titles; `/btw` errors; slot order; logs |
+| `backend/rag_graph.py`, `backend/context.py`, `backend/guardrails/input_guard.py` | Redact before the citation notes; logs without error text; guard reason redacted before it is cut |
+| `backend/followup.py` | An old answer is redacted before its list items are cut |
+| `frontend/src/answerStream.ts` | New: how an answer ends |
+| `frontend/src/pages/AppShell.tsx`, `types.ts` | Uses it; each answer is changed by its request's number, not "the last message" |
+| `playwright.config.ts` | Signup limit raised for the browser tests only: they all sign up from one address |
+| `tests/` | 3 new files, 7 updated |
+
+### 6. Design decisions
+- **One engine instead of patterns for whole text and a second version for streams.** Two versions had drifted apart. Since comparing them would prove little, the expected results are written by hand, and a frozen copy of the old patterns checks that nothing it caught gets through.
+- **Join, then replace.** Rejected: replacing own secrets first and formats second, where the first marker can hide the start of a format.
+- **Drop held text on failure.** The user loses at most a few words of an answer that failed anyway.
+- **Leave out keys that hold a secret.** Rejected: redacting them, since two could become the same key.
+- **Log a code, not the message.** This reverses M1a's choice to keep the API's error text in logs: it can quote the conversation. A retired model still shows as `NotFoundError … code model_not_found`.
+- **A cut-off answer is replaced, not kept with a note.** The server stored no such answer, so after a reload it would be gone.
+
+### 7. Failure modes and honest limits
+- **Not a general data-loss filter.** Not recognised: other providers' keys, passwords, `DATABASE_URL`, shorter keys, lowercase `bearer`, encoded or altered secrets, `sk-`/`pk-`/`rk-` directly after a letter.
+- **Not all partial leaks are prevented.** A piece of an own secret is caught only at the end of the answer and from 8 characters on.
+- **False positives:** names shaped like keys (`sk-learn-contrib-imbalanced`), 1,025 or more unbroken characters after `eyJ`, and a full stop right after a JWT or `Bearer` token.
+- **Own secrets under 16 characters are not protected**, as before. `JWT_SECRET` must have at least 32 at startup; the three API keys have no minimum.
+- **Old secrets stay in storage** (checkpoints, `sessions.json`, memory, backups). `/api/memory` and the user's own messages are shown as stored. Drafts of the search agent can stay in older checkpoints until they are pruned.
+- **A section title cut to 120 characters** when a paper was loaded could hold the start of a secret.
+- **What is kept between chunks does not grow with the answer.** With L the length of the longest own secret and S = max(64, L), the bound is max(1,038, 2 × (L + S) + 11) + 1 characters; the 1 is the last character already dealt with. That is 1,039 up to L = 256 and 12,012 for a secret of 3,000.
+  - It is an engineering bound, worked out from the rules and tested on random text; it is not formally proven. The first number is an unfinished JWT header, the other a memory marker with two runs of spaces. The number of own secrets does not matter: only the longest beginning at the end of the text is held.
+  - Measured, without the 1: 1,038 with ordinary secrets, 6,012 with one of 3,000.
+  - It counts the text one answer keeps between chunks. It says nothing about the process's memory: the chunk, the output, temporary copies and the rest of the app come on top.
+  - The first estimate, about 1,040 plus the longest secret, was wrong for long secrets.
+- **An own secret made only of whitespace is ignored.** It once made the kept text grow with the answer (found in the final review). No working credential loses protection: `JWT_SECRET` is stripped and needs 32 characters at startup, and any value with one visible character is still matched as before (140 such values tried, whole and streamed).
+- **P0, open: request bodies have no size limit**, on any JSON route, login included. The whole body is read and parsed *before* the login is checked, so no account is needed. Measured with bodies of numbers sent to `/api/btw` without a login, no `Content-Length`:
+
+  | Body | Peak memory (186 MB at start) | Other requests waited |
+  |---|---|---|
+  | 16 MB | 300 MB | 0.2 s |
+  | 48 MB | 573 MB | 0.6 s |
+  | 96 MB | 1,200 MB | 1.1 s |
+
+  - The base commit `3d1ce3e` gives the same numbers. The one size check covers file uploads only, and only when the client sends `Content-Length`.
+  - **This PR adds to the risk:** an invalid request from a logged-in user takes no slot, but no longer counts in the per-minute window either, so nothing limits how often it is sent.
+  - **Do not deploy publicly before S1c is done.**
+- **The app has no Stop button.** Cancelling is handled and tested, but today only the browser itself can cause it.
+- **Other logs** (background memory, locks, storage, maintenance) still contain error text.
+- **`/btw` is not fully safe yet:** if the client leaves before the response starts, its slot stays taken until the lease ends, and shutdown does not stop it (S1b-2b).
+- **Docker's FastAPI 0.120.4 and Starlette 0.49.3 were not tested.** Tested: 0.141.1 with 1.0.0, and 0.128.0 with 0.50.0, both with ASGI 2.3 and 2.4.
+
+### 8. Tests and mutation checks
+- **Default suite: 2104 passed**, 54 deselected (S1b-1: 2010). The 54 are the opt-in tests: 42 `postgres`, 12 `live`. Run as six processes over the 82 test files.
+- **One flaky lock test, not explained yet:** `test_two_cleanup_paths_at_once_release_exactly_once`. The first suite run on the committed code had 2103 passed and this one failed (`unlocks()` was 0, not 1); the rerun right after had 2104 passed. Repeated alone it failed 2 of 48 runs on main `3d1ce3e` and 1 of 48 here. This PR changes neither the lock nor the test. *Hypothesis, from reading the code only:* if shutdown gets there first, it closes the connection, which also frees the lock, and sends no unlock query. Whether the test or the lock is wrong is open until the guarantees of two clean-ups at once are checked (S1b-2b). The test is not changed, skipped or retried.
+- **On the old code** 17 of the 23 tests in `test_stream_security.py` fail, each run on its own; the other 6 guard what already worked.
+- **Redaction:** every hand-written case is checked whole, one character at a time and at every cut. 20,000 random texts in the suite, and 2.5 million in a separate run, made before the last review changed which own secrets count: nothing left that the old patterns catch, and streamed always equal to whole.
+- **Harmless text:** in 832,000 characters of this repository only the memory markers changed.
+- **Older versions:** the default suite ran on FastAPI 0.141.1 with Starlette 1.0.0. On 0.128.0 with 0.50.0 the 202 stream, slot, lock, shutdown and redaction tests pass.
+- **ASGI 2.3 and 2.4:** a probe of chat and `/btw` passes on both version pairs. It was a scratch check and is not in the repository, like the body-size measurements, the 2.5 million random texts and the mutations.
+- **Browser: 127 passed, 5 failed.** The 5 are in `delete-thread`: deleting a chat answers 502 because the test server has no Qdrant (connection refused). The same 5 fail on main. With Qdrant's in-memory mode, in a throwaway copy, all 11 tests of that file pass on both.
+- **Mutations: 66 of 66 killed** (53 backend, 13 frontend), in throwaway copies, against the test meant for each, with the reason read. In a first run three were not killed (a mutant that was never applied, a bound checked too late, a cut hidden by another rule) and one was killed for the wrong reason; tests and mutants were corrected and all were run again.
+
+| Mutation | Result |
+|---|---|
+| chat tokens not redacted | killed: `test_shown_sent_and_remembered_answer_are_the_same_redacted_text` (1 of 1) |
+| done answer not redacted | killed: `test_shown_sent_and_remembered_answer_are_the_same_redacted_text` (1 of 1) |
+| /btw tokens not redacted | killed: `test_btw_is_redacted_from_the_first_token` (1 of 1) |
+| configured secrets ignored | killed: `test_every_split_gives_the_text_written_by_hand` (16 of 43) |
+| only the first configured secret matched | killed: `test_every_split_gives_the_text_written_by_hand` (10 of 43) |
+| overlapping secrets: rest of the second left | killed: `test_every_split_gives_the_text_written_by_hand` (8 of 43) |
+| split configured secret not held back | killed: `test_every_split_gives_the_text_written_by_hand` (16 of 43) |
+| trailing configured prefix shown | killed: `test_every_split_gives_the_text_written_by_hand` (3 of 43) |
+| split known format not held back | killed: `test_every_split_gives_the_text_written_by_hand` (19 of 43) |
+| rest of a long secret shown | killed: `test_what_is_held_stays_bounded_and_the_work_linear` (4 of 9) |
+| space runs kept whole (unbounded) | killed: `test_what_is_held_stays_bounded_and_the_work_linear` (2 of 9) |
+| space runs shortened too far | killed: `test_a_secret_made_of_spaces_and_words_survives_the_shortening_of_spaces` (1 of 1) |
+| long token header released (old size limit) | killed: `test_what_is_held_stays_bounded_and_the_work_linear` (1 of 9) |
+| glued key prefixes missed | killed: `test_every_split_gives_the_text_written_by_hand` (2 of 43) |
+| technical words redacted | killed: `test_every_split_gives_the_text_written_by_hand` (2 of 43) |
+| adjacent secret of one kind missed | killed: `test_every_split_gives_the_text_written_by_hand` (2 of 43) |
+| abort keeps the text and stays open | killed: `test_nothing_held_is_sent_after_a_failure` (2 of 2) |
+| chat: held text sent after a failure | killed: `test_a_failure_mid_answer_sends_the_error_and_never_what_was_held` (1 of 1) |
+| /btw: held text sent after a failure | killed: `test_btw_failure_ends_in_one_error_and_no_done` (2 of 2) |
+| chat: not ended when the client leaves | killed: `test_a_client_that_leaves_ends_the_redaction_and_nothing_held_is_sent` (1 of 2) |
+| one redactor for every answer | killed: `test_the_next_answer_knows_nothing_of_a_failed_one` (1 of 2) |
+| document cut before redaction | killed: `test_the_graph_state_is_clean_at_every_depth_and_only_what_is_listed` (1 of 1) |
+| message cut before redaction | killed: `test_the_graph_state_is_clean_at_every_depth_and_only_what_is_listed` (1 of 1) |
+| guard reason cut before redaction | killed: `test_text_shortened_before_it_reaches_the_state_was_redacted_first` (1 of 1) |
+| old answer cut before redaction | killed: `test_text_shortened_before_it_reaches_the_state_was_redacted_first` (1 of 1) |
+| nested dictionary values not redacted | killed: `test_the_graph_state_is_clean_at_every_depth_and_only_what_is_listed` (1 of 1) |
+| nested list values not redacted | killed: `test_the_graph_state_is_clean_at_every_depth_and_only_what_is_listed` (1 of 1) |
+| secret in a key sent | killed: `test_the_graph_state_is_clean_at_every_depth_and_only_what_is_listed` (1 of 1) |
+| unexpected object shown | killed: `test_the_graph_state_is_clean_at_every_depth_and_only_what_is_listed` (1 of 1) |
+| unlisted state fields sent | killed: `test_the_graph_state_is_clean_at_every_depth_and_only_what_is_listed` (1 of 1) |
+| server path sent | killed: `test_the_graph_state_is_clean_at_every_depth_and_only_what_is_listed` (1 of 1) |
+| raw answer stored | killed: `test_a_new_answer_is_stored_redacted` (1 of 1) |
+| cut-off secret hidden by the citation note | killed: `test_a_new_answer_is_stored_redacted` (1 of 1) |
+| old answers read raw | killed: `test_an_old_answer_is_redacted_when_read_and_kept_as_stored` (1 of 1) |
+| title saved raw | killed: `test_a_chats_title_is_redacted_before_it_is_saved_and_when_it_is_listed` (1 of 1) |
+| old title listed raw | killed: `test_a_chats_title_is_redacted_before_it_is_saved_and_when_it_is_listed` (1 of 1) |
+| exception text logged | killed: `test_a_failure_mid_answer_sends_the_error_and_never_what_was_held` (3 of 3) |
+| traceback logged | killed: `test_a_failure_mid_answer_sends_the_error_and_never_what_was_held` (3 of 3) |
+| exception text sent by /btw | killed: `test_btw_failure_ends_in_one_error_and_no_done` (2 of 2) |
+| /btw done after a failure | killed: `test_btw_failure_ends_in_one_error_and_no_done` (2 of 2) |
+| chat slot taken before validation | killed: `test_a_request_that_never_runs_takes_no_slot` (1 of 1) |
+| /btw slot taken before validation | killed: `test_a_request_that_never_runs_takes_no_slot` (1 of 1) |
+| nothing given back when the response fails | killed: `test_a_failure_before_the_response_exists_gives_everything_back` (4 of 6) |
+| active count kept when the response fails | killed: `test_a_failure_before_the_response_exists_gives_everything_back` (1 of 6) |
+| lock kept when the execution fails | killed: `test_a_failure_before_the_response_exists_gives_everything_back` (1 of 6) |
+| frontend: incomplete stream treated as a finished answer | killed: the stream ends without done |
+| frontend: finished answer overwritten when the connection closes | killed: done, then the connection breaks |
+| frontend: late events applied after the end | killed: done, then late events |
+| frontend: reading stops at the end, not at the close | killed: done, then late events |
+| frontend: another request's answer changed | killed: every lifecycle test |
+| frontend: error event ignored | killed: an error event |
+| frontend: lost connection keeps the half answer | killed: the connection breaks midway |
+| frontend: cancellation shown as a lost connection | killed: cancelled midway |
+| frontend: refusal replaced by the cut-off text | killed: refused, and closed without done |
+| frontend: unknown event taken for done | killed: an event this page does not know |
+| frontend: page: `/btw` outcome not read | killed: a /btw error is shown as the error |
+| frontend: page: answer updated under the wrong request | killed: a cut-off answer says so, is not retried, and the next one works |
+| frontend: unreadable data taken for a lost connection | killed: unreadable data at the start |
+| a value of spaces only taken as a secret | killed: `test_what_is_held_never_passes_the_derived_bound_however_long_the_answer` (1 of 6) |
+| titles compared unredacted | killed: `test_a_paper_whose_title_looks_like_a_key_is_still_a_verified_citation` (1 of 1) |
+| a redacted title ends the citation early | killed: `test_a_paper_whose_title_looks_like_a_key_is_still_a_verified_citation` (1 of 1) |
+| any provider code logged | killed: `test_a_failure_is_described_without_its_text` (1 of 1) |
+| any provider status logged | killed: `test_a_failure_is_described_without_its_text` (1 of 1) |
+| classifier's text logged | killed: `test_a_blocked_message_gives_its_slot_back_and_logs_no_model_text` (1 of 1) |
+| AWS key missed after a lowercase letter | killed: `test_every_split_gives_the_text_written_by_hand` (1 of 43) |
+| secret right after another secret missed | killed: `test_every_split_gives_the_text_written_by_hand` (2 of 43) |
+
+### 9. How to verify by hand
+Synthetic data only; none of this reads `.env`, a real data file or a live service.
+```bash
+cd ResearchGPT
+export PYTHON_DOTENV_DISABLED=1 DEEPEVAL_TELEMETRY_OPT_OUT=YES
+uv run --offline python -m pytest -q tests/unit/test_stream_redaction.py tests/integration/test_stream_security.py
+
+uv run --offline python - <<'PY'
+import os
+os.environ["QDRANT_API_KEY"] = "correct horse; battery-staple 42!"  # made up
+from backend.guardrails.output import StreamRedactor
+def show(end, *pieces):
+    r = StreamRedactor()
+    print([r.feed(p) for p in pieces], repr(r.finish() if end == "finish" else r.abort() or ""))
+show("finish", "The key is sk-FAKE", "fake0123FAKEfake", "0123, ok")
+show("finish", "Ours: correct horse; bat", "tery-staple 42!.")
+show("finish", "Cut off: correct horse; bat")
+show("abort", "Failed: correct horse; bat")
+PY
+```
+Expected output:
+```
+['The key is ', '[redacted]', ', ok'] ''
+['Ours: ', '[redacted].'] ''
+['Cut off: '] '[redacted]'
+['Failed: '] ''
+```
+
+### 10. Interview talking points
+- Replace step by step and one replacement can hide the next secret; find everything first, then replace.
+- A stream filter needs three answers, not two: certain, harmless, and "I can't know yet".
+- Success and failure must end differently: held text is released only when the answer is complete.
+- Two implementations that agree can both be wrong; expected results written by hand cannot drift with the code.
+- Redacting on read hides a secret. It does not remove it.
+
+### 11. New glossary terms
+Holdback, interval union, terminal event.
+
+### Roadmap (nothing below is started)
+- **S1c: Request Admission and Body-Size Protection** (P0, before any public deployment; needs its own plan and approval). Pydantic, the frontend and `Content-Length` alone are not enough. It must cover:
+  - a limit enforced before JSON is parsed and before login, on the bytes that really arrive: chunked bodies, and a missing, invalid or false `Content-Length`;
+  - separate limits for JSON and for uploads, including all files of one upload together; bounded memory per request; uploads still work;
+  - 413 with fixed text; slow bodies; clients that leave during an upload; answers still stream;
+  - a frequency limit for invalid requests; a reverse-proxy limit as a second line, not the only one;
+  - tests with made-up requests of limited size.
+- **S1b-2b** (its design and its time limits need their own approval): inactivity timeouts and total deadlines for provider calls, also while no bytes arrive or they trickle in, and through retries (which must be bounded), Tavily and nested calls; stop a blocked call, close the provider, and only then give back its slot, exactly once; slot leases that cannot end while work goes on; `/btw` at shutdown and when the client leaves before the response starts; ASGI 2.3 and 2.4; the exact versions in the Docker image; why `test_two_cleanup_paths_at_once_release_exactly_once` sometimes fails, without hiding it.
+- **OPS-1**: build and run the image. **S2**: SSRF protection.
 
 ---
 
