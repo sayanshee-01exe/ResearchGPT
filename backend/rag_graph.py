@@ -23,6 +23,7 @@ from tavily import TavilyClient
 
 from backend import followup, memory
 from backend.context import REWRITE_ID_PREFIX, prepare_history, prune_removals
+from backend.deadlines import is_timeout, openai_options, web_search_session
 from backend.guardrails.format_check import check_length_limits, decide_length_mode
 from backend.guardrails.output import check_citations, describe_failure, redact
 from backend.guardrails.titles import clean_web_title
@@ -38,7 +39,7 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-llm = ChatOpenAI(model="gpt-5.4-mini")
+llm = ChatOpenAI(model="gpt-5.4-mini", **openai_options())
 
 
 # ── State ─────────────────────────────────────────────────────────────────────
@@ -470,7 +471,7 @@ def web_search(
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> list:
     """Search the web for current or supplementary information using Tavily."""
-    client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
+    client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"], session=web_search_session())
     results = client.search(optimized_query, max_results=max_results)
     origin = state.get("retrieval_origins", 0)
     if not results.get("results"):
@@ -552,10 +553,13 @@ QUERY_REWRITE_SYSTEM = (
 def _search_papers(state: RAGState, query: str) -> dict:
     """Paper search without the agent: the retrieval tool's search, as one
     attempt. A failed search is logged and counts as an attempt that found
-    nothing, so the turn ends in the usual "nothing found" reply."""
+    nothing, so the turn ends in the usual "nothing found" reply. One that
+    timed out ends the turn instead: nothing was looked at."""
     try:
         docs = _paper_search(state, query)
     except Exception as e:
+        if is_timeout(e):
+            raise
         logger.error("direct paper search failed: %s", describe_failure(e))
         docs = []
     return {
@@ -672,7 +676,7 @@ verification_llm = llm.with_structured_output(ClaimVerificationResult)
 
 def verify_claim_node(state: RAGState) -> dict:
     claim = state["messages"][-1].content
-    tavily_client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
+    tavily_client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"], session=web_search_session())
 
     # General web search for recent work superseding the claim
     general_results = tavily_client.search(

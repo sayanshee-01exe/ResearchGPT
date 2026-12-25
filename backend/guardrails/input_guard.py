@@ -15,6 +15,7 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
 from backend import guardrails
+from backend.deadlines import openai_options
 from backend.guardrails import patterns
 from backend.guardrails.output import describe_failure, redact
 
@@ -92,7 +93,7 @@ CLASSIFIER_SYSTEM = (
 )
 
 guard_llm = ChatOpenAI(
-    model=guardrails.GUARD_LLM_MODEL, timeout=guardrails.GUARD_LLM_TIMEOUT_S, max_retries=0
+    model=guardrails.GUARD_LLM_MODEL, **openai_options(guardrails.GUARD_LLM_TIMEOUT_S, retries=0)
 )
 
 

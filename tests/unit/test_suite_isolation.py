@@ -45,6 +45,21 @@ def test_an_outside_connection_is_blocked():
         socket.create_connection(("93.184.216.34", 443), timeout=1)  # never sent: refused before connect
 
 
+def test_an_outside_name_is_not_even_looked_up():
+    import socket
+
+    import pytest
+
+    lookups = [getattr(socket, name) for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr")]
+    # First: without the guard, the calls below would ask a DNS server.
+    assert all(hasattr(lookup, "__wrapped__") for lookup in lookups)
+    for lookup in lookups:
+        for name in ("provider.invalid", b"provider.invalid"):
+            with pytest.raises(RuntimeError, match="must not look up"):
+                lookup(name, *([443] if lookup is lookups[0] else []))
+    assert socket.getaddrinfo("127.0.0.1", 443) and socket.getaddrinfo("localhost", 443)
+
+
 def test_memory_code_uses_the_in_memory_qdrant_it_is_given(fake_backends):
     from backend.memory import vectors
 

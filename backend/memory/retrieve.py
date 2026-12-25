@@ -10,6 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 import httpx
 
+from backend.deadlines import submit
 from backend.guardrails.format_check import detect_length
 from backend.memory import MEMORY_MAX_CHARS, MEMORY_TIMEOUT_S, policy, store, vectors
 from backend.memory.skills import Skill, select_skills
@@ -206,8 +207,8 @@ def recall(
     timeout = MEMORY_TIMEOUT_S if timeout is None else timeout
     deadline = time.monotonic() + timeout
     futures = [
-        _executor.submit(select_skills, route, query),
-        _executor.submit(_stored_memory, user_id, session_id),
+        submit(_executor, select_skills, route, query),
+        submit(_executor, _stored_memory, user_id, session_id),
     ]
     skills_future, stored_future = futures
 
@@ -225,10 +226,10 @@ def recall(
     facts, episodes, fallback = [], [], {}
     if hint_facts or has_episodes:
         try:
-            futures.append(_executor.submit(vectors.embed, query, embeddings))
+            futures.append(submit(_executor, vectors.embed, query, embeddings))
             vector = _result(futures[-1], deadline)
-            futures.append(_executor.submit(fetch_facts, user_id, vector, client=client))
-            futures.append(_executor.submit(fetch_episodes, user_id, session_id, vector, client=client))
+            futures.append(submit(_executor, fetch_facts, user_id, vector, client=client))
+            futures.append(submit(_executor, fetch_episodes, user_id, session_id, vector, client=client))
             facts = _result(futures[-2], deadline)
             episodes = _result(futures[-1], deadline)
         except Exception as e:

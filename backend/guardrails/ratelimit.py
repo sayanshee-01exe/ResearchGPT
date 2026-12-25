@@ -122,52 +122,38 @@ def reserve(*rules: tuple[SlidingWindowLimiter, Hashable, int, float]) -> list[R
 
 
 class ConcurrencyLimiter:
-    """At most `limit` leases held at once per key. A lease expires after
-    `lease_s` even if never released, so a stream that dies without running
-    its cleanup cannot lock a user out for good."""
+    """At most `limit` slots held at once per key. A slot never expires: it is
+    its owner's until released, however long the work takes, or a stuck
+    request would let its user start one more. So whoever acquires one must
+    release it on every path; a restart is the only other way out."""
 
-    def __init__(self, clock=time.monotonic):
-        self.clock = clock
-        self._leases: dict[str, dict[str, float]] = {}
+    def __init__(self):
+        self._slots: dict[str, set[str]] = {}
         self._lock = threading.Lock()
 
-    def acquire(self, key: str, limit: int, lease_s: float) -> tuple[str | None, float]:
-        """(lease id, 0) on success, or (None, seconds until a lease frees)."""
-        now = self.clock()
+    def acquire(self, key: str, limit: int) -> str | None:
+        """The slot's id, or None when the key (or the table) is full."""
         with self._lock:
-            for old in list(islice(self._leases, SWEEP_MAX)):
-                if max(self._leases[old].values()) > now:
-                    break
-                del self._leases[old]
-            leases = self._leases.get(key, {})
-            for lease, expires in list(leases.items()):
-                if expires <= now:
-                    del leases[lease]
-            if len(leases) >= limit:
-                return None, min(leases.values()) - now
-            self._leases.pop(key, None)
-            if len(self._leases) >= MAX_KEYS:
-                return None, lease_s
-            self._leases[key] = leases  # least recently acquired first
-            lease = uuid.uuid4().hex
-            leases[lease] = now + lease_s
-            return lease, 0.0
+            slots = self._slots.get(key, set())
+            if len(slots) >= limit or (not slots and len(self._slots) >= MAX_KEYS):
+                return None
+            slot = uuid.uuid4().hex
+            self._slots[key] = slots | {slot}
+            return slot
 
-    def release(self, key: str, lease: str) -> None:
+    def release(self, key: str, slot: str) -> None:
         with self._lock:
-            leases = self._leases.get(key, {})
-            leases.pop(lease, None)
-            if not leases:
-                self._leases.pop(key, None)
+            left = self._slots.pop(key, set()) - {slot}
+            if left:
+                self._slots[key] = left
 
     def held(self, key: str) -> int:
-        now = self.clock()
         with self._lock:
-            return sum(1 for expires in self._leases.get(key, {}).values() if expires > now)
+            return len(self._slots.get(key, ()))
 
     def reset(self) -> None:
         with self._lock:
-            self._leases.clear()
+            self._slots.clear()
 
 
 def retry_after_header(seconds: float) -> str:

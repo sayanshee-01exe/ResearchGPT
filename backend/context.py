@@ -35,6 +35,7 @@ from langchain_core.messages.utils import count_tokens_approximately
 import openai
 from langchain_openai import ChatOpenAI
 
+from backend.deadlines import openai_options, submit
 from backend.guardrails.output import CITATION_RE, UNCITED_NOTE, UNVERIFIED_NOTE, describe_failure, redact
 from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE
 
@@ -330,9 +331,7 @@ def make_summary_llm(**client_options) -> ChatOpenAI:
     return ChatOpenAI(
         model=SUMMARY_MODEL,
         reasoning_effort=SUMMARY_REASONING_EFFORT,
-        timeout=HISTORY_SUMMARY_TIMEOUT_S,
-        max_retries=0,
-        **client_options,
+        **{**openai_options(HISTORY_SUMMARY_TIMEOUT_S, retries=0), **client_options},
     )
 
 
@@ -443,7 +442,7 @@ def summarize(
             f"New turns:\n{_transcript(turns, first_number)}",
         },
     ]
-    future = _executor.submit(summary_llm.invoke, request)
+    future = submit(_executor, summary_llm.invoke, request)
     return clean_summary(future.result(timeout=HISTORY_SUMMARY_TIMEOUT_S).content)
 
 

@@ -33,6 +33,7 @@ from openai import APIStatusError, BadRequestError, ContentFilterFinishReasonErr
 from pydantic import ValidationError
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
+from backend.deadlines import openai_options
 from backend.guardrails.output import describe_error
 from backend.memory import (
     MEMORY_CONSOLIDATE_AFTER_HOURS,
@@ -46,7 +47,7 @@ from backend.models import EpisodeSummary, ExtractedFact, ExtractedFacts, FactRe
 
 logger = logging.getLogger(__name__)
 
-memory_llm = ChatOpenAI(model=MEMORY_MODEL)
+memory_llm = ChatOpenAI(model=MEMORY_MODEL, **openai_options())
 
 DUPLICATE_THRESHOLD = 0.92
 RELATED_THRESHOLD = 0.75
@@ -178,8 +179,8 @@ def _lock_for(user_id: str) -> threading.Lock:
 # Consolidation runs in the background, so a transient Qdrant error is worth
 # waiting out instead of leaving the turns for the next trigger.
 
-QDRANT_RETRIES = 3
-QDRANT_BACKOFF_S = 0.5  # then 1s, 2s
+QDRANT_RETRIES = 1  # the only retry: the client's transport does none
+QDRANT_BACKOFF_S = 0.5
 _sleep = time.sleep  # patched in tests
 
 

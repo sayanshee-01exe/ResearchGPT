@@ -408,6 +408,8 @@ def guard_writes(saver: Any, locks: Any) -> Any:
         @functools.wraps(method)  # keeps the signature: LangGraph inspects put_writes for task_path
         def call(config, *args, **kwargs):
             lease = lease_of(config)
+            if lease.work is not None:
+                lease.work.check_write()
             with locks.write_slot(lease.session_id, lease.token):
                 return method(config, *args, **kwargs)
 

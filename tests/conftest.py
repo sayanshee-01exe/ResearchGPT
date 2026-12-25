@@ -7,7 +7,10 @@ already set, so these win over a real .env and no test can reach a real
 service by accident.
 """
 
+import functools
+import ipaddress
 import os
+import socket
 import tempfile
 from pathlib import Path
 
@@ -49,7 +52,6 @@ os.environ.update({
     "RATE_CHAT_PER_MIN": "20",
     "RATE_INGEST_PER_HOUR": "10",
     "RATE_CHAT_CONCURRENT": "2",
-    "RATE_CHAT_LEASE_S": "120",
     "RATE_LOGIN_FAILURES": "10",
     "RATE_LOGIN_IP_FAILURES": "50",
     "RATE_SIGNUP_PER_HOUR": "20",
@@ -86,6 +88,13 @@ os.environ.update({
     "HISTORY_LAST_TURN_MAX_TOKENS": "1500",
     "THREAD_LOCK_TTL_S": "300",
     "CHAT_TTL_DAYS": "0",
+    "CHAT_TURN_DEADLINE_S": "180",
+    "CHAT_BTW_DEADLINE_S": "90",
+    "CHAT_TITLE_DEADLINE_S": "5",
+    "PROVIDER_CONNECT_TIMEOUT_S": "5",
+    "PROVIDER_IDLE_TIMEOUT_S": "45",
+    "PROVIDER_CALL_DEADLINE_S": "90",
+    "PROVIDER_RETRIES": "1",
     "DB_POOL_MAX": "4",
     "DB_POOL_TIMEOUT_S": "5",
     "DB_CONNECT_TIMEOUT_S": "5",
@@ -135,6 +144,32 @@ EMBED_DIM = 64
 # because pytest-socket lifts its restrictions at each teardown.
 ALLOWED_HOSTS = ["127.0.0.1", "::1", "localhost"]
 socket_allow_hosts(ALLOWED_HOSTS, allow_unix_socket=True)
+
+
+# pytest-socket refuses the connection, but by then the name may have been
+# looked up, which asks a DNS server outside. So names are refused too.
+class LookupNotAllowed(RuntimeError):
+    pass
+
+
+_lookups_allowed = False  # only by real_llm
+
+
+def _guarded_lookup(real):
+    @functools.wraps(real)
+    def lookup(host, *args, **kwargs):
+        name = host.decode() if isinstance(host, bytes) else host
+        if not (_lookups_allowed or name in (None, "", *ALLOWED_HOSTS)):
+            try:
+                ipaddress.ip_address(name)
+            except ValueError:
+                raise LookupNotAllowed(f"the default suite must not look up {name!r}") from None
+        return real(host, *args, **kwargs)
+    return lookup
+
+
+for _name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr"):
+    setattr(socket, _name, _guarded_lookup(getattr(socket, _name)))
 
 
 @pytest.fixture(autouse=True)
@@ -389,4 +424,5 @@ def real_llm(monkeypatch):
     if not key:
         pytest.skip("no OPENAI_API_KEY in .env")
     pytest_socket._remove_restrictions()  # what pytest-socket itself does at teardown
+    monkeypatch.setitem(globals(), "_lookups_allowed", True)
     monkeypatch.setattr(rag_graph, "llm", ChatOpenAI(model=rag_graph.llm.model_name, api_key=key))

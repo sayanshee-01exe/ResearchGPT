@@ -45,6 +45,6 @@ MEMORY_EMBED_TIMEOUT_S = float(os.environ.get("MEMORY_EMBED_TIMEOUT_S", "2"))
 # Consolidation runs in the background with no deadline, so it can afford to
 # wait and retry rather than leave turns unconsolidated.
 MEMORY_CONSOLIDATE_EMBED_TIMEOUT_S = 30
-MEMORY_CONSOLIDATE_EMBED_RETRIES = 2
+MEMORY_CONSOLIDATE_EMBED_RETRIES = 1
 
 FACT_CATEGORIES: tuple[str, ...] = get_args(FactCategory)

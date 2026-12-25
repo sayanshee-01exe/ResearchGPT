@@ -5,6 +5,7 @@ Config lives here so every guardrail module reads the same values and tests
 can monkeypatch one place.
 """
 
+import logging
 import os
 
 from dotenv import load_dotenv
@@ -42,5 +43,7 @@ UPLOAD_MAX_CHUNKS_PER_SESSION = int(os.environ.get("UPLOAD_MAX_CHUNKS_PER_SESSIO
 RATE_CHAT_PER_MIN = int(os.environ.get("RATE_CHAT_PER_MIN", "20"))  # chat + /btw
 RATE_INGEST_PER_HOUR = int(os.environ.get("RATE_INGEST_PER_HOUR", "10"))  # files, URLs, arXiv
 RATE_CHAT_CONCURRENT = int(os.environ.get("RATE_CHAT_CONCURRENT", "2"))  # streams at once
-# A chat slot frees itself after this long even if its stream never cleaned up.
-RATE_CHAT_LEASE_S = float(os.environ.get("RATE_CHAT_LEASE_S", "120"))
+if os.environ.get("RATE_CHAT_LEASE_S"):
+    logging.getLogger(__name__).warning(
+        "RATE_CHAT_LEASE_S is set but no longer used: a chat slot is kept until its answer has stopped. Remove it."
+    )
