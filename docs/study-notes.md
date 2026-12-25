@@ -11,17 +11,17 @@ rewritten; a new PR adds a line at the top of the Changelog and its full entry b
 
 ## System map
 
-Current architecture, after PR S1a:
+Current architecture, after PR S1b-1:
 
 1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events. Only a 401 drops the login token; a 503, 500 or network failure keeps it and shows a retry screen.
-2. **Accounts and chat records**: `users.json` (JWT login) and `sessions.json`, both only through `backend/json_store.py`: every record checked, one lock per file across processes (at most 5 s wait), atomic saves with mode 0600. A damaged file is refused (503), never read as empty or overwritten.
+2. **Accounts and chat records**: `users.json` (JWT login) and `sessions.json`, both only through `backend/json_store.py`: every record checked, one lock per file across processes (at most 5 s wait), atomic saves with mode 0600. A damaged file is refused (503), never read as empty or overwritten. Login and signup are limited per client address before any password work (`backend/guardrails/auth_throttle.py`); a proxy's address header counts only from `RATE_TRUSTED_PROXIES`.
 3. **A chat turn**: input guard, rate limit, chat lock, then the LangGraph graph (`backend/rag_graph.py`).
 4. **Graph**: router, load_memory, then retrieve (agent + tools) / direct / verify claim / recall, then answer, then prune_history.
 5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. PDFs (and arXiv PDFs) are cleaned and split per section first (`backend/chunking.py`: running headers/footers and TOC blocks removed; `section`, `section_kind`, `page`/`page_end`, `doc_id` on every chunk). Every paper search asks for 3 × k candidates and keeps at most k: valid scores only, structural fragments out, a per-search cutoff (top − 0.15, floor 0.20), section ranking for limitation questions, contained duplicates of the same document out (`backend/retrieval_quality.py`); each search is numbered per turn and a chunk keeps every search's score (`origin_scores`). Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
 6. **Chat history**: LangGraph checkpoints in SQLite, or Postgres with `DATABASE_URL` (`backend/checkpointer.py`).
 7. **Working memory** (`backend/context.py`, `backend/followup.py`): token budgets, rolling summary, "the first one" resolution.
 8. **Long-term memory** (`backend/memory/`; the `skills/` folder ships in the Docker image, and missing skills are logged at startup): facts, session summaries and skills in SQLite (truth, schema v1) + Qdrant (index), consolidated in the background. A fact passes a deterministic gate (`policy.py`) and a logical validator (`validate.py`) before it is stored with its slots and provenance; failed turns back off and are abandoned after about a day.
-9. **Safety**: guardrails (untrusted content, citation check, redaction, upload limits); memory as untrusted data (instruction-like facts dropped at write and read, legacy facts marked, fenced blocks under `MEMORY_DATA_RULE`); the chat lock with guarded checkpoint writes; repair of interrupted turns.
+9. **Safety**: guardrails (untrusted content, citation check, redaction, upload limits, bounded rate limits); fixed text for invalid requests and loading failures; memory as untrusted data (instruction-like facts dropped at write and read, legacy facts marked, fenced blocks under `MEMORY_DATA_RULE`); the chat lock with guarded checkpoint writes; repair of interrupted turns.
 10. **Operations**: maintenance CLI (prune, expire, `--retry-abandoned-memory`; with SQLite it refuses `--apply` while the API holds the shared maintenance lock, and `--expire-chats` refuses a damaged `sessions.json`), shutdown bounded by one deadline, `/api/health` (liveness) and `/api/ready` (readiness), Docker image, Railway; per-process limits still need one host.
 11. **Deletes**: mark first, then papers, checkpoint and memory; any failed part keeps the chat marked and hidden (502) until a retry finishes it.
 
@@ -57,6 +57,7 @@ Current architecture, after PR S1a:
 | Document identity | Whether two chunks come from the same document: same title plus the same `doc_id` or source file. A title alone never decides; unknown keeps both. |
 | Draining | Shutdown phase where the server refuses new work (503) and lets running work finish. |
 | Dry run | Show what a command would change without changing anything. |
+| Dummy hash | A valid password hash that belongs to nobody, checked when an email has no account, so login takes as long either way. |
 | Durability | Whether a statement is a lasting trait or standing preference, not a request about the current answer. |
 | Durable write (fsync) | Asking the disk to really store data before going on. The file's content and its folder entry (the rename) are flushed separately. |
 | Embedding | A vector of numbers representing text meaning; similar texts have nearby vectors. |
@@ -91,6 +92,7 @@ Current architecture, after PR S1a:
 | Recovery | Repairing a checkpoint left by an interrupted turn so the chat works again. |
 | Redaction | Replacing secrets (API keys, tokens) with `[redacted]` before output or logs. |
 | Relevance cutoff (margin + floor) | Keep a chunk only if its score is close to its own search's best (margin) and not too low overall (floor). |
+| Reservation / refund | Count an attempt before doing the work, and take back exactly that one if it should not count. |
 | Retrieval origin | The number of the search (this turn) that found a chunk; `origin_scores` keeps each search's own score. |
 | Retry-After | HTTP header telling the client how many seconds to wait before retrying (with 429 or 503). |
 | Rolling summary | A summary that is updated as old turns fall out of the window, never summarising a turn twice. |
@@ -109,6 +111,7 @@ Current architecture, after PR S1a:
 | Structural fragment | A chunk that is only structure (headings, TOC lines, report metadata) with no content; dropped before the cutoff. |
 | TCP keepalive | Small probes on an idle connection so a dead peer is noticed. |
 | TOC block | Three or more consecutive table-of-contents lines (title, dot leaders or wide gap, page number); removed at ingest. |
+| Trusted proxy | The reverse proxy whose client-address header the app believes, recognised by the address it connects from. |
 | TTL | Time to live: how long something counts as valid without renewal. |
 | Unconfirmed write | The new file is in place, but the disk did not confirm the rename; reported as "may have been saved", never as "nothing changed". |
 | Untrusted content | Text from documents, web results or tools; shown to the model as data, never as instructions. |
@@ -121,6 +124,7 @@ Current architecture, after PR S1a:
 
 | PR | Date | Title |
 |---|---|---|
+| S1b-1 (branch) | 2026-12-25 | [S1b-1: login limits and safe error text](#pr-s1b-1-login-limits-and-safe-error-text) |
 | S1a (branch) | 2026-12-25 | [S1a: storage safety and Docker skills](#pr-s1a-storage-safety-and-docker-skills) |
 | P2a-2a (branch) | 2026-12-15 | [P2a-2a: per-search retrieval filtering and search origins](#pr-p2a-2a-per-search-retrieval-filtering-and-search-origins) |
 | P2a-1 (branch) | 2026-12-15 | [P2a-1: section-aware chunking and scored search](#pr-p2a-1-section-aware-chunking-and-scored-search) |
@@ -134,6 +138,190 @@ Current architecture, after PR S1a:
 | #3 | 2026-12-11 | [Guardrails and answer format](#pr-3-guardrails-and-answer-format) |
 | #2 | 2026-12-11 | [Memory follow-ups](#pr-2-memory-follow-ups) |
 | #1 | 2026-12-11 | [Long-term memory (semantic, episodic, procedural)](#pr-1-long-term-memory-semantic-episodic-procedural) |
+
+---
+
+## PR S1b-1: login limits and safe error text
+
+### 1. PR name, date, branch, commit
+- S1b-1: login and signup limits, login timing, 422 bodies and raw error text. S1b was split: **S1b-1 (this PR)**, then S1b-2 (streaming redaction, `/btw`, timeouts). 2026-12-25, not merged yet.
+- Branch `feature/s1b1-auth-api-errors`, from main `99dd19c` (contains S1a). Commit `aa4159d` (code, tests, Dockerfile, `.env.example`); the docs commit adds this entry.
+
+### 2. The problem it solves
+Each was reproduced on the old code first, with synthetic data:
+1. Passwords could be guessed without limit (20 wrong logins, then the right one worked).
+2. Login answered in 1 ms for an unknown email and in 168 ms for a real one, so timing told who has an account.
+3. The rate limiter never removed a key: 20,001 kept after all had expired.
+4. An invalid signup or login got its own password back in the 422 body (5 of 6 cases tried).
+5. Five endpoints sent an exception's own text to the browser: a fake API key, internal host and file path all came through.
+
+### 3. How it works
+- **Login:** find the client address, reserve one attempt under three limits at once (account + address, address, all logins from the address), check the password, then refund the first two unless the password was wrong. Refused means nothing was recorded. The third limit, 200 admitted logins per address (4 × the 50), is never refunded: it bounds the bcrypt work that successes and storage failures would otherwise get for free. Each entry expires after 15 minutes.
+- **Client address:** the socket peer. A header counts only if the peer is in `RATE_TRUSTED_PROXIES` and sent exactly one valid address. Otherwise 503. IPv6 counts per /64; `::ffff:1.2.3.4` is `1.2.3.4`.
+- **Limiter:** at most 10,000 keys. Expired ones are removed, at most 100 per call. When full of active keys, new keys are refused (503).
+- **422:** built from a table of our own messages by error type. Locations stop at the first name that is not one of our fields.
+- **Failures:** the client gets fixed text; the log gets operation, error class, code line and HTTP status. The "looks like AI instructions" log line names the chat, no longer the link or file name.
+
+### 4. Key concepts
+Reservation and refund, trusted proxy, dummy hash, fail closed, sliding window.
+
+### 5. Files changed
+| File | Change |
+|---|---|
+| `backend/guardrails/auth_throttle.py` | New: client address, settings, login and signup limits |
+| `backend/guardrails/ratelimit.py` | Bounded tables, `reserve()` over several limits, `Reservation.refund()` |
+| `backend/api.py` | Limits in login and signup, 422 handler, fixed error texts, `_log_failure` |
+| `backend/users.py`, `backend/auth.py` | Unknown emails check `DUMMY_HASH` |
+| `backend/paper_loader.py`, `backend/guardrails/uploads.py` | `PaperNotFound`; no user text in upload refusals |
+| `Dockerfile` | `--no-proxy-headers` |
+| `.env.example`, `README.md`, `DOCKER_GUIDE.md` | Settings, client address, what to verify |
+| `tests/` | 3 new files, 4 extended |
+
+### 6. Design decisions
+- **Refuse when the address is unknown.** Rejected: skipping the limit, which any missing header would switch off.
+- **Refuse newcomers when the table is full.** Rejected: dropping the oldest key, since a flood of new keys would then wipe an attacker's count.
+- **No account-wide lock.** Rejected: it lets anyone lock an owner out.
+- **Refund one attempt, never clear the history,** so a success does not erase wrong guesses made meanwhile.
+- **Messages by error type, not cleaned-up exception text.** Rejected: removing only `input`; validator messages and field names can quote the input too.
+
+### 7. Failure modes and honest limits
+- **Not ready for public production.** The points below are open.
+- **Railway is not verified:** neither that it overwrites a forged header, nor which addresses its proxy uses. Until the README's checks are done and both proxy settings are set, all its users share one limit: 50 wrong passwords from anyone block every login for up to 15 minutes.
+- **Signup still answers 409** for a registered email, so accounts can still be found there.
+- Guesses spread over many addresses are not limited per account.
+- **Nothing bounds the password checks running at once over all addresses,** so many addresses can still exhaust the CPU. The 200-login limit is per address and is not protection against that.
+- **Other logs** (chat turns, memory, maintenance) still contain exception text, some with only pattern-based redaction.
+- Someone with thousands of addresses can fill the table and keep newcomers out for a while.
+- Limits live in one process: a restart clears them, more workers multiply them.
+- The Docker image was not built or run, and its FastAPI and Starlette versions (0.120.4, 0.49.3) are older than the tested ones (0.141.1, 1.0.0).
+- Streaming redaction is still defective (S1b-2), and links are not yet safe against SSRF (S2).
+
+### 8. Tests and mutation checks
+- **Default suite: 2010 passed**, 54 deselected (S1a: 1898 passed). The 54 are the opt-in tests: 42 `postgres`, 12 `live`. Run as six processes, each with every sixth of the 80 test files: `python -m pytest -q --no-header -p no:warnings -p no:cacheprovider --tb=short <files>`. `--collect-only` on the plain command gives the same counts.
+- **Concurrency:** 30 parallel wrong logins, exactly 10 password checks.
+- **Browser: 17 passed,** only `auth-pages` (11) and `auth-recovery` (6), against a local backend with synthetic data. The 429 is a mocked answer: it shows what the page does (message shown, form usable, no request sent on its own after `Retry-After`), not how a deployed login behaves. The rest of the browser suite was not run.
+- **The commit is what was tested:** the SHA-256 of all 16 files was recorded before the runs and matches the committed ones.
+- **Mutations: 54 of 54 killed,** none equivalent. Each ran in a throwaway copy, compiled first, against the test meant for it, with every target test passing unmutated and the reason read; the sources never changed. Three survived a first run (a late refund, refusals that extend the wait, an echoed file extension) and one was killed for the wrong reason; the tests and that mutant were corrected and all were run again.
+
+| Mutation | Result |
+|---|---|
+| missing address disables throttling | killed: `test_an_unknown_address_is_refused_never_unlimited` (3 of 3) |
+| missing header falls back to the proxy, unlimited per client | killed: `test_a_missing_malformed_or_repeated_header_is_refused` (9 of 9) |
+| forwarded header accepted from any peer | killed: `test_a_direct_connection_cannot_use_the_proxys_header` (1 of 1) |
+| first X-Forwarded-For entry trusted without a proxy | killed: `test_rotating_a_forged_header_does_not_escape_the_limit` (1 of 2) |
+| repeated header accepted | killed: `test_a_missing_malformed_or_repeated_header_is_refused` (2 of 9) |
+| peer rewritten by uvicorn trusted | killed: `test_a_peer_that_uvicorn_rewrote_is_refused_not_trusted_twice` (2 of 2) |
+| uvicorn proxy headers left on in the image | killed: `test_uvicorn_never_replaces_the_peer_address` (1 of 1) |
+| wildcard proxy accepted | killed: `test_unsafe_or_incomplete_proxy_settings_stop_startup` (3 of 9) |
+| IPv4-mapped IPv6 not normalized | killed: `test_addresses_are_normalized_and_ipv6_grouped` (1 of 5) |
+| IPv6 not grouped by /64 | killed: `test_addresses_are_normalized_and_ipv6_grouped` (3 of 5) |
+| diagnostics flood the log | killed: `test_diagnostics_are_sanitized_and_do_not_flood` (1 of 1) |
+| limits not validated at startup | killed: `test_unusable_limits_stop_startup` (15 of 15) |
+| active histories evicted during a key flood | killed: `test_a_key_flood_never_erases_an_active_history` (1 of 1) |
+| the same, seen through login | killed: `test_a_full_table_refuses_new_clients_and_forgets_nobody` (1 of 1) |
+| no cap on keys | killed: `test_a_key_flood_never_erases_an_active_history` (1 of 1) |
+| expired keys never removed | killed: `test_expired_keys_are_removed_a_bounded_number_at_a_time` (1 of 1) |
+| clean-up unbounded | killed: `test_expired_keys_are_removed_a_bounded_number_at_a_time` (1 of 1) |
+| slot keys never removed | killed: `test_slot_keys_are_bounded_and_removed` (1 of 1) |
+| attempt recorded after bcrypt | killed: `test_parallel_wrong_logins_never_check_more_than_the_limit` (1 of 1) |
+| one limit records although another refuses | killed: `test_a_request_is_admitted_by_every_limit_or_recorded_by_none` (1 of 1) |
+| check and record not atomic | killed: `test_parallel_wrong_logins_never_check_more_than_the_limit` (1 of 1) |
+| success clears the whole account history | killed: `test_a_success_returns_its_own_attempt_and_no_other` (1 of 1) |
+| refund applied twice | killed: `test_a_refund_removes_only_its_own_attempt_and_only_once` (1 of 1) |
+| refund ignores its own time | killed: `test_a_refund_removes_only_its_own_attempt_and_only_once` (1 of 1) |
+| storage failure not refunded | killed: `test_a_storage_failure_is_a_503_that_is_not_a_wrong_password` (1 of 1) |
+| success not refunded | killed: `test_a_success_returns_its_own_attempt_and_no_other` (1 of 1) |
+| wrong password refunded | killed: `test_ten_wrong_passwords_block_that_address_but_not_the_owner_elsewhere` (1 of 1) |
+| refused attempts extend the wait | killed: `test_refused_attempts_never_extend_the_wait` (1 of 1) |
+| shortest wait reported | killed: `test_the_wait_satisfies_every_limit` (1 of 1) |
+| limit counted per account only | killed: `test_ten_wrong_passwords_block_that_address_but_not_the_owner_elsewhere` (1 of 1) |
+| no limit per address | killed: `test_one_address_is_limited_across_accounts` (1 of 1) |
+| refunded logins unbounded | killed: `test_refunded_logins_are_still_bounded` (1 of 1) |
+| created accounts refunded at signup | killed: `test_every_signup_attempt_counts_created_or_not` (1 of 1) |
+| signup not limited | killed: `test_every_signup_attempt_counts_created_or_not` (1 of 1) |
+| no password check for unknown accounts | killed: `test_unknown_accounts_cost_a_password_check_and_look_the_same` (1 of 1) |
+| dummy hash with a cheaper work factor | killed: `test_the_dummy_hash_is_a_real_one_with_the_same_work_factor` (1 of 1) |
+| new hash made for every unknown account | killed: `test_unknown_accounts_cost_a_password_check_and_look_the_same` (1 of 1) |
+| email not normalized for the limit | killed: `test_the_account_key_uses_the_normalized_email_and_stores_no_address_or_email` (1 of 1) |
+| raw validation errors returned | killed: `test_an_invalid_request_is_described_but_never_echoed` (13 of 13) |
+| only the input field removed | killed: `test_validator_messages_keys_and_types_are_not_trusted` (1 of 1) |
+| custom validator message returned | killed: `test_validator_messages_keys_and_types_are_not_trusted` (1 of 1) |
+| client-chosen names returned in the location | killed: `test_validator_messages_keys_and_types_are_not_trusted` (1 of 1) |
+| raw text: listing documents | killed: `test_an_exceptions_text_reaches_neither_the_client_nor_the_log` (2 of 2) |
+| raw text: files | killed: `test_an_exceptions_text_reaches_neither_the_client_nor_the_log` (2 of 2) |
+| raw text: links | killed: `test_an_exceptions_text_reaches_neither_the_client_nor_the_log` (2 of 2) |
+| raw text: arXiv | killed: `test_an_exceptions_text_reaches_neither_the_client_nor_the_log` (4 of 4) |
+| raw text: clearing memory | killed: `test_an_exceptions_text_reaches_neither_the_client_nor_the_log` (2 of 2) |
+| text of an expected class trusted | killed: `test_expected_refusals_keep_a_helpful_message` (1 of 1) |
+| exception text logged | killed: `test_an_exceptions_text_reaches_neither_the_client_nor_the_log` (12 of 12) |
+| link logged when its text is flagged | killed: `test_a_links_secret_is_not_logged_when_its_text_is_flagged` (1 of 1) |
+| file extension echoed | killed: `test_expected_refusals_keep_a_helpful_message` (1 of 1) |
+| storage failure bypasses the sanitized 503 | killed: `test_a_damaged_store_is_a_sanitized_503_and_is_left_as_it_is` (40 of 40) |
+| storage failure read as a wrong password | killed: `test_a_storage_failure_is_a_503_that_is_not_a_wrong_password` (1 of 1) |
+| storage failure swallowed as a loading error | killed: `test_a_store_damaged_midway_stops_the_request` (1 of 1) |
+
+### 9. How to verify by hand
+Synthetic data only; none of this reads `.env`, a real data file or a live service.
+```bash
+cd ResearchGPT
+export PYTHON_DOTENV_DISABLED=1 DEEPEVAL_TELEMETRY_OPT_OUT=YES
+uv run --offline python -m pytest -q
+uv run --offline python -m pytest -q tests/unit/test_auth_throttle.py tests/unit/test_guard_ratelimit.py tests/integration/test_auth_throttling.py tests/integration/test_error_sanitization.py
+
+# Guess a password against a throwaway account, with a new forged address each time.
+uv run --offline python -W ignore - <<'PY'
+import os, tempfile
+folder = tempfile.mkdtemp()
+os.environ.update({f"PAPEER_{n}_FILE": f"{folder}/{n}" for n in ("USERS", "SESSIONS", "CHECKPOINTS")},
+                  PAPEER_MEMORY_DB=f"{folder}/memory.db", JWT_SECRET="x" * 48, OPENAI_API_KEY="dummy", TAVILY_API_KEY="dummy",
+                  QDRANT_URL="http://127.0.0.1:9", QDRANT_API_KEY="dummy", DATABASE_URL="")
+from fastapi.testclient import TestClient
+from backend import api
+
+def post(path, body, peer="203.0.113.5", **headers):
+    return TestClient(api.app, client=(peer, 1)).post(f"/api/auth/{path}", json=body, headers=headers)
+
+ada = {"email": "ada@example.com", "password": "hunter2-password"}
+wrong = {**ada, "password": "wrong-password"}
+print("signup", post("signup", {**ada, "name": "Ada"}).status_code)
+print("wrong passwords", [post("login", wrong, **{"X-Forwarded-For": f"192.0.2.{i}"}).status_code for i in range(12)])
+print("right one, same address", post("login", ada).status_code, "| other address", post("login", ada, "198.51.100.9").status_code)
+print(post("login", {"password": "hunter2-password"}, "198.51.100.9").text)
+PY
+```
+Expected output (after a warning that forwarding headers are ignored):
+```
+signup 201
+wrong passwords [401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 429, 429]
+right one, same address 429 | other address 200
+{"detail":[{"type":"missing","loc":["body","email"],"msg":"This field is required"}]}
+```
+The throttled-login browser test, with only the web app running (needs `npm install` in the root and in `frontend/`):
+```bash
+cat > .pw-s1b1.config.ts <<'TS'
+import { defineConfig } from "@playwright/test";
+export default defineConfig({
+  testDir: "tests/e2e", outputDir: "/tmp/pw-s1b1", workers: 1, reporter: [["list"]],
+  use: { baseURL: "http://localhost:5199" },
+  webServer: { command: "npx vite --port 5199 --strictPort", cwd: "frontend", url: "http://localhost:5199",
+    env: { VITE_API_TARGET: "http://127.0.0.1:9" } },
+});
+TS
+npx playwright test -c .pw-s1b1.config.ts auth-pages -g "throttled login"; rm -f .pw-s1b1.config.ts
+```
+Yours to run, on the deployment: the three client-address checks in the README.
+
+### 10. Interview talking points
+- A header is not a source of trust; the connection it came through is.
+- "Skip the check when unsure" turns a missing header into a bypass.
+- Counting after the password check lets parallel guesses through; reserving before it does not.
+- A bounded table must choose whom to fail. I chose newcomers, and I say so.
+
+### 11. New glossary terms
+Dummy hash, reservation / refund, trusted proxy.
+
+### Roadmap (nothing below is started)
+- **S1b-2**: streaming redaction, `/btw`, provider timeouts, slot order. **OPS-1**: build and run the image. **S2**: SSRF protection.
 
 ---
 

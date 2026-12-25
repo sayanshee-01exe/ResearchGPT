@@ -110,8 +110,10 @@ uv run python -m backend.<module_name>
 ### Production build
 
 `npm run build` in `frontend/` outputs static assets to `frontend/dist/`. When that directory
-exists, `backend/api.py` serves it directly, so a single `uvicorn backend.api:app` process handles
-both the API and the UI — see the `Dockerfile` for the exact flow.
+exists, `backend/api.py` serves it directly, so a single
+`uvicorn backend.api:app --no-proxy-headers` process handles both the API and the UI — see the
+`Dockerfile` for the exact flow, and [Client address](#client-address-and-reverse-proxies) for why
+the flag is needed.
 
 ### Postgres for checkpoints (optional)
 
@@ -275,6 +277,8 @@ the locks with them.
    one service on one host, and maintenance still runs inside that service.
 4. Set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to at least 40 (see [Shutdown](#shutdown)), and
    check the [connection budget](#chat-locks-with-postgres) against the plan's `max_connections`.
+5. Before opening the app to the public, verify and set the
+   [client address](#client-address-and-reverse-proxies) settings. Until then every login shares one limit.
 
 ---
 
@@ -330,6 +334,12 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `RATE_CHAT_CONCURRENT` | `2` | Answers one user can stream at once (429 after) |
 | `RATE_CHAT_LEASE_S` | `120` | A stream's slot is freed after this many seconds even if its connection never closes |
 | `RATE_INGEST_PER_HOUR` | `10` | File uploads, URL loads and arXiv loads per user per hour, combined (429 after) |
+| `RATE_LOGIN_FAILURES` | `10` | Wrong passwords per account and client address in 15 minutes (429 after) |
+| `RATE_LOGIN_IP_FAILURES` | `50` | Wrong passwords per client address in 15 minutes, over all accounts. Four times this many logins of any outcome are admitted |
+| `RATE_SIGNUP_PER_HOUR` | `20` | Signup attempts per client address per hour, created or not |
+| `RATE_LIMITER_MAX_KEYS` | `10000` | Active keys each limiter remembers; once full, new ones are refused until the oldest expires |
+| `RATE_TRUSTED_PROXIES` | (empty) | The reverse proxy's own addresses or networks, comma-separated (see [Client address](#client-address-and-reverse-proxies)) |
+| `RATE_CLIENT_IP_HEADER` | (empty) | The header in which that proxy sends the client address. Set both or neither |
 | `THREAD_LOCK_TTL_S` | `300` | A chat lock silent this long gets a WARNING; without Postgres it is taken over only if its turn never started or has finished, never while it runs (an idle timeout, not a limit on answer length; at most 86400, more than `DB_LOCK_HEARTBEAT_S`) |
 
 ### Conversation history settings (optional)
@@ -711,7 +721,61 @@ hour (each upload request, URL request or arXiv load counts once). Over a limit 
 so the input guard cannot be probed at full speed. The counters live in the API process's memory:
 they reset on restart, and with several workers or replicas each keeps its own, so the real limit
 is multiplied. **Move them to Redis (or another shared store) before running more than one
-worker.** Login and signup are not rate limited yet.
+worker.** `RATE_LOGIN_*`, `RATE_SIGNUP_PER_HOUR`, `RATE_LIMITER_MAX_KEYS` and the proxy settings are
+checked at startup; an unusable value stops the app.
+
+**Login and signup limits** ([backend/guardrails/auth_throttle.py](backend/guardrails/auth_throttle.py)).
+- An attempt is recorded before the password is checked, so parallel guesses can't pass the limit.
+  It is taken back if the login succeeds or the server fails; only wrong passwords stay. Refused
+  attempts never extend the wait.
+- There is no account-wide lock: it would let anyone lock an owner out. So guesses spread over many
+  addresses are not limited per account.
+- **Admission limit: 200 logins per address in 15 minutes, whatever their outcome.** Successes and
+  storage failures give back their place under the two failure limits, and each still costs a
+  password check, so without this someone could log in over and over to burn CPU. It is always four
+  times `RATE_LOGIN_IP_FAILURES` and has no setting of its own. It is never refunded: each admitted
+  login counts until it is 15 minutes old. Refused logins don't count. During a long storage failure,
+  many people behind one address can therefore run into it.
+- **None of this stops a distributed attack on the CPU.** The limits are per address, and nothing
+  bounds how many password checks run at once over all addresses.
+- An unknown email costs the same password check as a wrong password, and gets the same answer.
+  **Signup still answers 409 for a registered email**, so accounts can still be found there, at
+  `RATE_SIGNUP_PER_HOUR` tries per address. Closing that needs email verification.
+- **A full limiter refuses newcomers (503) rather than forget anyone.** Someone with thousands of
+  addresses could therefore keep new clients from logging in for up to 15 minutes at a time (an hour
+  for signup), but can never reset a limit already in force. Raise `RATE_LIMITER_MAX_KEYS` if real
+  traffic comes near it (about 1 KB per key).
+
+<a id="client-address-and-reverse-proxies"></a>
+**Client address.** The limits need to know who is calling, and anyone can send an
+`X-Forwarded-For` or `X-Real-IP` header. So the app trusts only the connection itself:
+- **No proxy** (both settings empty): the connecting address counts; forwarding headers are ignored.
+- **Behind a proxy**: set `RATE_TRUSTED_PROXIES` and `RATE_CLIENT_IP_HEADER`. The header is read only
+  from a connection that comes from those networks. A missing, repeated or malformed value, or a
+  connection from anywhere else, gets 503: login never runs without a limit.
+- **Behind a proxy with both empty**, all clients share the proxy's address, and so one limit: safe
+  against guessing, but one person's 50 wrong passwords block every login for up to 15 minutes. The
+  log warns.
+- Run uvicorn with `--no-proxy-headers` (the Dockerfile does), and keep the flag in any custom start
+  command. Otherwise it can put a forwarded address in the connection's place, and the app refuses
+  what it can no longer tell apart. A proxy that lists its own address in `X-Forwarded-For` is
+  refused for the same reason.
+- `RATE_TRUSTED_PROXIES` must name the proxy itself. The app rejects wildcards and networks wider
+  than /8, but that only catches mistakes: a /8 that passes is not a safe boundary if anything other
+  than the proxy can connect from it.
+
+**Do not open the app to the public before this is settled.** Check these on the real deployment before relying on them; none has been checked on Railway:
+1. the proxy **overwrites** the header on every request. Send a forged copy from outside and look at
+   what arrives; Railway documents `X-Real-IP` but not what happens to a forged one;
+2. the networks its connections come from, and that they are stable;
+3. nothing else can reach the app's port from those networks (other services on a private network can
+   be inside them, and could name any address).
+
+**Error text.** A 422 names the field and the rule in fixed words and never repeats what was sent.
+Failures while listing or loading documents, or clearing memory, answer with fixed text; the log
+gets the operation, the error's class, its place in the code and any HTTP status, not its message.
+Other parts of the app (chat turns, memory, maintenance) still log exception text, some of it with
+only the pattern-based redaction, so treat the logs as private.
 
 **One request per thread.** A chat request holds its thread's lock
 ([backend/thread_lock.py](backend/thread_lock.py)) until its turn has stopped. That means it

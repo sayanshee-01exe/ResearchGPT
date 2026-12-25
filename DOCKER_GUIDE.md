@@ -86,6 +86,12 @@ http://<your-ec2-public-ip>:8000
 
 > Make sure port **8000** is open in your EC2 security group inbound rules.
 
+> **For a trial only, not for public use.** This is plain HTTP, so passwords travel unencrypted. Before
+> real users: put a TLS reverse proxy in front, close port 8000 to everyone but the proxy, and set the
+> client-address settings (README, *Client address*). Login limits count per connecting address; if
+> Docker shows the app its own gateway address instead of each client's, everyone shares one limit.
+> Check which one your host does.
+
 ---
 
 ## Useful commands

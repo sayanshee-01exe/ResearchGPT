@@ -49,6 +49,11 @@ def test_uvicorn_replaces_the_shell(tmp_path):
     assert seen["pid"] == pid  # exec: the shell's own process became uvicorn
 
 
+def test_uvicorn_never_replaces_the_peer_address(tmp_path):
+    """The login limits decide themselves whose forwarding header to trust."""
+    assert "--no-proxy-headers" in run(tmp_path)[1]["argv"]
+
+
 def test_the_command_execs_uvicorn_explicitly():
     # Shells often exec a lone last command on their own (bash, and the sh
     # here), so the pid check above cannot tell; the image's dash version is

@@ -45,4 +45,6 @@ EXPOSE 8000
 # database), /api/ready is readiness (503 while draining or while the
 # checkpoint store cannot answer). Restart on liveness only: a database
 # outage must take the instance out of rotation, not restart-loop it.
-CMD ["sh", "-c", "exec uvicorn backend.api:app --host 0.0.0.0 --port ${PORT:-8000} --timeout-graceful-shutdown ${SHUTDOWN_GRACE_S:-10}"]
+# --no-proxy-headers: the app must see the real peer address, to tell the
+# trusted proxy from anyone else (backend/guardrails/auth_throttle.py).
+CMD ["sh", "-c", "exec uvicorn backend.api:app --host 0.0.0.0 --port ${PORT:-8000} --no-proxy-headers --timeout-graceful-shutdown ${SHUTDOWN_GRACE_S:-10}"]

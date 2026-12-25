@@ -7,6 +7,7 @@ password sharing its first 72 bytes with the real one would authenticate.
 """
 
 import datetime
+import secrets
 
 import bcrypt
 import jwt
@@ -43,6 +44,11 @@ def verify_password(password: str, password_hash: str) -> bool:
         if str(MAX_PASSWORD_BYTES) in str(exc):
             raise
         return False
+
+
+# Nobody's password. Checked when an email has no account, so that login costs
+# the same bcrypt work either way. Made once, with the same cost as real ones.
+DUMMY_HASH = hash_password(secrets.token_urlsafe(32))
 
 
 # ── Tokens ───────────────────────────────────────────────────────────────────
