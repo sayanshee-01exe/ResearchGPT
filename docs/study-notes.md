@@ -11,19 +11,19 @@ rewritten; a new PR adds a line at the top of the Changelog and its full entry b
 
 ## System map
 
-Current architecture, after PR S1b-2b-1:
+Current architecture, after PR S1b-2b-2:
 
 1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events, and count as finished only after `done` (`frontend/src/answerStream.ts`). Only a 401 drops the login token; a 503, 500 or network failure keeps it and shows a retry screen.
 2. **Accounts and chat records**: `users.json` (JWT login) and `sessions.json`, both only through `backend/json_store.py`: every record checked, one lock per file across processes (at most 5 s wait), atomic saves with mode 0600. A damaged file is refused (503), never read as empty or overwritten. Login and signup are limited per client address before any password work (`backend/guardrails/auth_throttle.py`); a proxy's address header counts only from `RATE_TRUSTED_PROXIES`.
 3. **A chat turn**: request admission (`backend/guardrails/admission.py`: login token, request rate, size and time of the body, all before anything is parsed), valid body, rate limit and slot, chat lock, input guard, then the LangGraph graph (`backend/rag_graph.py`). Every answer, chat or `/btw`, is redacted as it streams and before it is stored; `graph_state` is an allow-list.
-   Every call to a model, web search, embeddings or Qdrant, and every whole answer, has an end time (`backend/deadlines.py`); lock and slot are given back only when the work has stopped.
+   Every call to a model, web search, embeddings or Qdrant, and every whole answer, has an end time (`backend/deadlines.py`); lock and slot are given back only when the work has stopped, exactly once, by the one life that chat and `/btw` share (`_Answer` in `backend/api.py`).
 4. **Graph**: router, load_memory, then retrieve (agent + tools) / direct / verify claim / recall, then answer, then prune_history.
 5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. PDFs (and arXiv PDFs) are cleaned and split per section first (`backend/chunking.py`: running headers/footers and TOC blocks removed; `section`, `section_kind`, `page`/`page_end`, `doc_id` on every chunk). Every paper search asks for 3 × k candidates and keeps at most k: valid scores only, structural fragments out, a per-search cutoff (top − 0.15, floor 0.20), section ranking for limitation questions, contained duplicates of the same document out (`backend/retrieval_quality.py`); each search is numbered per turn and a chunk keeps every search's score (`origin_scores`). Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
 6. **Chat history**: LangGraph checkpoints in SQLite, or Postgres with `DATABASE_URL` (`backend/checkpointer.py`).
 7. **Working memory** (`backend/context.py`, `backend/followup.py`): token budgets, rolling summary, "the first one" resolution.
 8. **Long-term memory** (`backend/memory/`; the `skills/` folder ships in the Docker image, and missing skills are logged at startup): facts, session summaries and skills in SQLite (truth, schema v1) + Qdrant (index), consolidated in the background. A fact passes a deterministic gate (`policy.py`) and a logical validator (`validate.py`) before it is stored with its slots and provenance; failed turns back off and are abandoned after about a day.
 9. **Safety**: guardrails (untrusted content, citation check, redaction, upload limits, bounded rate limits); fixed text for invalid requests and loading failures; memory as untrusted data (instruction-like facts dropped at write and read, legacy facts marked, fenced blocks under `MEMORY_DATA_RULE`); the chat lock with guarded checkpoint writes; repair of interrupted turns.
-10. **Operations**: maintenance CLI (prune, expire, `--retry-abandoned-memory`; with SQLite it refuses `--apply` while the API holds the shared maintenance lock, and `--expire-chats` refuses a damaged `sessions.json`), shutdown bounded by one deadline, `/api/health` (liveness) and `/api/ready` (readiness), Docker image, Railway; per-process limits still need one host.
+10. **Operations**: maintenance CLI (prune, expire, `--retry-abandoned-memory`; with SQLite it refuses `--apply` while the API holds the shared maintenance lock, and `--expire-chats` refuses a damaged `sessions.json`), shutdown begun by the signal itself, with every running operation registered in `backend/lifecycle.py` and one deadline for the app's part, `/api/health` (liveness) and `/api/ready` (readiness), Docker image, Railway; per-process limits still need one host.
 11. **Deletes**: mark first, then papers, checkpoint and memory; any failed part keeps the chat marked and hidden (502) until a retry finishes it.
 
 ---
@@ -48,6 +48,7 @@ Current architecture, after PR S1b-2b-1:
 | Checkpointer / saver | The object that reads and writes checkpoints (`SqliteSaver`, `PostgresSaver`). |
 | Chunk | A piece of a document (here up to 1,000 characters, 200 overlapping) that is embedded and searched on its own. |
 | Citation check | Comparing `[Source: Title]` in an answer with the titles really retrieved; unknown ones are marked unverified. |
+| Claim (clean-up) | The first one to say "I clean this up" does it; everyone else finds it taken. |
 | Compare-and-set | "Change it only if it still has the value I saw", done in one step, so two callers can't both win. |
 | Connection pool | A set of open database connections reused across requests instead of opening one per request. |
 | Connection pooler | A proxy in front of Postgres (PgBouncer) that shares server sessions; breaks session-level advisory locks in transaction mode. |
@@ -90,11 +91,13 @@ Current architecture, after PR S1b-2b-1:
 | Memory poisoning | Getting text stored in long-term memory so it steers later answers or acts as an instruction. |
 | Mutation testing | Deliberately break the code (a "mutant") and check that some test fails ("kills" it). |
 | NFKC / NFKD | Unicode normalisation forms that fold look-alike characters (fullwidth letters, ligatures); used for matching only. |
+| Operation registry | The list of everything a process is still working on; joining it and checking for a shutdown is one step. |
 | Partial failure | Some parts of a multi-step operation succeeded and some failed; here the record stays marked so a retry can finish it. |
 | Poison batch | A batch that fails because of one bad item; split it so the good items still go through. |
 | Polarity | Whether an assertion is positive ("uses X") or negative ("no longer uses X"); a negative is a valid fact. |
 | Procedural memory | Memory of how to do things (here `skills/*.md` answer recipes). |
 | Prompt injection | Text that tries to make the model follow new instructions (in a message, PDF or web page). |
+| Protected phase | A part of the work that a cancel does not cut: it starts whole or not at all. |
 | Provenance | Where a piece of data came from; a memory fact must come from the user's own words. |
 | Read-modify-write | Read a file, change it, write it back. Safe with several writers only if one lock covers all three steps. |
 | Readiness probe | "Can it serve traffic now?" (`/api/ready`). Failing it means take it out of rotation, not restart. |
@@ -112,6 +115,7 @@ Current architecture, after PR S1b-2b-1:
 | Shared / exclusive lock | Many holders may share a lock at once, but an exclusive holder needs it alone (`fcntl.flock` `LOCK_SH` / `LOCK_EX`). |
 | Sidecar lock file | A separate, permanent `<file>.lock` that writers lock, because the data file itself is replaced at every save. |
 | Slow-body attack | Sending a request body a byte at a time, or not at all, to keep a server's places taken. |
+| Signal chaining | A signal handler that does its own small part and then calls the handler that was there before. |
 | Sliding window limit | At most N events in the last T seconds, counted per user. |
 | SSE | Server-Sent Events: one HTTP response that streams `data: {...}` lines. |
 | Soft delete (mark) | Mark a record as being deleted first, so everything treats it as gone, then remove its data. |
@@ -135,6 +139,7 @@ Current architecture, after PR S1b-2b-1:
 
 | PR | Date | Title |
 |---|---|---|
+| S1b-2b-2 (branch) | 2026-12-25 | [S1b-2b-2: resource lifecycle and shutdown](#pr-s1b-2b-2-resource-lifecycle-and-shutdown) |
 | S1b-2b-1 (branch) | 2026-12-25 | [S1b-2b-1: provider deadlines](#pr-s1b-2b-1-provider-deadlines) |
 | S1c (branch) | 2026-12-25 | [S1c: request admission and body-size limits](#pr-s1c-request-admission-and-body-size-limits) |
 | S1b-2a (branch) | 2026-12-25 | [S1b-2a: streaming redaction and honest endings](#pr-s1b-2a-streaming-redaction-and-honest-endings) |
@@ -152,6 +157,185 @@ Current architecture, after PR S1b-2b-1:
 | #3 | 2026-12-11 | [Guardrails and answer format](#pr-3-guardrails-and-answer-format) |
 | #2 | 2026-12-11 | [Memory follow-ups](#pr-2-memory-follow-ups) |
 | #1 | 2026-12-11 | [Long-term memory (semantic, episodic, procedural)](#pr-1-long-term-memory-semantic-episodic-procedural) |
+
+---
+
+## PR S1b-2b-2: resource lifecycle and shutdown
+
+### 1. PR name, date, branch, commit
+- S1b-2b, part 2 of 3: whatever ends an answer, a load or a memory job, its work stops first and everything it holds is given back exactly once, also at shutdown. 2026-12-25, not merged yet.
+- Branch `feature/s1b2-resource-lifecycle`, from main `33bfd3b` (contains S1a, S1b-1, S1b-2a, S1c and S1b-2b-1). Commit `30ee326` (code, tests, `.env.example`, `Dockerfile`); the docs commit adds this entry and the README part.
+
+### 2. The problem it solves
+1. When a `/btw` client left, its model call ran on until the next text or the 90 s limit, and kept the user's slot.
+2. A shutdown did not know about `/btw`, document loads or memory jobs, nor about a chat whose message was still being checked.
+3. The app began its shutdown only after uvicorn had finished waiting, so clients were cut off and never got "the server is restarting".
+4. The checkpoint store could be closed under a turn that was still running.
+5. A helper thread (the history summary) could outlive its answer's slot, and a lock whose clean-up failed kept the slot for as long.
+6. The flaky lock test left open whether the lock really gives everything back once.
+
+### 3. How it works
+- **One life for chat and `/btw`** (`_Answer`; `_Turn` adds the chat lock): CREATED → RUNNING → (CANCEL_REQUESTED) → WORK_STOPPED → CLEANED. A normal answer skips the state in brackets.
+- **Clean-up belongs to one claimant** and runs in its own thread: cancel the work, wait for the running step, close the generator (and the provider's stream), wait for helper threads, end the execution, then give back the slot, then the lock, and only when the lock is really released the registry entry.
+- **The registry** (`backend/lifecycle.py`): every expensive operation is added in one step with the check "are we shutting down?". So the shutdown either finds an operation or that operation was refused.
+- **Helper threads** are owned from before the executor hears of them, through a future of our own. When clean-up begins, no new one is accepted, a queued one never starts, and a running one is waited for.
+- **The signal hook** wraps uvicorn's own handler. At the first SIGTERM or SIGINT it only asks the event loop to begin the shutdown, then calls uvicorn's handler. Nothing else happens inside the signal handler.
+- **One shutdown per process**, its times fixed at the first signal: refuse new work, 10 s to finish, 5 s after being asked to stop, 5 s to close the stores, but only if nobody uses them any more.
+- **Complete or interrupted, never both.** `complete_answer()` and `interrupt()` decide under one lock. A complete answer keeps its `done` and its memory write even if the shutdown arrives in the same moment.
+- **Memory jobs** have a protected write phase: a cancel before it keeps it shut, a cancel inside waits for its end.
+- **A lock that cannot be released** keeps its holder, its connection, its permit and its registry entry. One thread retries it, after 1 s, 2 s and so on up to every 30 s, for as long as it takes.
+- **Loads** look at the cancel before each document and before each write.
+
+### 4. Key concepts
+Operation registry, signal chaining, claim (single clean-up), protected phase, check-then-act race.
+
+### 5. Files changed
+| File | Change |
+|---|---|
+| `backend/lifecycle.py` | New: the registry and the signal hook |
+| `backend/api.py` | `_Answer` / `_Turn` replace three separate mechanisms; the shutdown begins at the signal; one listener for a client that leaves |
+| `backend/deadlines.py` | An answer owns its helper threads; `interrupt()`, `unbroken()`, `check()` |
+| `backend/memory/consolidate.py` | Jobs are registered and stop between phases; the write phase is a function of its own, its content unchanged |
+| `backend/thread_lock.py` | A failing release is retried ever more slowly (1 s to 30 s); `released` tells the registry when the lock is really gone; the unused `Execution.cancel` is removed. Taking, checking and closing locks is unchanged |
+| `Dockerfile`, `README.md`, `.env.example` | Uvicorn waits 16 s; what each time means |
+| `tests/` | 2 new test files, a real uvicorn as a child process, the lock test rewritten; 10 old files follow the changes |
+
+### 6. Design decisions
+- **The slot is given back before the lock.** The lock's clean-up can fail and be retried for a long time; the user's place must not wait for it. The lock keeps its holder, so that chat answers "busy" and no second turn can start in it.
+- **Always wait for helper threads.** A summary reads messages only, but "this one cannot do harm" is a promise that a later change would break.
+- **Our own future for helpers.** `ThreadPoolExecutor.submit()` queues the call before it starts a thread. If that fails it raises, but an older worker may still run the call. Only something registered before `submit()` can stop it.
+- **One disconnect listener.** Starlette listens for the client leaving only below ASGI 2.4. Our response tells it 2.3 always, so exactly one reader exists on every server.
+- **A store that is still used stays open.** The process exit closes it. Closing it under a running thread could fail a write in the middle.
+- **A second signal changes nothing** in the app. Uvicorn keeps its own meaning for it (a second Ctrl+C stops waiting).
+- **Uvicorn's 16 is a fixed number in the Dockerfile** (10 + 5 + 1), with a test that it fits the app's defaults. A formula in the shell would have needed a second setting.
+
+### 7. Failure modes and honest limits
+- **Not interruptible, as before:** DNS, SQLite, files, CPU work, a Postgres or Qdrant call in progress. Such work keeps its slot, lock and registry entry until it returns.
+- **The process has no guaranteed end.** The app's part ends by 20 s; a blocked thread can keep the process alive until the platform kills it (measured below).
+- **At 16 s uvicorn cancels what is left.** A load or delete may then lose its response while its thread runs on.
+- **A killed process** can leave a paper half indexed, or a memory vector without its row (recall ignores it). SQL and Qdrant are not one transaction.
+- **A lock release may never succeed.** Only the wait between two tries is limited, not the number of tries. Until then that chat answers "busy", one of the `DB_LOCK_CONNECTIONS_MAX` places is taken, the operation stays in the registry and an ERROR is logged at each try. The way out is a restart: the shutdown gives the retry its normal time, then closes the connection itself; what is still stuck is left to the process exit, and Postgres frees the lock with the session.
+- **A write that was already sent to Qdrant is not cancelled** by anything here. The provider may finish a cancelled call and bill it.
+- **Without the hook** (uvicorn not in the main thread) clients are cut off as before; the clean-up still runs.
+- **HTTP connection pools** are left to the process exit.
+- **Changing `SHUTDOWN_GRACE_S` or `SHUTDOWN_CANCEL_WAIT_S`** needs the number in the Dockerfile and the platform's limit changed too.
+- **Not verified:** a real Postgres, the Docker image and its exact versions, Railway and its 40 s. All state is per process.
+
+### 8. Tests and mutation checks
+- **Default suite: 2520 passed**, 54 deselected (S1b-2b-1: 2421), on the current versions and again on FastAPI 0.128.0 with Starlette 0.50.0.
+- **Browser: 132 tests, 127 passed, 5 failed**, the same 5 in `delete-thread` that need Qdrant. With its in-memory mode all 11 tests of that file pass.
+- **Every ending in every phase:** the client leaves or the server shuts down before the response, during the message check, before the first token and while streaming, for chat and `/btw`, on ASGI 2.3 and 2.4, with the real OpenAI client on a provider that never answers.
+- **The flaky lock test asked for too much.** It demanded an unlock query, but when the shutdown comes first the lock closes its connection instead, on purpose. Three orders are now forced one by one (the release wins, the shutdown wins, the shutdown is long finished), and each is judged by what it leaves behind: one permit back, no holder, no lock, the connection closed; 3,000 free runs and 300 forced ones had no failure (152 of the free runs had no unlock query). This is a fake server and a limited number of runs: it supports the bookkeeping, it does not prove the lock free of races, and says nothing about a real Postgres.
+- **A real shutdown, measured** on this machine with the defaults, one run each:
+
+| Situation | Clients told | Process ended |
+|---|---|---|
+| Nothing running | | 0.3 s |
+| Chat and `/btw` waiting for a model | 10.1 s | 10.3 s |
+| The same, second SIGTERM at 6 s | 10.1 s | 10.3 s |
+| Chat in work nothing can interrupt, which returns at 25 s | 10.1 s | 25.0 s |
+
+- **Mutations: 61 of 61 killed** in throwaway copies, on the committed code. The history behind the number:
+  - *First round, 50.* Two did not count at first. "`/btw` checks the message before it registers" never ran: the test selection had a typing mistake. "Postgres permit released twice" **survived**: it removed the check inside `_Permit`, but the clean-up has a second, independent check (`if holder.permit.released`), so a permit still came back once. That was a redundant guard, not a gap in the tests, and such a mutation proves nothing either way. It is replaced by one that makes the mistake itself (the semaphore is released a second time), and removing the other check is a mutation of its own ("a second clean-up does it all again"). Neither guard was removed from the app.
+  - *After the review, 61.* Six were aimed at code that had changed, 11 are new, and all 61 were run again.
+- **Review before the commit found four gaps**, each now with a test and a mutation:
+  1. A helper whose `submit()` failed could still run later, owned by nobody (reproduced).
+  2. The registry entry went before the lock was released, for chats, deletes and loads, so a stuck lock was invisible to the shutdown.
+  3. `/api/ready` could say "ready" if the shutdown began during its database query.
+  4. The reason for a cancel was stored after the cancel, and could replace a time-out that had already been declared.
+
+| Mutation | Result |
+|---|---|
+| no cancel when the client leaves | killed: `test_a_client_that_leaves_ends_the_work_at_once` (8 of 16) |
+| /btw not cancelled by the shutdown | killed: `test_a_shutdown_tells_the_client_and_ends_the_work` (3 of 6) |
+| clean-up only once streaming started | killed: `test_a_client_gone_before_the_body_starts_still_frees_lock_and_slot` (1 of 1) |
+| clean-up runs twice | killed: `test_every_ending_at_once_cleans_up_once` (1 of 2) |
+| slot before the provider is closed | killed: `test_every_ending_at_once_cleans_up_once` (2 of 2) |
+| slot while the step still runs | killed: `test_every_ending_at_once_cleans_up_once` (2 of 2) |
+| a late clean-up frees another's slot | killed: `test_a_late_clean_up_frees_nobody_elses_slot` (1 of 1) |
+| stores closed under a running user | killed: `test_a_store_is_closed_only_when_nobody_uses_it` (4 of 6) |
+| shutdown keeps accepting | killed: `test_nothing_expensive_starts_once_the_shutdown_has_begun` (2 of 2) |
+| grace ignored | killed: `test_the_grace_is_waited_for_and_nothing_moves_the_deadline` (1 of 1) |
+| a clean-up error stops the rest | killed: `test_one_failing_step_does_not_stop_the_others` (1 of 3) |
+| Postgres permit released twice | killed: `test_release_and_shutdown_clean_up_once_in_either_order` (4 of 4) |
+| a second clean-up does it all again | killed: `test_release_and_shutdown_clean_up_once_in_either_order` (1 of 4) |
+| Postgres holder stays registered | killed: `test_release_and_shutdown_clean_up_once_in_either_order` (3 of 3) |
+| check outside the registry's lock | killed: `test_an_operation_is_refused_or_seen_by_the_shutdown_never_neither` (1 of 1) |
+| /btw checks the message before it registers | killed: `test_a_shutdown_tells_the_client_and_ends_the_work` (1 of 1) |
+| slot lost when registering fails | killed: `test_a_draining_server_answers_503_to_chat_btw_and_delete` (1 of 1) |
+| a response that never ran is forgotten | killed: `test_a_response_that_never_runs_is_cleaned_up_by_the_shutdown` (2 of 2) |
+| cancel before the response is ignored | killed: `test_a_shutdown_while_the_chat_waits_for_its_lock_is_a_503` (1 of 1) |
+| draining only at the lifespan's end | killed: `test_a_signal_reaches_connected_clients_before_uvicorn_cuts_them_off` (2 of 2) |
+| the signal is swallowed | killed: `test_a_signal_begins_the_shutdown_on_the_loop_and_still_reaches_uvicorn` (1 of 1) |
+| shutdown begun inside the handler | killed: `test_a_signal_begins_the_shutdown_on_the_loop_and_still_reaches_uvicorn` (1 of 1) |
+| a second hook on top of the first | killed: `test_a_second_startup_adds_no_second_hook` (1 of 1) |
+| handlers not restored | killed: `test_a_signal_begins_the_shutdown_on_the_loop_and_still_reaches_uvicorn` (1 of 1) |
+| someone else's handler removed | killed: `test_a_handler_installed_later_is_left_in_place` (1 of 1) |
+| a second signal moves the deadline | killed: `test_the_grace_is_waited_for_and_nothing_moves_the_deadline` (1 of 1) |
+| an interrupted answer can still complete | killed: `test_an_answer_is_complete_or_interrupted_never_both` (1 of 1) |
+| a complete answer can be interrupted | killed: `test_an_answer_that_is_complete_survives_a_shutdown` (2 of 2) |
+| /btw never declares itself complete | killed: `test_an_answer_that_is_complete_survives_a_shutdown` (1 of 2) |
+| goes on after the last event | killed: `test_nothing_follows_the_last_event` (2 of 2) |
+| no disconnect listener on ASGI 2.4 | killed: `test_a_client_that_leaves_ends_the_work_at_once` (8 of 8) |
+| a second reader of receive | killed: `test_a_client_that_leaves_ends_the_work_at_once` (4 of 4) |
+| title asked for during the shutdown | killed: `test_no_title_is_asked_for_once_the_shutdown_has_begun` (1 of 1) |
+| slot does not wait for helpers | killed: `test_a_helper_thread_keeps_everything_until_it_returns` (2 of 2) |
+| helper registered after its submission | killed: `test_a_helper_is_owned_before_the_executor_hears_of_it` (1 of 1) |
+| helpers accepted after sealing | killed: `test_a_helper_is_owned_before_the_executor_hears_of_it` (1 of 1) |
+| waiting helpers still start | killed: `test_sealing_drops_helpers_that_wait_and_keeps_the_one_that_runs` (1 of 1) |
+| a given-up helper counts as ended | killed: `test_a_summary_that_takes_too_long_costs_only_the_summary` (1 of 1) |
+| the slot waits for the lock's clean-up | killed: `test_a_lock_that_cannot_be_released_keeps_its_chat_busy_but_not_the_slot` (1 of 1) |
+| an unreleased lock loses its holder | killed: `test_a_lock_that_cannot_be_released_keeps_its_chat_busy_but_not_the_slot` (1 of 1) |
+| retries never slow down | killed: `test_the_release_is_retried_ever_more_slowly_and_never_given_up` (1 of 1) |
+| unlock query expected of a shutdown | killed: `test_release_and_shutdown_clean_up_once_in_either_order` (2 of 3) |
+| memory job not registered | killed: `test_nothing_expensive_starts_once_the_shutdown_has_begun` (4 of 4) |
+| memory write cut by a cancel | killed: `test_a_cancel_inside_the_write_phase_waits_for_its_end` (1 of 1) |
+| cancel at the door is missed | killed: `test_a_cancel_at_the_door_of_the_write_phase_keeps_it_shut` (1 of 1) |
+| no check between memory phases | killed: `test_a_memory_job_is_stopped_before_it_writes_or_after` (1 of 3) |
+| loads ignore the cancel | killed: `test_a_load_stops_between_two_documents_and_says_which_it_loaded` (3 of 3) |
+| the next document is opened anyway | killed: `test_a_load_stops_between_two_documents_and_says_which_it_loaded` (1 of 2) |
+| uvicorn's limit shorter than the app's | killed: `test_uvicorn_waits_until_the_app_has_told_its_answers_to_stop` (1 of 1) |
+| the reason is set after the cancel | killed: `test_the_reason_is_there_before_the_cancel_can_be_seen` (1 of 1) |
+| a refused call the executor queued still runs | killed: `test_a_call_the_executor_queued_but_refused_never_runs` (2 of 2) |
+| a turn leaves the registry before its lock is released | killed: `test_every_ending_at_once_cleans_up_once` (2 of 3) |
+| a delete or load leaves it before its lock is released | killed: `test_a_delete_or_load_stays_registered_until_its_lock_is_released` (2 of 2) |
+| ready said although the shutdown has begun | killed: `test_ready_is_never_said_once_the_shutdown_has_begun` (1 of 1) |
+| a later reason replaces the first | killed: `test_the_reason_is_there_before_the_cancel_can_be_seen` (1 of 1) |
+| a shutdown replaces a declared time-out | killed: `test_a_cancel_does_not_replace_a_declared_time_out` (1 of 1) |
+| a stale retry releases a newer owner's lock | killed: `test_one_thread_retries_a_lock_and_never_a_newer_owners` (1 of 1) |
+| a lock the shutdown closed is reported as running | killed: `test_a_shutdown_closes_a_lock_whose_release_keeps_failing` (1 of 1) |
+| a helper loses its answer's deadline | killed: `test_a_helper_started_just_before_the_cancel` (1 of 1) |
+| a failed memory write counts as done | killed: `test_a_memory_job_is_stopped_before_it_writes_or_after` (1 of 3) |
+| a failed acquisition stays registered | killed: `test_holding_reports_the_end_of_the_lock_once` (2 of 5) |
+
+### 9. How to verify by hand
+Loopback, fakes and temporary files only; none of this reads `.env`, a real data file or a live service.
+```bash
+cd ResearchGPT
+export PYTHON_DOTENV_DISABLED=1 DEEPEVAL_TELEMETRY_OPT_OUT=YES
+# Every ending of an answer, helpers, stuck locks, memory jobs, and a real uvicorn that gets SIGTERM (about 30 s):
+uv run --offline python -m pytest -q tests/integration/test_lifecycle.py tests/unit/test_lifecycle_parts.py
+# The lock's clean-up in every order, against a fake Postgres:
+uv run --offline python -m pytest -q tests/unit/test_postgres_thread_lock_fake.py -k "clean_up or cleanup"
+# Everything (the postgres and live tests stay off):
+uv run --offline python -m pytest -q
+```
+
+### 10. Interview talking points
+- "Is the server stopping?" and "register my work" must be one step. Two steps leave a gap that a shutdown falls into.
+- Uvicorn runs an app's shutdown code after its wait for open requests. To say goodbye to clients you have to start at the signal.
+- In a signal handler do almost nothing: it can interrupt a thread that holds the lock you want.
+- An exception from `submit()` does not mean that the call will never run. Own it first, then hand it over.
+- Give resources back in the order of who still needs them, and only when the work has really stopped.
+- A flaky test is a question. Force each order, and see which one the test forgot.
+
+### 11. New glossary terms
+Claim (clean-up), operation registry, protected phase, signal chaining.
+
+### Roadmap (nothing below is started)
+- **S1b-2b, part 3:** PDF parsing in a child process with limits on what it may use and a way to end it, time limits for indexing, who owns the temporary files, showing a half-indexed paper, rolling back Qdrant writes, writes with an unknown outcome or that arrive late, repeating a load safely, recovery after an interrupted one. Until then a load is neither fully cancellable nor all-or-nothing.
+- **S2**: SSRF protection. **OPS-1**: exact Docker versions, real shutdown behaviour in the container and on Railway.
+- **Not ready for public traffic** until these are closed.
 
 ---
 

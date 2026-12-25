@@ -1,3 +1,4 @@
+import asyncio
 import functools
 import json
 import logging
@@ -12,6 +13,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from itertools import takewhile
 from pathlib import Path
+from typing import Any
 
 import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, UploadFile
@@ -23,8 +25,9 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, field_validator
 from pydantic_core import PydanticCustomError
+from starlette.requests import ClientDisconnect
 
-from backend import guardrails, memory, sessions_store, users
+from backend import guardrails, lifecycle, memory, sessions_store, users
 from backend.auth import MAX_PASSWORD_BYTES, bearer_token, decode_token, make_token
 from backend.btw_handler import handle_btw
 from backend.checkpointer import (
@@ -37,7 +40,7 @@ from backend.checkpointer import (
     guard_writes,
     make_checkpointer,
 )
-from backend.deadlines import Stopped, Work, active, limit, openai_options, within
+from backend.deadlines import Stopped, Work, active, limit, openai_options
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
 from backend.guardrails import admission, auth_throttle, ratelimit
 from backend.guardrails.output import StreamRedactor, describe_error, describe_failure, redact
@@ -64,12 +67,10 @@ from backend.recovery import recover_thread, repaired_view
 from backend.thread_lock import (
     BUSY_BODY,
     DB_LOCK_RELEASE_WAIT_S,
-    Execution,
     LockLease,
     ThreadBusy,
     holding,
     release_soon,
-    release_until_done,
     thread_locks,
 )
 from backend.url_guard import UnsafeUrl
@@ -90,34 +91,6 @@ CHAT_TURN_DEADLINE_S = env_number("CHAT_TURN_DEADLINE_S", "180", minimum=0, maxi
 CHAT_BTW_DEADLINE_S = env_number("CHAT_BTW_DEADLINE_S", "90", minimum=0, maximum=3600, above=True)
 CHAT_TITLE_DEADLINE_S = env_number("CHAT_TITLE_DEADLINE_S", "5", minimum=0, maximum=60, above=True)
 
-# Set at shutdown: chat, /btw, delete and ingestion answer 503 from then on.
-_draining = threading.Event()
-
-_streams_lock = threading.Lock()
-_active_streams = 0
-
-
-def active_streams() -> int:
-    with _streams_lock:
-        return _active_streams
-
-
-def _stream_started() -> None:
-    global _active_streams
-    with _streams_lock:
-        _active_streams += 1
-
-
-def _stream_ended() -> None:
-    global _active_streams
-    with _streams_lock:
-        _active_streams -= 1
-
-
-_finishers_lock = threading.Lock()
-_finishers: set[threading.Thread] = set()
-
-
 async def _wait_until(done: Callable[[], bool], until: float, clock: Callable[[], float] = time.monotonic) -> bool:
     """Poll done() until it is true or clock() reaches `until`."""
     while not done():
@@ -127,75 +100,116 @@ async def _wait_until(done: Callable[[], bool], until: float, clock: Callable[[]
     return True
 
 
+class _Shutdown:
+    """The one shutdown of this process. Its times are fixed when it begins; a
+    second signal, or a second call, joins it and moves nothing."""
+
+    def __init__(self, grace_s: float, cancel_wait_s: float, clock: Callable[[], float]):
+        self.clock = clock
+        self.grace_end = clock() + grace_s
+        self.cancel_end = self.grace_end + cancel_wait_s
+        self.deadline = self.cancel_end + CLOSE_LOCK_WAIT_S
+        self.stopping: asyncio.Task = asyncio.create_task(self._stop_work())
+        self.closing: asyncio.Task | None = None
+
+    async def _stop_work(self) -> None:
+        running, locks = lifecycle.running, _configured_locks()
+
+        def quiet() -> bool:
+            return not running.operations() and (locks is None or locks.acquisitions_in_progress() == 0)
+
+        if not await _wait_until(quiet, self.grace_end, self.clock):
+            logger.warning("shutting down with %d operation(s) still running; asking them to stop",
+                           len(running.operations()))
+            running.cancel_all()
+            await _wait_until(quiet, self.cancel_end, self.clock)
+
+    async def _close_stores(self) -> None:
+        locks = _configured_locks()
+
+        def unused() -> bool:
+            return locks is None or not (locks.writes_in_flight() or locks.acquisitions_in_progress()
+                                         or any(not e.done.is_set() for e in locks.executions()))
+
+        if locks is not None:
+            locks.close_writes()
+        closed = await _wait_until(unused, self.deadline, self.clock) and await anyio.to_thread.run_sync(
+            functools.partial(checkpoints.close, deadline=self.deadline))
+        if locks is not None:
+            closed = closed and await anyio.to_thread.run_sync(functools.partial(locks.close, deadline=self.deadline))
+            if not closed:
+                logger.error(
+                    "shutdown: a turn or checkpoint write may still be running, or a lock connection did not "
+                    "close in time; its chat locks stay held until the process exits"
+                )
+                await anyio.to_thread.run_sync(functools.partial(locks.stop_threads, deadline=self.deadline))
+        for operation in lifecycle.running.operations():
+            if closed and operation.session_id:
+                continue  # its work has stopped and its lock is closed; its retry just has not looked again yet
+            logger.error("shutdown: still running at the end, and left to the process exit: %s", operation)
+
+
+_shutdown: _Shutdown | None = None
+
+
+def _configured_locks() -> Any:
+    return thread_locks.impl if thread_locks.configured else None
+
+
+def begin_shutdown(grace_s: float | None = None, cancel_wait_s: float | None = None,
+                   clock: Callable[[], float] = time.monotonic) -> _Shutdown:
+    """Refuse new work and start the clock. On the event loop, at the first
+    signal (lifecycle.SignalHook); at the lifespan's end if there was none."""
+    global _shutdown
+    if _shutdown is None:
+        lifecycle.running.drain()
+        if (locks := _configured_locks()) is not None:
+            locks.drain()
+        _shutdown = _Shutdown(SHUTDOWN_GRACE_S if grace_s is None else grace_s,
+                              SHUTDOWN_CANCEL_WAIT_S if cancel_wait_s is None else cancel_wait_s, clock)
+    return _shutdown
+
+
 async def shutdown(grace_s: float | None = None, cancel_wait_s: float | None = None,
                    clock: Callable[[], float] = time.monotonic) -> None:
-    """Bounded, and never frees a chat lock while its turn might still write.
+    """Bounded, and nothing is closed under work that still uses it.
 
-    One deadline, computed here once: start + grace + cancel wait +
+    One deadline, fixed when the shutdown begins: start + grace + cancel wait +
     CLOSE_LOCK_WAIT_S. Every step waits only for the time left until its
-    phase's end or that deadline; none starts a fresh full timeout, so the
-    whole shutdown takes at most SHUTDOWN_GRACE_S + SHUTDOWN_CANCEL_WAIT_S +
-    CLOSE_LOCK_WAIT_S, however many locks are held or stuck.
+    phase's end or that deadline. The deadline bounds these steps, not the
+    process: a thread nothing can interrupt may outlive it.
 
-    (a) Draining: chat, /btw, delete and ingestion answer 503; no new lock
-        acquisitions. (Under uvicorn this runs after it has closed its
-        listeners and waited --timeout-graceful-shutdown; see the Dockerfile.)
-    (b) Until start + grace: wait for turns still running.
-    (c) Ask the rest to stop; wait until the cancel phase ends.
-    (d) The write guard's closed flag first, then the checkpoint store (its
-        saver lock taken with the time left), then the lock connections.
-        locks.close() itself refuses while any execution is still active:
-        the lock connections are then kept open (ERROR) and closed by the
-        process exiting.
-    (e) The lock's threads and the turns' finishers are stopped/joined.
+    (a) At the signal: chat, /btw, delete, document loads and memory jobs are
+        refused (503); no new lock acquisitions.
+    (b) Until start + grace: wait for whatever still runs.
+    (c) Ask the rest to stop (a delete only gets waited for; maintenance
+        finishes one that is cut off); wait until the cancel phase ends. The
+        clients are still connected and get "shutting_down": the Dockerfile
+        gives uvicorn's own wait longer than (b) and (c).
+    (d) Uvicorn has closed its requests: the write guard's closed flag, then,
+        only once no turn, delete, load or checkpoint write is left, the
+        checkpoint store and the lock connections. Otherwise both stay open
+        (ERROR) for whoever still uses them, and the process exit closes them.
+        /btw and memory jobs use neither, so they hold up nothing here.
+    (e) What still runs is logged. HTTP clients are left to the process exit:
+        a blocked worker may still be using one.
     """
-    grace_s = SHUTDOWN_GRACE_S if grace_s is None else grace_s
-    cancel_wait_s = SHUTDOWN_CANCEL_WAIT_S if cancel_wait_s is None else cancel_wait_s
-    start = clock()
-    grace_end = start + grace_s
-    cancel_end = grace_end + cancel_wait_s
-    deadline = cancel_end + CLOSE_LOCK_WAIT_S
-    _draining.set()
-    locks = thread_locks.impl if thread_locks.configured else None
-    if locks is not None:
-        locks.drain()
-
-    def quiet() -> bool:
-        return active_streams() == 0 and (locks is None or locks.acquisitions_in_progress() == 0)
-
-    if not await _wait_until(quiet, grace_end, clock):
-        logger.warning("shutting down with %d answer(s) still running; asking them to stop", active_streams())
-    executions = [e for e in locks.executions() if not e.done.is_set()] if locks is not None else []
-    for execution in executions:
-        execution.cancel.set()
-    stopped = await _wait_until(
-        lambda: all(e.done.is_set() for e in executions) and quiet(), cancel_end, clock)
-
-    clean = stopped and all(e.done.is_set() for e in executions)
-    if locks is not None:
-        locks.close_writes()
-        if not await _wait_until(lambda: locks.writes_in_flight() == 0, deadline, clock):
-            clean = False
-    if not await anyio.to_thread.run_sync(functools.partial(checkpoints.close, deadline=deadline)):
-        clean = False
-    if locks is not None:
-        closed = clean and await anyio.to_thread.run_sync(functools.partial(locks.close, deadline=deadline))
-        if not closed:
-            logger.error(
-                "shutdown: a turn or checkpoint write may still be running, or a lock connection did not "
-                "close in time; its chat locks stay held until the process exits"
-            )
-            await anyio.to_thread.run_sync(functools.partial(locks.stop_threads, deadline=deadline))
-    with _finishers_lock:
-        finishers = list(_finishers)
-    for thread in finishers:
-        await anyio.to_thread.run_sync(thread.join, max(0.0, deadline - clock()))
+    run = begin_shutdown(grace_s, cancel_wait_s, clock)
+    await asyncio.shield(run.stopping)
+    if run.closing is None:
+        run.closing = asyncio.create_task(run._close_stores())
+    await asyncio.shield(run.closing)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    yield
-    await shutdown()
+    hook = lifecycle.SignalHook(asyncio.get_running_loop(), begin_shutdown)
+    hook.install()
+    try:
+        yield
+        await shutdown()
+    finally:
+        hook.restore()
 
 
 app = FastAPI(title="ResearchGPT API", lifespan=lifespan)
@@ -316,7 +330,7 @@ def _log_failure(operation: str, e: Exception) -> None:
 
 
 def _refuse_while_draining() -> None:
-    if _draining.is_set():
+    if lifecycle.running.draining:
         raise DatabaseUnavailable("draining")
 
 
@@ -531,9 +545,9 @@ def health():
 def ready():
     """Readiness: 503 while draining, or while the checkpoint store cannot
     answer a real query (SQLite opened read-only; Postgres through the pool)."""
-    if _draining.is_set():
-        return JSONResponse(status_code=503, content=DRAINING_BODY, headers={"Retry-After": "5"})
+    _refuse_while_draining()
     checkpoints.check_ready()  # DatabaseUnavailable: 503 with Retry-After
+    _refuse_while_draining()  # the query takes a moment: the shutdown may have begun meanwhile
     return {"status": "ready"}
 
 
@@ -617,28 +631,6 @@ def ingest_rate_limit(user: dict = Depends(get_current_user)) -> None:
         )
 
 
-class ClosingStreamingResponse(StreamingResponse):
-    """Closes its events however the stream ends, or if it never starts (the
-    client gone first); then, all work stopped, runs `on_closed`. Starlette
-    leaves both to garbage collection."""
-
-    def __init__(self, events, **kwargs):
-        super().__init__(events, **kwargs)
-        self.events, self.on_closed = events, lambda: None
-
-    async def __call__(self, scope, receive, send) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            with anyio.CancelScope(shield=True):
-                try:
-                    await self.body_iterator.aclose()
-                    if hasattr(self.events, "close"):  # a sync generator: Starlette only wraps it
-                        await anyio.to_thread.run_sync(self.events.close)
-                finally:
-                    self.on_closed()
-
-
 INTERRUPT_POLL_S = 0.1
 LOCK_LOST_EVENT = {"type": "error", "code": "lock_lost", "message": "This answer was interrupted. Please ask again."}
 SHUTTING_DOWN_EVENT = {
@@ -647,60 +639,105 @@ SHUTTING_DOWN_EVENT = {
 TIMED_OUT_EVENT = {
     "type": "error", "code": "timed_out", "message": "This answer took too long and was stopped. Please ask again.",
 }
+# After one of these an answer has nothing more to say.
+_LAST_EVENTS = ('data: {"type": "done"', 'data: {"type": "error"')
 _END = object()
 
+CREATED, RUNNING, CANCEL_REQUESTED, WORK_STOPPED, CLEANED = (
+    "created", "running", "cancel requested", "work stopped", "cleaned")
 
-class _Turn:
-    """A chat turn that holds its chat's lock. Its sync event generator runs
-    one step at a time in a worker thread; meanwhile the response watches
-    (every INTERRUPT_POLL_S, no query: the heartbeat does the checking) for a
-    lost lock, a shutdown cancel or a passed deadline, and on any of them sends
-    the error event at once, without waiting for the step.
 
-    Clean-up runs exactly once, in a finisher thread, however the turn ends
-    (done, failed, lock lost, cancelled, client gone, or the body never
-    started): cancel its work, wait for the running step, close the generator (the graph
-    stops), mark the execution ended (done once its guarded writes are
-    through), and only then: last_active, the lock, the concurrency slot."""
+class _Answer:
+    """One /btw answer, and what a chat turn (_Turn) shares with it. It owns
+    its slot and is in lifecycle.running from before anything is spent on it.
 
-    def __init__(self, locks, session_id: str, token: str, execution: Execution,
-                 events: Iterator[str], slot: "ChatSlot", work: Work):
-        self.locks, self.session_id, self.token = locks, session_id, token
-        self.execution, self.events, self.slot, self.work = execution, events, slot, work
-        self._step_lock = threading.Lock()
-        self._stepping = False
-        self._closing = False
-        self._step_done = threading.Event()
-        self._step_done.set()
-        self._claim_lock = threading.Lock()
-        self._claimed = False
+    CREATED → RUNNING → (CANCEL_REQUESTED) → WORK_STOPPED → CLEANED
+
+    Its sync event generator runs one step at a time in a worker thread;
+    meanwhile the response watches (every INTERRUPT_POLL_S) for a shutdown, a
+    passed deadline or (a chat) a lost lock, and on any of them sends the error
+    event at once, without waiting for the step.
+
+    Clean-up runs exactly once, in a thread of its own, however the answer ends
+    (done, failed, cancelled, client gone, or never started): cancel its work,
+    wait for the running step, close the generator (and with it the provider's
+    stream), wait for its helper threads, and only then give anything back. A
+    step or helper nothing can interrupt keeps the slot until it returns."""
+
+    kind = "/btw answer"
+    session_id: str | None = None
+
+    def __init__(self, slot: "ChatSlot", seconds: float):
+        self.slot, self.work = slot, Work(seconds)
+        self.state = CREATED
         self.finished = threading.Event()
-        _stream_started()
+        self._events: Iterator[str] | None = None
+        self._changed = threading.Condition()
+        self._stepping = self._claimed = False
+        self._operation = lifecycle.running.add(self.kind, self.session_id, self.cancel)
+
+    def __str__(self) -> str:
+        return f"{self.kind} on {self.session_id}" if self.session_id else self.kind
+
+    # ── what a chat turn adds ──
+
+    def _begin(self) -> bool:
+        return True
+
+    def _ended_by(self, stepped: bool) -> dict | None:
+        """The error event for an answer that must not go on."""
+        return self.work.reason or (TIMED_OUT_EVENT if self.work.timed_out() else None)
+
+    def _work_stopped(self) -> None:
+        """Nothing runs for this answer any more."""
+
+    def _slot_released(self) -> None:
+        """Last: this may have to be retried for a long time. The answer stays
+        in the registry until it is done."""
+        self._forget()
+
+    def _forget(self) -> None:
+        lifecycle.running.remove(self._operation)
+        self.state = CLEANED
+
+    # ── the life of an answer ──
+
+    def response(self, events: Iterator[str]) -> "_AnswerResponse":
+        """The end of the endpoint. A cancel before this is told with a 503."""
+        with self._changed:
+            if self.work.cancelled:
+                raise DatabaseUnavailable("draining")
+            self._events = events
+        return _AnswerResponse(self)
+
+    def cancel(self) -> None:
+        """At shutdown. Does nothing to an answer that is already complete."""
+        with self._changed:
+            if not self.work.interrupt(SHUTTING_DOWN_EVENT):
+                return
+            waiting = self.state == CREATED and self._events is not None
+            if self.state in (CREATED, RUNNING):
+                self.state = CANCEL_REQUESTED
+        if waiting:  # its response may never run
+            self._clean_up()
 
     def _step(self) -> object:
         # Checked at entry: a step abandoned before it started may still run
-        # later, or never; once closing, it never touches the generator.
-        with self._step_lock:
-            if self._closing:
+        # later, or never; once clean-up has begun, it never touches the generator.
+        with self._changed:
+            if self._claimed:
                 return _END
             self._stepping = True
-            self._step_done.clear()
         try:
             with active(self.work):
-                return next(self.events, _END)
+                return next(self._events, _END)
+        except Stopped as e:  # body() tells the client, if there still is one
+            logger.warning("%s stopped: %s", self, e)
+            return _END
         finally:
-            with self._step_lock:
+            with self._changed:
                 self._stepping = False
-                self._step_done.set()
-
-    def _interrupt(self) -> dict | None:
-        if self.execution.cancel.is_set():
-            return SHUTTING_DOWN_EVENT
-        if not self.locks.write_allowed(self.session_id, self.token):
-            return LOCK_LOST_EVENT
-        if self.work.timed_out():
-            return TIMED_OUT_EVENT
-        return None
+                self._changed.notify_all()
 
     async def _next(self) -> dict:
         box: dict = {}
@@ -715,9 +752,9 @@ class _Turn:
             async def watch() -> None:
                 while True:
                     await anyio.sleep(INTERRUPT_POLL_S)
-                    event = self._interrupt()
+                    event = self._ended_by(stepped=False)
                     if event is not None:
-                        box["interrupt"] = event
+                        box["ended"] = event
                         tg.cancel_scope.cancel()
                         return
 
@@ -727,126 +764,169 @@ class _Turn:
 
     async def body(self) -> AsyncIterator[str]:
         try:
-            if not self.locks.begin(self.execution):
-                yield _sse(LOCK_LOST_EVENT)
+            with self._changed:
+                starts = self.state == CREATED and not self._claimed
+                if starts:
+                    self.state = RUNNING
+            if not (starts and self._begin()):
+                yield _sse(self._ended_by(stepped=False) or LOCK_LOST_EVENT)
                 return
             while True:
                 box = await self._next()
-                if "interrupt" in box:
-                    yield _sse(box["interrupt"])  # first; the step is left to the finisher
-                    return
-                if "error" in box:
+                if "error" in box and "ended" not in box:
                     raise box["error"]
-                event = box.get("event", _END)
-                if self.work.timed_out():
-                    yield _sse(TIMED_OUT_EVENT)
+                ended = box.get("ended") or self._ended_by(stepped=True)
+                if ended is not None:
+                    yield _sse(ended)  # first; the step is left to the clean-up
                     return
-                if event is _END:
+                if box["event"] is _END:
                     return
-                alive = self.locks.renew(self.session_id, self.token)  # activity, for the idle monitor
-                interrupt = SHUTTING_DOWN_EVENT if self.execution.cancel.is_set() else (
-                    None if alive else LOCK_LOST_EVENT)
-                if interrupt is not None:
-                    yield _sse(interrupt)
+                yield box["event"]
+                if box["event"].startswith(_LAST_EVENTS):
                     return
-                yield event
         finally:
             with anyio.CancelScope(shield=True):
                 await self.finish()
 
-    async def finish(self) -> None:
-        with self._claim_lock:
+    def _claim(self) -> bool:
+        with self._changed:
             if self._claimed:
-                return
+                return False
             self._claimed = True
+            if self.state in (CREATED, RUNNING) and not self.work.complete:
+                self.state = CANCEL_REQUESTED
         self.work.cancel()  # its provider calls end within a poll; anything else runs to its own end
-        thread = threading.Thread(target=self._finish_sync, name="chat-turn-finisher", daemon=True)
-        with _finishers_lock:
-            _finishers.add(thread)
-        thread.start()
-        # Bounded: normally the lock is free once the response ends; past the
-        # bound the finisher keeps lock and slot until the execution stops.
-        if not await anyio.to_thread.run_sync(self.finished.wait, DB_LOCK_RELEASE_WAIT_S):
-            logger.warning(
-                "turn on %s is still running %.0f s after its stream ended; its lock and slot are kept until it stops",
-                self.session_id, DB_LOCK_RELEASE_WAIT_S,
-            )
+        return True
 
-    def _finish_sync(self) -> None:
+    def _clean_up(self) -> bool:
+        if not self._claim():
+            return False
+        threading.Thread(target=self._finish, name="answer-finisher", daemon=True).start()
+        return True
+
+    def give_up(self) -> None:
+        """The endpoint failed before there was a response: nothing ever ran."""
+        if self._claim():
+            self._finish()
+
+    async def finish(self) -> None:
+        # Bounded: normally everything is free once the response ends; past the
+        # bound the clean-up keeps it until the work stops.
+        if self._clean_up() and not await anyio.to_thread.run_sync(self.finished.wait, DB_LOCK_RELEASE_WAIT_S):
+            logger.warning("%s is still running %.0f s after its stream ended; what it holds is kept until it stops",
+                           self, DB_LOCK_RELEASE_WAIT_S)
+
+    def _finish(self) -> None:
+        # Every wait below is for work that may still use what comes after it:
+        # should one fail, the rest is kept, never given back too early.
         try:
-            with self._step_lock:
-                self._closing = True
-                stepping = self._stepping
-            if stepping:
-                while not self._step_done.wait(DB_LOCK_RELEASE_WAIT_S):
-                    logger.warning("turn on %s: a graph step is still running; its lock is kept", self.session_id)
+            with self._changed:
+                while self._stepping:
+                    if not self._changed.wait(DB_LOCK_RELEASE_WAIT_S):
+                        logger.warning("%s: a step is still running; its slot is kept", self)
             try:
-                self.events.close()
+                if hasattr(self._events, "close"):
+                    self._events.close()
             except (Exception, Stopped) as e:
-                logger.error("closing the turn on %s failed: %s", self.session_id, describe_failure(e))
-            self.locks.end(self.execution)
-            while not self.execution.done.wait(DB_LOCK_RELEASE_WAIT_S):
-                logger.warning("turn on %s: a checkpoint write is still in flight; its lock is kept",
-                               self.session_id)
-            try:
-                if self.locks.holds(self.session_id, self.token):  # never for a lock it no longer owns
-                    _touch_finished(self.session_id)
-            except Exception as e:
-                logger.error("could not record activity for session %s: %s", self.session_id, describe_failure(e))
-            release_until_done(self.locks, self.session_id, self.token)
+                logger.error("closing the %s failed: %s", self, describe_failure(e))
+            self.work.seal_helpers()
+            while not self.work.wait_helpers(DB_LOCK_RELEASE_WAIT_S):
+                logger.warning("%s: a helper thread is still running; its slot is kept", self)
+            self._work_stopped()
+            self.state = WORK_STOPPED
             try:
                 self.slot.release()
             except Exception as e:
-                logger.error("could not release the chat slot of session %s: %s", self.session_id, describe_failure(e))
+                logger.error("could not release the slot of the %s: %s", self, describe_failure(e))
+            self._slot_released()
         finally:
             self.finished.set()
-            _stream_ended()
-            with _finishers_lock:
-                _finishers.discard(threading.current_thread())
 
 
-class _TurnResponse(ClosingStreamingResponse):
-    """Cleans the turn up even when its body never starts (the client gone
+class _Turn(_Answer):
+    """A chat turn: an answer that also holds its chat's lock. The lock is
+    given back only after the turn's execution is done (its work has stopped,
+    helpers included, and its guarded writes are through). If the lock's own
+    clean-up fails, the slot does not wait for it: the lock keeps its holder
+    and the turn its registry entry, so the chat stays busy, and the release is
+    retried."""
+
+    kind = "chat turn"
+
+    def __init__(self, slot: "ChatSlot", session_id: str):
+        self.session_id = session_id
+        self.locks = self.token = self.execution = None
+        super().__init__(slot, CHAT_TURN_DEADLINE_S)
+
+    def take_lock(self) -> LockLease:
+        token = thread_locks.acquire(self.session_id)
+        if token is None:
+            raise ThreadBusy(self.session_id)
+        self.locks, self.token = thread_locks.impl, token
+        self.execution = self.locks.execution(self.session_id, token)
+        return LockLease(self.session_id, token, self.work)
+
+    def _begin(self) -> bool:
+        return self.locks.begin(self.execution)
+
+    def _ended_by(self, stepped: bool) -> dict | None:
+        # A finished step is activity, for the idle monitor. No query either
+        # way: the heartbeat does the checking.
+        alive = (self.locks.renew if stepped else self.locks.write_allowed)(self.session_id, self.token)
+        return self.work.reason or (None if alive else LOCK_LOST_EVENT) or super()._ended_by(stepped)
+
+    def _work_stopped(self) -> None:
+        if self.execution is None:
+            return
+        if self.locks.abandon_if_unstarted(self.execution):
+            return
+        self.locks.end(self.execution)
+        while not self.execution.done.wait(DB_LOCK_RELEASE_WAIT_S):
+            logger.warning("%s: a checkpoint write is still in flight; its lock is kept", self)
+        try:
+            if self.locks.holds(self.session_id, self.token):  # never for a lock it no longer owns
+                _touch_finished(self.session_id)
+        except Exception as e:
+            logger.error("could not record activity for session %s: %s", self.session_id, describe_failure(e))
+
+    def _slot_released(self) -> None:
+        if self.token is None:
+            self._forget()
+        else:
+            release_soon(self.locks, self.session_id, self.token, self._forget)
+
+
+def _open(slot: ChatSlot, make: Callable[[ChatSlot], _Answer]) -> _Answer:
+    """The answer owns the slot from here on; 503 while the server shuts down."""
+    try:
+        return make(slot)
+    except BaseException:
+        slot.release()
+        raise
+
+
+class _AnswerResponse(StreamingResponse):
+    """Cleans the answer up even when its body never starts (the client gone
     before the response began): Starlette then never iterates it."""
 
-    def __init__(self, turn: _Turn):
-        super().__init__(turn.body(), media_type="text/event-stream")
-        self.turn = turn
+    def __init__(self, answer: _Answer):
+        super().__init__(answer.body(), media_type="text/event-stream")
+        self.answer = answer
 
     async def __call__(self, scope, receive, send) -> None:
+        # Starlette listens for a disconnect only below ASGI 2.4; from there on
+        # it waits for a failing send, which a silent provider never causes. So
+        # it is always told 2.3: its listener is then the only one that reads
+        # `receive`, whatever the server speaks.
+        scope = {**scope, "asgi": {**scope.get("asgi", {}), "spec_version": "2.3"}}
         try:
             await super().__call__(scope, receive, send)
+        except OSError:
+            raise ClientDisconnect() from None
         finally:
             with anyio.CancelScope(shield=True):
-                await self.turn.finish()
-
-
-def _holding(
-    make_response: Callable[[], ClosingStreamingResponse],
-    releases: tuple[Callable[[], None], ...],
-) -> ClosingStreamingResponse:
-    """/btw: a streaming response that runs `releases` once its work has
-    stopped: done, failed, cancelled or the client gone, even before the
-    stream began; at once if building it fails."""
-    def release_all() -> None:
-        for release in releases:
-            release()
-
-    try:
-        response = make_response()
-    except BaseException:
-        release_all()
-        raise
-    _stream_started()
-
-    def on_closed() -> None:
-        try:
-            release_all()
-        finally:
-            _stream_ended()
-
-    response.on_closed = on_closed
-    return response
+                await self.body_iterator.aclose()
+                await self.answer.finish()
 
 
 @app.post("/api/auth/signup", status_code=201)
@@ -920,15 +1000,23 @@ def create_session(user: dict = Depends(get_current_user)):
     return session
 
 
+@contextmanager
+def _exclusively(kind: str, session_id: str, user: dict, cancel: Callable[[], None] = lambda: None) -> Iterator[str]:
+    """The chat's lock for a delete or a load, which stays registered until
+    that lock is really released."""
+    _require_owned_session(session_id, user)
+    operation = lifecycle.running.add(kind, session_id, cancel)
+    with holding(thread_locks, session_id, lambda: lifecycle.running.remove(operation)) as token:
+        # Again under the lock: the chat may have gone or changed meanwhile.
+        _require_owned_session(session_id, user)
+        yield token
+
+
 @app.delete("/api/sessions/{session_id}")
 def delete_session(session_id: str, user: dict = Depends(get_current_user)):
     """Remove a thread along with its embeddings and its conversation history.
     Not while it is answering: 409, like a second chat request."""
-    _refuse_while_draining()
-    _require_owned_session(session_id, user)
-    with holding(thread_locks, session_id) as token:
-        # Again under the lock: the chat may have gone or changed meanwhile.
-        _require_owned_session(session_id, user)
+    with _exclusively("chat delete", session_id, user) as token:
         return _delete_session(session_id, user, token)
 
 
@@ -1030,59 +1118,29 @@ def chat(
     user: dict = Depends(get_current_user),
 ):
     admission.parsed(request)
-    slot = chat_rate_limit(user)
-    # One request per thread: a second one gets 409 at once (backend/thread_lock.py).
+    turn = _open(chat_rate_limit(user), lambda slot: _Turn(slot, session_id))
     try:
-        _refuse_while_draining()
         _require_owned_session(session_id, user)
-        token = thread_locks.acquire(session_id)
-        if token is None:
-            raise ThreadBusy(session_id)
-        locks = thread_locks.impl
-        try:
-            execution = locks.execution(session_id, token)
-        except BaseException:
-            release_soon(locks, session_id, token)
-            raise
-    except BaseException:
-        slot.release()
-        raise
-
-    def give_up() -> None:
-        locks.abandon_if_unstarted(execution)
-        release_soon(locks, session_id, token)
-        slot.release()
-
-    try:
+        # One request per thread: a second one gets 409 at once (backend/thread_lock.py).
+        lease = turn.take_lock()
         # Again under the lock: the chat may have been deleted, expired or
         # marked for either since the check above.
         session = _require_owned_session(session_id, user)
-    except BaseException:
-        give_up()
-        raise
-    try:
-        # Recorded before the graph runs: expiry skips a chat whose
-        # last_active changed, and a chat already being deleted is gone, so
-        # its checkpoint is never written again.
-        if not sessions_store.touch(SESSIONS_FILE, session_id):
-            raise HTTPException(status_code=404, detail="Session not found")
-    except (HTTPException, StoreError):
-        give_up()
-        raise
-    except Exception as e:
-        logger.error("could not record activity for session %s: %s", session_id, describe_failure(e))
-    turn = None
-    try:
+        try:
+            # Recorded before the graph runs: expiry skips a chat whose
+            # last_active changed, and a chat already being deleted is gone, so
+            # its checkpoint is never written again.
+            if not sessions_store.touch(SESSIONS_FILE, session_id):
+                raise HTTPException(status_code=404, detail="Session not found")
+        except (HTTPException, StoreError):
+            raise
+        except Exception as e:
+            logger.error("could not record activity for session %s: %s", session_id, describe_failure(e))
         # Postgres: 503 now, rather than an error event once the stream has started.
         checkpoints.check_available()
-        work = Work(CHAT_TURN_DEADLINE_S)
-        events = _chat_events(session_id, session, req, user, LockLease(session_id, token, work))
-        turn = _Turn(locks, session_id, token, execution, events, slot, work)
-        return _TurnResponse(turn)
+        return turn.response(_chat_events(session_id, session, req, user, lease))
     except BaseException:
-        if turn is not None:
-            _stream_ended()
-        give_up()
+        turn.give_up()
         raise
 
 
@@ -1102,16 +1160,6 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
     the chat's lock: it rides in the graph config to the checkpoint write
     guard, and memory logging and naming check it first."""
     is_first_message = not session.get("is_named")
-    with limit(CHAT_TURN_DEADLINE_S):
-        decision = check_input(req.message)
-    guard_debug = _guard(decision, user["id"], "chat")
-    if decision.blocked:
-        # Never reaches the graph, the session-naming model or memory.
-        return _blocked_stream(decision, guard_debug, session_name=None)
-    message = decision.text
-    # When the user said it: the statement time of anything memory learns
-    # from this message (logging happens only after the answer).
-    message_at = memory_store.now_iso()
     redactor = StreamRedactor()  # this answer's own
 
     def still_held() -> None:
@@ -1119,6 +1167,16 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
             raise LockLost(f"the turn on chat {session_id} no longer holds its lock")
 
     def turn_events():
+        decision = check_input(req.message)
+        guard_debug = _guard(decision, user["id"], "chat")
+        if decision.blocked:
+            # Never reaches the graph, the session-naming model or memory.
+            yield from _blocked_stream(decision, guard_debug, session_name=None)
+            return
+        message = decision.text
+        # When the user said it: the statement time of anything memory learns
+        # from this message (logging happens only after the answer).
+        message_at = memory_store.now_iso()
         config = {"configurable": {"thread_id": session_id, LEASE_KEY: lease}}
         # Holding the thread's lock, so a turn that looks unfinished really
         # was interrupted: repair it before this turn reads the history.
@@ -1201,10 +1259,11 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
         if "answer" in state_snapshot:
             state_snapshot["answer"] = response_text  # the filtered answer, as sent
 
-        # From here on the answer stands: the turn's deadline no longer applies,
-        # and what is left (memory, the title) cannot fail it.
+        # From here on the answer stands: neither the turn's deadline nor a
+        # shutdown can take it back, and what is left (memory, the title)
+        # cannot fail it.
         if not lease.work.complete_answer():
-            raise Stopped("timed out")
+            raise Stopped("the answer was already over")
 
         # Feed the write path. Logging is a single insert; consolidation (and
         # even deciding whether it is due) happens on a background thread.
@@ -1223,7 +1282,7 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
                 _log_failure(f"logging the turn on session {session_id} for memory", e)
 
         session_name = None
-        if is_first_message and not lease.work.cancelled:
+        if is_first_message and not lease.work.cancelled and not lifecycle.running.draining:
             session_name = generate_session_name(message)
             still_held()
 
@@ -1250,14 +1309,13 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
         """The turn's events; a failure inside it (OpenAI, Qdrant, the
         checkpoint) ends the stream with an error event, never its text.
         Nothing is logged to memory, and the next request repairs the thread.
-        A closed stream (client gone) raises GeneratorExit, not caught here."""
+        A closed stream (client gone) raises GeneratorExit and a cancelled turn
+        Stopped; neither is caught here."""
         try:
             yield from turn_events()
         except LockLost as e:
             logger.warning("chat turn on %s stopped: %s", session_id, e)
             yield _sse(LOCK_LOST_EVENT)
-        except Stopped as e:  # _Turn tells the client, if there still is one
-            logger.warning("chat turn on %s stopped: %s", session_id, e)
         except Exception as e:
             _log_failure(f"chat turn on session {session_id}", e)
             yield _sse({"type": "error", "message": TURN_FAILED_MESSAGE})
@@ -1276,51 +1334,43 @@ def btw(
     user: dict = Depends(get_current_user),
 ):
     admission.parsed(request)
-    slot = chat_rate_limit(user)
+    answer = _open(chat_rate_limit(user), lambda slot: _Answer(slot, CHAT_BTW_DEADLINE_S))
     try:
-        _refuse_while_draining()
+        return answer.response(_btw_events(req, user, answer.work))
     except BaseException:
-        slot.release()
+        answer.give_up()
         raise
-    return _holding(lambda: _btw_response(req, user), releases=(slot.release,))
 
 
-def _btw_response(req: BtwRequest, user: dict) -> StreamingResponse:
-    work = Work(CHAT_BTW_DEADLINE_S)
-    with limit(CHAT_BTW_DEADLINE_S):
+def _btw_events(req: BtwRequest, user: dict, work: Work) -> Iterator[str]:
+    redactor = StreamRedactor()
+    try:
         decision = check_input(req.message)
-    guard_debug = _guard(decision, user["id"], "btw")
-    if decision.blocked:
-        return ClosingStreamingResponse(_blocked_stream(decision, guard_debug), media_type="text/event-stream")
-
-    def event_stream():
+        guard_debug = _guard(decision, user["id"], "btw")
+        if decision.blocked:
+            yield from _blocked_stream(decision, guard_debug)
+            return
         query = decision.text.strip()
         if not query:
             yield _sse({"type": "token", "content": "Please add a question after `/btw`."})
             yield _sse({"type": "done"})
             return
-        redactor = StreamRedactor()
-        try:
-            for chunk in handle_btw(query):
-                safe = redactor.feed(chunk)
-                if safe:
-                    yield _sse({"type": "token", "content": safe})
-            tail = redactor.finish()
-        except Stopped:
-            logger.warning("/btw answer stopped: its deadline passed")
-            yield _sse(TIMED_OUT_EVENT)
-            return
-        except Exception as e:
-            _log_failure("/btw answer", e)
-            yield _sse({"type": "error", "message": TURN_FAILED_MESSAGE})
-            return
-        finally:
-            redactor.abort()  # failed or cancelled: what it still held is never sent
-        if tail:
-            yield _sse({"type": "token", "content": tail})
-        yield _sse({"type": "done"})
-
-    return ClosingStreamingResponse(within(work, event_stream()), media_type="text/event-stream")
+        for chunk in handle_btw(query):
+            safe = redactor.feed(chunk)
+            if safe:
+                yield _sse({"type": "token", "content": safe})
+        tail = redactor.finish()
+    except Exception as e:
+        _log_failure("/btw answer", e)
+        yield _sse({"type": "error", "message": TURN_FAILED_MESSAGE})
+        return
+    finally:
+        redactor.abort()  # failed or cancelled: what it still held is never sent
+    if not work.complete_answer():
+        raise Stopped("the answer was already over")
+    if tail:
+        yield _sse({"type": "token", "content": tail})
+    yield _sse({"type": "done"})
 
 
 # ── Documents ────────────────────────────────────────────────────────────────
@@ -1333,15 +1383,16 @@ def _ingesting(session_id: str, user: dict) -> Iterator[Callable[[], None]]:
     is checked again under the lock, and the yielded guard() runs before
     every persistent write (the Qdrant collection is created by the first
     add_paper): a chat deleted or marked meanwhile is never recreated, and a
-    lost lock stops the load. It takes no chat slot and no chat rate window
-    (those are chat_rate_limit's); uploads count in the ingest window only.
-    The sessions.json lock is never held here: records are read lock-free."""
-    _refuse_while_draining()
-    _require_owned_session(session_id, user)
-    with holding(thread_locks, session_id) as token:
-        _require_owned_session(session_id, user)
-
+    lost lock stops the load; so does a shutdown that has waited long enough,
+    between two files and before a write, never in the middle of one. It takes
+    no chat slot and no chat rate window (those are chat_rate_limit's); uploads
+    count in the ingest window only. The sessions.json lock is never held here:
+    records are read lock-free."""
+    stop = threading.Event()
+    with _exclusively("document load", session_id, user, stop.set) as token:
         def guard() -> None:
+            if stop.is_set():
+                raise DatabaseUnavailable("draining")
             if not thread_locks.write_allowed(session_id, token):
                 raise LockLost(f"lost the lock on chat {session_id} while loading documents")
             _require_owned_session(session_id, user)
@@ -1378,6 +1429,8 @@ def _load_failure(e: Exception, session_id: str) -> str:
         return URL_REFUSED
     if isinstance(e, PaperNotFound):
         return PAPER_NOT_FOUND
+    if isinstance(e, DatabaseUnavailable):  # the shutdown; what was loaded before it stays reported as loaded
+        return DRAINING_BODY["message"]
     _log_failure(f"loading a document into session {session_id}", e)
     return LOAD_FAILED
 
@@ -1440,6 +1493,7 @@ def _upload_files(session_id: str, files: list[UploadFile], guard: Callable[[], 
                 raise UploadRejected(
                     422, f"Too many files in one upload (at most {guardrails.UPLOAD_MAX_FILES})"
                 )
+            guard()
             # One byte over the limit is enough to know it is too large.
             content = f.file.read(max_file_bytes() + 1)
             title, suffix = validate(f.filename, content)
@@ -1476,6 +1530,7 @@ def load_urls(
         results = []
         for url in req.urls:
             try:
+                guard()
                 docs = load_webpage(url)
                 warnings = _ingest(docs, session_id, guard)
                 results.append({"name": url, "status": "ok", "warnings": warnings})
@@ -1505,7 +1560,7 @@ def load_arxiv_paper(
             return {"name": loaded_title, "status": "ok", "warnings": warnings}
         except UploadRejected as e:
             raise HTTPException(status_code=e.code, detail=str(e))
-        except (LockLost, StoreError, HTTPException):
+        except (LockLost, StoreError, HTTPException, DatabaseUnavailable):
             raise
         except Exception as e:
             raise HTTPException(status_code=400, detail=_load_failure(e, session_id)) from None

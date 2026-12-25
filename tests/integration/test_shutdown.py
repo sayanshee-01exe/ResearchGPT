@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, ToolMessage
 
-from backend import memory, rag_graph
+from backend import lifecycle, memory, rag_graph
 from backend.checkpointer import Checkpoints
 from backend.models import RelevancyDecision, RouterDecision
 from backend.recovery import INTERRUPTED_TEXT
@@ -64,13 +64,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
     monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
     monkeypatch.setattr(api, "generate_session_name", lambda message: "Shutdown Test")
-    monkeypatch.setattr(api, "_active_streams", 0)
 
     db_path = str(tmp_path / "cp.db")
 
     def start_app():
         """A fresh graph and checkpoint store on the same file: a (re)started app."""
-        api._draining.clear()
+        lifecycle.running, api._shutdown = lifecycle.Registry(), None
         thread_locks.install(InProcessThreadLock())
         graph = rag_graph.build_graph(db_path=db_path)
         monkeypatch.setattr(api, "graph", graph)
@@ -115,7 +114,7 @@ def test_shutdown_waits_for_a_stream_that_finishes_in_time(env):
     anyio.run(env.api.shutdown, 10.0)  # returns once the stream has ended, well before 10 s
     worker.join(10)
     assert out["events"][-1]["type"] == "done"
-    assert env.api.active_streams() == 0
+    assert len(lifecycle.running.operations()) == 0
 
 
 def test_shutdown_with_an_active_stream_is_bounded_and_the_turn_is_repaired(env, monkeypatch):
@@ -128,7 +127,7 @@ def test_shutdown_with_an_active_stream_is_bounded_and_the_turn_is_repaired(env,
     worker.start()
     try:
         assert env.model.entered.wait(10)
-        assert env.api.active_streams() == 1
+        assert len(lifecycle.running.operations()) == 1
 
         started = time.monotonic()
         anyio.run(env.api.shutdown, 0.3, 0.3)  # neither hangs nor raises
@@ -143,9 +142,9 @@ def test_shutdown_with_an_active_stream_is_bounded_and_the_turn_is_repaired(env,
         env.model.gate.set()  # the model returns; its checkpoint write fails on the closed store
         worker.join(10)
     deadline = time.monotonic() + 10
-    while env.api.active_streams() and time.monotonic() < deadline:
+    while len(lifecycle.running.operations()) and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert env.api.active_streams() == 0
+    assert len(lifecycle.running.operations()) == 0
 
     env.start_app()  # restart
     env.model.gate = None
@@ -218,7 +217,7 @@ def test_a_wedged_turn_keeps_its_lock_past_shutdown_and_nothing_is_written_after
             started = time.monotonic()
             anyio.run(env.api.shutdown, 0.2, 0.2)
             assert time.monotonic() - started < 8
-        assert order == ["locks.close_writes", "store.close"]  # the lock connections are left open
+        assert order == ["locks.close_writes"]  # the store and the lock connections are left open
         assert "its chat locks stay held until the process exits" in caplog.text
         assert lock.is_busy(sid)
         worker.join(10)
@@ -309,6 +308,5 @@ def test_every_shutdown_step_shares_one_deadline(env, monkeypatch, wedged):
     grace, cancel = 30.0, 10.0
     anyio.run(lambda: env.api.shutdown(grace, cancel, clock=clock))
     expected = 1000 + grace + cancel + env.api.CLOSE_LOCK_WAIT_S
-    assert seen["store"] == expected
-    assert seen["locks" if not wedged else "threads"] == expected
-    assert ("locks" in seen) is (not wedged)  # a wedged turn never has its lock closed
+    # A wedged turn has neither its store nor its lock closed.
+    assert seen == ({"threads": expected} if wedged else {"store": expected, "locks": expected})

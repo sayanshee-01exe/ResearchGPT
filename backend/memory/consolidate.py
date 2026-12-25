@@ -13,6 +13,13 @@ same transaction that writes the results. If the claim comes up short — the
 user hit "Forget everything", deleted the session, or another worker got
 there first — the unit rolls back and removes the vectors it upserted, so
 deletion always wins and nothing is written twice.
+
+A shutdown refuses new runs and cancels running ones between two phases or in
+a model call: extracting, validating and planning write nothing, so the turns
+simply stay pending. The write phase (vectors, transaction, replaced vectors)
+is never cut by a cancel. Only the process ending in the middle of it can
+leave a vector without a row, which recall ignores; the transaction itself is
+all or nothing.
 """
 
 import hashlib
@@ -33,7 +40,9 @@ from openai import APIStatusError, BadRequestError, ContentFilterFinishReasonErr
 from pydantic import ValidationError
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
-from backend.deadlines import openai_options
+from backend import lifecycle
+from backend.checkpointer import DatabaseUnavailable
+from backend.deadlines import Stopped, Work, active, check, openai_options, unbroken
 from backend.guardrails.output import describe_error
 from backend.memory import (
     MEMORY_CONSOLIDATE_AFTER_HOURS,
@@ -157,10 +166,30 @@ def _run_if_due(user_id: str) -> None:
         logger.exception("memory consolidation trigger failed for user %s", user_id)
 
 
-def maybe_consolidate(user_id: str) -> threading.Thread:
-    """Fire-and-forget. Even the trigger check runs off the request thread."""
-    thread = threading.Thread(target=_run_if_due, args=(user_id,), daemon=True, name="memory-consolidate")
-    thread.start()
+def maybe_consolidate(user_id: str) -> threading.Thread | None:
+    """Fire-and-forget. Even the trigger check runs off the request thread.
+    None: the server is shutting down; the turns stay pending."""
+    work = Work(math.inf)  # not the answer's: its calls have their own deadlines
+    try:
+        operation = lifecycle.running.add("memory job", cancel=work.interrupt)
+    except DatabaseUnavailable:
+        return None
+
+    def run() -> None:
+        try:
+            with active(work):
+                _run_if_due(user_id)
+        except Stopped:
+            logger.info("memory consolidation for user %s stopped by the shutdown; its turns stay pending", user_id)
+        finally:
+            lifecycle.running.remove(operation)
+
+    thread = threading.Thread(target=run, daemon=True, name="memory-consolidate")
+    try:
+        thread.start()
+    except BaseException:
+        lifecycle.running.remove(operation)
+        raise
     return thread
 
 
@@ -349,15 +378,17 @@ def consolidate_session(
 
     Order: all LLM/embedding work, then upsert vectors under fresh point ids,
     then claim + write in one transaction, then drop replaced vectors.
+    Stopped (a shutdown) can only come out of the first part.
     """
+    check()
     validator = llm or validate.validator_llm
     llm = llm or memory_llm
     embeddings = embeddings if embeddings is not None else vectors.consolidation_embeddings
-    turn_ids = [t["id"] for t in turns]
 
     previous = store.episode_for_session(user_id, session_id)
     episode = _summarize(llm, previous, turns)
     candidates, reasons = policy.check_candidates(_extract_facts(llm, turns), turns, user_id)
+    check()
     verdicts = validate.validate_batch(validator, candidates)
     accepted = [c for c, reason in verdicts if not reason]
     reasons += [reason for _, reason in verdicts if reason]
@@ -367,9 +398,20 @@ def consolidate_session(
             "memory: session %s: accepted %d candidate(s), rejected %s",
             session_id, len(accepted), dict(sorted(Counter(reasons).items())),
         )
+    check()
     actions = _plan_facts(user_id, accepted, client=client, embeddings=embeddings, llm=llm)
 
     episode_vector = vectors.embed(_episode_text(episode), embeddings)
+    with unbroken():
+        return _write(user_id, session_id, turns, previous, episode, episode_vector, actions, client)
+
+
+def _write(
+    user_id: str, session_id: str, turns: list[dict], previous: dict | None, episode: EpisodeSummary,
+    episode_vector: list[float], actions: list[_FactAction], client,
+) -> bool:
+    """The write phase of consolidate_session."""
+    turn_ids = [t["id"] for t in turns]
     episode_point = str(uuid.uuid4())
     new_fact_points = [a.fact_id for a in actions if a.kind != "touch"]
     stale_fact_points: list[str] = []

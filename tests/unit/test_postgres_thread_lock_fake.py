@@ -273,7 +273,54 @@ def test_release_with_a_wrong_or_stale_token_is_a_no_op(make_lock, server):
     assert len(server.locks) == 1 and lock.holds("a", new)
 
 
+def given_back_once(lock, server, execution):
+    """What clean-up owes, whichever path ran it. (That Postgres frees an
+    advisory lock with its session is the fake server's assumption too.)"""
+    assert permits(lock) == lock.max_connections  # a BoundedSemaphore: twice would raise
+    assert lock._holders == {} and server.locks == {}
+    assert all(c.closed for c in server.conns) and execution.done.is_set()
+    return True
+
+
+@pytest.mark.parametrize("winner", ["release", "shutdown", "shutdown, long before"])
+def test_release_and_shutdown_clean_up_once_in_either_order(make_lock, server, monkeypatch, winner):
+    """The winner is held inside its clean-up until the other one waits for it."""
+    lock = make_lock(max_connections=1)
+    token, execution = running(lock, "a")
+    lock.end(execution)
+    holder, results = lock._holders["a"], []
+    inside, go_on = threading.Event(), threading.Event()
+    real_close = holder.conn.close
+
+    def slow_close():
+        inside.set()
+        assert go_on.wait(10)
+        real_close()
+
+    holder.conn.close = slow_close
+    paths = {"release": lambda: results.append(lock.release("a", token)), "shutdown": lambda: results.append(lock.close())}
+    first, second = ("release", "shutdown") if winner == "release" else ("shutdown", "release")
+    leading, following = threading.Thread(target=paths[first]), threading.Thread(target=paths[second])
+    leading.start()
+    assert inside.wait(5)
+    if winner == "shutdown, long before":
+        go_on.set()
+        leading.join(10)
+    following.start()
+    if not go_on.is_set():
+        following.join(0.2)
+        assert following.is_alive() and results == [] and permits(lock) == 0  # nothing given back yet
+        go_on.set()
+    for thread in (leading, following):
+        thread.join(10)
+    assert results == [True, True] and given_back_once(lock, server, execution)
+    # Only a normal release asks for the unlock; a shutdown closes the session.
+    assert server.unlocks() == (1 if winner == "release" else 0)
+    assert lock.release("a", token) and lock.close() and given_back_once(lock, server, execution)
+
+
 def test_two_cleanup_paths_at_once_release_exactly_once(make_lock, server):
+    """Unforced: the scheduler picks the order, and what is owed is the same."""
     lock = make_lock(max_connections=1)
     token, execution = running(lock, "a")
     lock.end(execution)  # done: release and close may both proceed
@@ -293,9 +340,8 @@ def test_two_cleanup_paths_at_once_release_exactly_once(make_lock, server):
         t.start()
     for t in threads:
         t.join(10)
-    assert all(results) and len(results) == 3
-    assert server.unlocks() == 1  # one clean-up ran
-    assert permits(lock) == 1  # released once: a second release would overflow the bounded semaphore
+    assert results == [True] * 3 and given_back_once(lock, server, execution)
+    assert server.unlocks() <= 1  # none if the shutdown came first
 
 
 # ── heartbeat ────────────────────────────────────────────────────────────────
@@ -621,7 +667,6 @@ def test_api_shutdown_with_held_locks_and_a_blocked_clean_up_ends_by_its_deadlin
     previous = thread_locks.install(lock)
     monkeypatch.setattr(api, "CLOSE_LOCK_WAIT_S", 1.0)
     monkeypatch.setattr(api, "checkpoints", type("C", (), {"close": staticmethod(lambda deadline=None: True)})())
-    monkeypatch.setattr(api, "_active_streams", 0)
     for sid in ["a", "b", "c", "d"]:  # four chats whose turns ended but were not yet released
         token, execution = running(lock, sid)
         lock.end(execution)
@@ -638,6 +683,5 @@ def test_api_shutdown_with_held_locks_and_a_blocked_clean_up_ends_by_its_deadlin
         assert set(lock._holders) == {"c"}  # the three others closed, c kept
     finally:
         stuck.cleanup_mutex.release()
-        api._draining.clear()
         lock.reset()
         thread_locks.install(previous)
