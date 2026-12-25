@@ -43,6 +43,7 @@ from backend.checkpointer import (
     redact_password,
     refuse_pooler,
 )
+from backend.deadlines import Work
 from backend.guardrails.output import describe_error
 
 logger = logging.getLogger(__name__)
@@ -97,11 +98,12 @@ class LockLease:
     LangChain into tracing metadata. It never prints its token, copies as
     itself, and refuses to be pickled, so persisting it fails loudly."""
 
-    __slots__ = ("session_id", "token")
+    __slots__ = ("session_id", "token", "work")
 
-    def __init__(self, session_id: str, token: str):
+    def __init__(self, session_id: str, token: str, work: Work | None = None):
         self.session_id = session_id
         self.token = token
+        self.work = work  # the turn's deadline: an answer that is over writes nothing more
 
     def __repr__(self) -> str:
         return "LockLease(<redacted>)"

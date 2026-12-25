@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import sessions_store
+from backend.deadlines import Work
 from backend.guardrails import ratelimit
 from backend.thread_lock import InProcessThreadLock, thread_locks
 
@@ -318,7 +319,7 @@ def test_cleanup_runs_exactly_once_when_several_paths_end_the_turn(env):
 
     locks = Locks()
     token = locks.acquire("s")
-    turn = _Turn(locks, "s", token, locks.execution("s", token), iter(["data: {}\n\n"]), Slot())
+    turn = _Turn(locks, "s", token, locks.execution("s", token), iter(["data: {}\n\n"]), Slot(), Work(180))
 
     async def main():
         async with anyio.create_task_group() as tg:

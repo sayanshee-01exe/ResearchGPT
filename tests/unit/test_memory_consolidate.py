@@ -531,7 +531,7 @@ def sleeps(monkeypatch):
 def test_transient_qdrant_errors_are_retried_with_backoff(seed, qdrant, emb, make_llm, sleeps):
     flaky = FlakyClient(qdrant, {
         "query_points": [http_error(502)],
-        "upsert": [http_error(503), CONNECT_ERROR, http_error(500)],
+        "upsert": [CONNECT_ERROR],
     })
     seed.turns(USER, SESSION, MESSAGES)
     llm = llm_with(make_llm, [VLM_FACT])
@@ -541,8 +541,7 @@ def test_transient_qdrant_errors_are_retried_with_backoff(seed, qdrant, emb, mak
     assert [f["fact"] for f in store.active_facts(USER)] == [VLM_FACT.fact]
     assert point_count(qdrant, vectors.SEMANTIC_COLLECTION) == 1
     assert point_count(qdrant, vectors.EPISODIC_COLLECTION) == 1
-    # Search: one retry. Fact upsert: three retries, backing off 0.5s, 1s, 2s.
-    assert sleeps == [0.5, 0.5, 1.0, 2.0]
+    assert sleeps == [0.5, 0.5]  # one retry for the search, one for the fact upsert
 
 
 def test_turns_stay_pending_when_every_retry_fails(seed, qdrant, emb, make_llm, sleeps):
@@ -551,8 +550,8 @@ def test_turns_stay_pending_when_every_retry_fails(seed, qdrant, emb, make_llm, 
     llm = llm_with(make_llm, [VLM_FACT])
     assert consolidate.consolidate_user(USER, client=flaky, embeddings=emb, llm=llm) == 0
 
-    assert flaky.calls["upsert"] == 1 + consolidate.QDRANT_RETRIES
-    assert sleeps[:3] == [0.5, 1.0, 2.0]
+    assert flaky.calls["upsert"] == 2  # one retry; the turns wait for a later attempt
+    assert sleeps == [0.5]
     assert unconsolidated() == 6
     assert store.active_facts(USER) == [] and store.episode_for_session(USER, SESSION) is None
     assert point_count(qdrant, vectors.SEMANTIC_COLLECTION) == 0

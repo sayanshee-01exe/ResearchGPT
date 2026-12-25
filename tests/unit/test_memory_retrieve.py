@@ -225,7 +225,7 @@ def test_hanging_embedder_times_out_and_later_recalls_work(seed, qdrant, emb, mo
 
 @pytest.mark.parametrize(
     "name, timeout, retries",
-    [("recall_embeddings", 2, 0), ("consolidation_embeddings", 30, 2)],
+    [("recall_embeddings", 2, 0), ("consolidation_embeddings", 30, 1)],
     ids=["recall", "consolidation"],
 )
 def test_memory_embedder_settings_and_shared_cache(name, timeout, retries):
@@ -234,7 +234,9 @@ def test_memory_embedder_settings_and_shared_cache(name, timeout, retries):
     embedder = getattr(vectors, name)
     base = embedder.underlying_embeddings
     assert base.model == vector_store.base_embeddings.model
-    assert base.request_timeout == timeout and base.max_retries == retries
+    assert base.request_timeout == timeout and base.max_retries == 0
+    transport = base.http_client._transport  # the one place that retries
+    assert transport._call_s == timeout and transport._retries == retries
     # Same namespace and store as the shared embedder, so cache entries are shared.
     text = "attention is all you need"
     assert (

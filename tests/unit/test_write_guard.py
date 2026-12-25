@@ -16,6 +16,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
 from backend.checkpointer import LEASE_KEY, LockLost, guard_writes
+from backend.deadlines import Stopped, Work
 from backend.recovery import recover_thread
 from backend.thread_lock import InProcessThreadLock, LockLease
 
@@ -179,3 +180,20 @@ def test_the_lease_is_never_stored_traced_or_logged(setup, caplog):
         assert token not in repr(checkpoint.metadata) and token not in repr(checkpoint.config)
     setup.saver.conn.commit()
     assert token.encode() not in setup.db.read_bytes()
+
+
+def test_an_answer_that_is_over_writes_nothing_more(setup):
+    """Its lock is still held: a step that could not be interrupted runs on."""
+    token, _, _ = turn(setup.lock)
+    over, complete = Work(0), Work(30)
+    complete.complete_answer()
+    complete.cancel()  # the client left after the answer was finished
+
+    def config(work):
+        return {"configurable": {"thread_id": "chat-1", LEASE_KEY: LockLease("chat-1", token, work)}}
+
+    with pytest.raises(Stopped, match="timed out"):
+        run(setup.graph, config(over))
+    assert setup.recorder.configs == []
+    run(setup.graph, config(complete))
+    assert setup.graph.get_state(config(complete)).values["answer"] == "An answer."

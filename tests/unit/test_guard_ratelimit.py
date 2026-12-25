@@ -1,6 +1,10 @@
 """Rate limiters, driven by a fake clock."""
 
+import os
+import subprocess
+import sys
 import threading
+import time
 
 import pytest
 
@@ -116,16 +120,17 @@ def test_a_key_flood_never_erases_an_active_history(clock, monkeypatch):
     assert limiter.hit("newcomer", 3, 60) is None  # room again
 
 
-def test_slot_keys_are_bounded_and_removed(clock, monkeypatch):
+def test_slot_keys_are_bounded_and_removed(monkeypatch):
     monkeypatch.setattr(ratelimit, "MAX_KEYS", 2)
-    slots = ConcurrencyLimiter(clock)
-    a, _ = slots.acquire("a", 1, 120)
-    slots.acquire("b", 1, 120)  # never released
-    assert slots.acquire("c", 1, 120) == (None, 120)
+    slots = ConcurrencyLimiter()
+    a = slots.acquire("a", 2)
+    assert slots.acquire("b", 1)  # never released
+    assert slots.acquire("c", 1) is None  # full: a newcomer waits, no owner loses a slot
+    assert slots.acquire("a", 2)  # someone already in it may still take their second
+    slots.reset()
+    a = slots.acquire("a", 1)
     slots.release("a", a)
-    assert slots.held("a") == 0 and set(slots._leases) == {"b"}
-    clock.now += 120
-    assert slots.acquire("c", 1, 120)[0] and set(slots._leases) == {"c"}
+    assert slots._slots == {}
 
 
 def test_a_limit_of_zero_refuses_everything(clock):
@@ -178,26 +183,56 @@ def test_refunding_the_last_attempt_forgets_the_key(clock):
 
 # ── Concurrent streams ───────────────────────────────────────────────────────
 
-def test_concurrency_limit_and_release(clock):
-    slots = ConcurrencyLimiter(clock)
-    a, _ = slots.acquire("u", limit=2, lease_s=120)
-    b, _ = slots.acquire("u", limit=2, lease_s=120)
+def test_concurrency_limit_and_release():
+    slots = ConcurrencyLimiter()
+    a, b = slots.acquire("u", 2), slots.acquire("u", 2)
     assert a and b and a != b
-    lease, wait = slots.acquire("u", 2, 120)
-    assert lease is None and wait == pytest.approx(120)
+    assert slots.acquire("u", 2) is None and slots.held("u") == 2
     slots.release("u", a)
-    slots.release("u", a)  # releasing twice is harmless
-    assert slots.acquire("u", 2, 120)[0] is not None
-
-
-def test_leases_expire(clock):
-    slots = ConcurrencyLimiter(clock)
-    slots.acquire("u", 1, 120)
-    clock.now += 119
-    assert slots.acquire("u", 1, 120) == (None, pytest.approx(1))
-    clock.now += 1
-    assert slots.acquire("u", 1, 120)[0] is not None
+    slots.release("u", a)  # releasing twice is harmless, and never frees b
     assert slots.held("u") == 1
+    assert slots.acquire("u", 2) and slots.acquire("u", 2) is None
+
+
+def test_a_slot_outlives_the_old_120_second_lease(monkeypatch):
+    """It is its owner's until released, however long the answer takes."""
+    slots = ConcurrencyLimiter()
+    mine = slots.acquire("u", 1)
+    now = time.monotonic()
+    for later in (119, 121, 181, 86_400):
+        monkeypatch.setattr(time, "monotonic", lambda: now + later)
+        assert slots.held("u") == 1 and slots.acquire("u", 1) is None
+    slots.release("u", mine)
+    assert slots.acquire("u", 1)
+
+
+def test_many_requests_at_once_never_exceed_the_limit_past_the_old_lease(monkeypatch):
+    slots, now, later = ConcurrencyLimiter(), time.monotonic(), [0]
+    monkeypatch.setattr(ratelimit.time, "monotonic", lambda: now + later[0])
+    owned, refused, start = [], [], threading.Barrier(20)
+
+    def ask():
+        start.wait()
+        slot = slots.acquire("u", 2)
+        (owned if slot else refused).append(slot)
+
+    for later[0] in (0, 121):  # nobody has stopped in between
+        threads = [threading.Thread(target=ask) for _ in range(20)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert len(set(owned)) == slots.held("u") == 2
+    assert len(refused) == 38
+
+
+def test_the_removed_lease_setting_is_reported_without_its_value():
+    code = "import logging; logging.basicConfig(); import backend.guardrails"
+    for value, warned in (("7654321", True), ("", False)):
+        run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                             env={**os.environ, "RATE_CHAT_LEASE_S": value})
+        assert run.returncode == 0 and ("RATE_CHAT_LEASE_S is set but no longer used" in run.stderr) == warned
+        assert "7654321" not in run.stderr
 
 
 @pytest.mark.parametrize("seconds, header", [(0.01, "1"), (1.0, "1"), (1.2, "2"), (59.5, "60")])
@@ -209,4 +244,3 @@ def test_defaults():
     assert guardrails.RATE_CHAT_PER_MIN == 20
     assert guardrails.RATE_INGEST_PER_HOUR == 10
     assert guardrails.RATE_CHAT_CONCURRENT == 2
-    assert guardrails.RATE_CHAT_LEASE_S == 120

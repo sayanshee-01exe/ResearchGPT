@@ -130,7 +130,7 @@ class StubBtwLLM:
 
 def fake_tavily(case):
     class FakeTavily:
-        def __init__(self, api_key=None):
+        def __init__(self, api_key=None, session=None):
             pass
 
         def search(self, query, max_results=5):

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage
 
+from backend.deadlines import Work
 from backend.guardrails import ratelimit
 from backend.guardrails.output import redact
 from backend.memory import store
@@ -201,7 +202,7 @@ def test_a_client_that_leaves_ends_the_redaction_and_nothing_held_is_sent(env, m
     if kind == "chat":
         monkeypatch.setattr(thread_locks.impl, "write_allowed", lambda *a: True)
         env.graph.pieces = pieces
-        lease = type("Lease", (), {"token": "t"})()
+        lease = type("Lease", (), {"token": "t", "work": Work(180)})()
         stream = env.api._chat_events(env.sid, {"is_named": True}, env.api.ChatRequest(message="q"),
                                       {"id": env.user_id}, lease)
     else:

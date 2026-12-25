@@ -16,6 +16,16 @@ from qdrant_client.models import (
     VectorParams,
 )
 
+from backend.deadlines import (
+    EMBEDDING_DEADLINE_S,
+    QDRANT_CALL_DEADLINE_S,
+    VECTOR_SEARCH_DEADLINE_S,
+    bounded_qdrant,
+    limit,
+    load_tokenizer,
+    openai_options,
+)
+
 load_dotenv()
 
 # ── Config ───────────────────────────────────────────────────────────────────
@@ -29,7 +39,15 @@ MAX_K = 50
 
 # ── Singletons ────────────────────────────────────────────────────────────────
 
-base_embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
+class Embeddings(OpenAIEmbeddings):
+    """Embeds token ids, so its first call may download the tokenizer."""
+
+    def embed_documents(self, texts, *args, **kwargs):
+        load_tokenizer(self.tiktoken_model_name or self.model)
+        return super().embed_documents(texts, *args, **kwargs)
+
+
+base_embeddings = Embeddings(model="text-embedding-3-small", **openai_options(EMBEDDING_DEADLINE_S))
 embedding_file_store = LocalFileStore("./embedding_cache/")
 embeddings = CacheBackedEmbeddings.from_bytes_store(
     base_embeddings,
@@ -39,11 +57,11 @@ embeddings = CacheBackedEmbeddings.from_bytes_store(
     key_encoder="blake2b",
 )
 
-qdrant_client = QdrantClient(
+qdrant_client = bounded_qdrant(QdrantClient(
     url=os.environ["QDRANT_URL"],
     api_key=os.environ["QDRANT_API_KEY"],
-    timeout=120,
-)
+    timeout=QDRANT_CALL_DEADLINE_S,
+))
 
 
 # ── Collection ───────────────────────────────────────────────────────────────
@@ -174,9 +192,10 @@ def search(
     value. It replaces any stored value, and a stored retrieval_origin is
     dropped: both describe this
     search, never the document. The model never sees them (wrap_document)."""
-    hits = get_vectorstore(session_id).similarity_search_with_score(
-        query, k=k, filter=title_filter(titles)
-    )
+    with limit(VECTOR_SEARCH_DEADLINE_S):  # embedding the question included
+        hits = get_vectorstore(session_id).similarity_search_with_score(
+            query, k=k, filter=title_filter(titles)
+        )
     docs = []
     for doc, score in hits:
         doc.metadata.pop("retrieval_origin", None)

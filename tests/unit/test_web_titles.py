@@ -67,7 +67,7 @@ def test_web_search_documents_carry_the_clean_title():
 
 def test_claim_verification_prompt_shows_the_clean_title(monkeypatch):
     class FakeTavily:
-        def __init__(self, api_key=None):
+        def __init__(self, api_key=None, session=None):
             pass
 
         def search(self, query, max_results=5):
@@ -91,7 +91,7 @@ def test_btw_prompt_shows_the_clean_title(monkeypatch):
     from backend.models import BtwRouteDecision
 
     class FakeTavily:
-        def __init__(self, api_key=None):
+        def __init__(self, api_key=None, session=None):
             pass
 
         def search(self, query, max_results=3):

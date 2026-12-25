@@ -16,6 +16,7 @@ prove the gating logic only.
 
 from langchain_openai import ChatOpenAI
 
+from backend.deadlines import openai_options
 from backend.guardrails.untrusted import _escape_text
 from backend.memory import MEMORY_MODEL
 from backend.memory.policy import DURABLE_CATEGORIES, Candidate
@@ -24,7 +25,7 @@ from backend.models import FactVerdict, FactVerdicts
 VALIDATE_VERSION = "validate-v1"
 VALIDATE_TIMEOUT_S = 60
 
-validator_llm = ChatOpenAI(model=MEMORY_MODEL, timeout=VALIDATE_TIMEOUT_S, max_retries=1)
+validator_llm = ChatOpenAI(model=MEMORY_MODEL, **openai_options(VALIDATE_TIMEOUT_S))
 
 VALIDATE_SYSTEM = (
     "You check candidate facts about a user against the user's own message they "
