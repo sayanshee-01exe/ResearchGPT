@@ -216,8 +216,9 @@ and the defaults: 2×(4+16+2) + 2 + 3 + 10 = 59 normally, but about 103 during t
 too many. With `DB_LOCK_CONNECTIONS_MAX=8`: 2×2×(4+8+2) + 2 + 3 + 10 = 71.
 
 **Still per process, even with Postgres:** the rate-limit windows, the ingest window, the
-streaming-slot counter, `users.json` writes, the memory consolidation lock, `memory.db`'s WAL
-setup and the cache of indexed collections. **Not shared across replicas at all:**
+streaming-slot counter, the memory consolidation lock, `memory.db`'s WAL
+setup and the cache of indexed collections. (`users.json` and `sessions.json` are locked across
+the processes of one host, see [Data files](#data-files).) **Not shared across replicas at all:**
 `sessions.json`, `users.json`, `memory.db` and uploaded documents, so replicas on several hosts
 are still not supported.
 
@@ -269,9 +270,9 @@ the locks with them.
 1. Add a Postgres service to the project.
 2. On the API service, set `DATABASE_URL` to the reference variable `${{Postgres.DATABASE_URL}}`
    (Railway's private network), and optionally `DB_POOL_MAX`.
-3. Keep the API service's volume: `sessions.json`, `users.json` and `memory.db` are still files
-   on it, so the app still runs as one service on one host, and maintenance still runs inside
-   that service.
+3. Keep the API service's volume, mounted as a folder (see [Data files](#data-files)):
+   `sessions.json`, `users.json` and `memory.db` are still files on it, so the app still runs as
+   one service on one host, and maintenance still runs inside that service.
 4. Set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to at least 40 (see [Shutdown](#shutdown)), and
    check the [connection budget](#chat-locks-with-postgres) against the plan's `max_connections`.
 
@@ -515,7 +516,7 @@ ResearchGPT keeps three kinds of per-user memory:
 
 | Kind | What | Stored in |
 |---|---|---|
-| **Procedural** | How to answer: `skills/*.md` (answering from papers, comparing papers, literature reviews, explaining concepts). Up to 2 are chosen per turn by route and keywords — no LLM call | The repo |
+| **Procedural** | How to answer: `skills/*.md` (answering from papers, comparing papers, literature reviews, explaining concepts). Up to 2 are chosen per turn by route and keywords — no LLM call | The repo (the Docker image copies `skills/`; a skill that does not load is named in an ERROR at startup, unless `MEMORY_ENABLED=false`) |
 | **Semantic** | Durable facts about you, limited to: research interest, field, expertise level, current project, answer preference, tool preference | SQLite `semantic_facts` + Qdrant `papeer_memory_semantic` |
 | **Episodic** | A ≤120-word summary of each past session | SQLite `episodes` + Qdrant `papeer_memory_episodic` |
 
@@ -751,6 +752,85 @@ If the answer had already been written and only the clean-up was lost, that answ
 
 ---
 
+## Data Files
+
+Accounts (`users.json`, `PAPEER_USERS_FILE`) and chat records (`sessions.json`,
+`PAPEER_SESSIONS_FILE`) are JSON files, each one object of records. The API and the maintenance
+command read and change them only through [backend/json_store.py](backend/json_store.py).
+
+**Where it works.** One host and a local disk; several processes on that host may share the files.
+macOS and Linux only (`fcntl.flock`). Not supported:
+- **network shares** (NFS, SMB) and several hosts: the lock and the atomic rename are not reliable there;
+- **mounting the file itself** into a container (`-v ./users.json:/app/users.json`): a save replaces
+  the file, which such a mount refuses, so every save answers 503. Mount the **folder** and point the
+  two variables into it. The folder must exist and be writable: the lock and the temporary copy
+  live next to the file;
+- **hard links**: a save leaves the other name on the old contents. Symlinks are fine: the file
+  they point at is replaced, and every alias shares one lock.
+
+**Saving.** Each change takes the lock, reads and checks the file, applies the change, writes a
+temporary copy (`0600` from the start) in the same folder, flushes it to disk, renames it over the
+file, flushes the folder, and releases the lock. A reader sees the old file or the new one, never
+half. A failure before the rename leaves the old file as it was. If only the last flush fails, the
+change **has** been made, but a power cut could undo it: the API answers 503 "Your change may have
+been saved, but the server could not confirm it. Check before trying again."
+
+**Locking.** An in-process lock, then `flock` on `<file>.lock`, held for the whole change. Waiting is
+limited to 5 s in total, then the request gets 503 and nothing is changed. The `.lock` files are
+permanent and empty: never delete one while the app or maintenance runs. Reading needs no lock.
+The lock only works between programs that use it, so stop the app before editing a file by hand.
+
+**A damaged file is refused, on purpose.** A file that exists but is empty, cut short, not JSON,
+unreadable, or holds **even one malformed record** makes the whole store unavailable until it is
+fixed. The alternative, dropping the record or starting empty, would lose data silently at the next
+save. Until then:
+- the API answers a sanitized 503 (never 401, 404 or an empty list), creates no account, and logs an
+  ERROR with the file name and the reason, never the contents;
+- the web app keeps the user's login token, signs nobody in, and shows "ResearchGPT is unavailable
+  right now" with **Try again** and **Log out** (at the sign-in check and the first load of the chat
+  list; a 401 still signs the user out);
+- maintenance with `--expire-chats` refuses to run, dry runs included.
+
+Nothing is repaired, deleted or restored from a backup automatically. To recover, stop the app, keep
+a copy of the damaged file, then fix it or put back your own backup. A file that does **not** exist is
+a first start, so an accidentally deleted one looks like an empty app: restore it before anyone signs
+up. A missing *folder* is an error, so an unmounted volume is not mistaken for a first start.
+
+**Optional check before deploying.** This version checks records that older versions never did. To see
+whether your files pass, run this from the repo root with `DATA_DIR` set to the folder that holds them.
+It only reads the two files: no `.env`, no lock file, nothing written. It prints counts or a reason,
+never a record.
+```bash
+DATA_DIR=. PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 JWT_SECRET=$(openssl rand -hex 32) \
+  uv run --no-sync python -W ignore - <<'PY'
+import os
+from pathlib import Path
+from backend import json_store, sessions_store, users
+
+folder = Path(os.environ["DATA_DIR"])
+users.USERS_FILE = folder / "users.json"
+chats = folder / "sessions.json"
+for path, read in ((users.USERS_FILE, users._load), (chats, lambda: sessions_store.load(chats))):
+    try:
+        print(path.name, "ok:", len(read()), "records" if path.exists() else "records (there is no file)")
+    except json_store.StoreError as e:
+        print("refused:", e)
+PY
+```
+(`JWT_SECRET` is a throwaway value: the app's modules do not load without one.)
+
+**Known limits.**
+- Every change rewrites the whole file and every lookup reads it: fine for a small app, not for a
+  large one. The two files share one in-process lock.
+- A saved file belongs to the user who saved it, with mode `0600`, so run maintenance as the same user
+  as the app.
+- A process killed mid-save can leave a private `.users.json.*` or `.sessions.json.*` copy behind. With
+  the app stopped, it is safe to delete.
+- On macOS, `fsync` does not force the drive to empty its own cache, so a power cut can still lose the
+  last save there.
+
+---
+
 ## Maintenance
 
 `checkpoints.db` keeps one checkpoint per graph step of every chat, so it only grows, and chats
@@ -789,7 +869,9 @@ uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply
   need the API stopped.
 - Output: a line per chat, then `pruned N threads (R rows, B bytes) · expired M · finished
   interrupted I · skipped busy K · skipped changed C · failed F` and the file size before and
-  after. Exit code 1 if anything failed (one chat's failure does not stop the others) or if the
+  after. Exit code 1 if anything failed (one chat's failure does not stop the others), if
+  `sessions.json` is damaged or cannot be used ("refusing to run: …"; `--expire-chats` checks it
+  before any database is opened, and a dry run refuses too), or if the
   checkpoint schema is not the one this was written for (after a library upgrade: nothing is
   changed); 2 for bad flags.
 
@@ -831,7 +913,7 @@ run." Every part can safely be retried. The next `--expire-chats --apply` finish
 
 **Why it is safe.** With SQLite, `--apply` never runs next to the API (the maintenance lock
 above). The API and this command also update `sessions.json` under the same file lock
-(`fcntl.flock`, so Unix only: macOS and Linux), and never hold it while papers or a checkpoint
+(see [Data files](#data-files)), and never hold it while papers or a checkpoint
 are being deleted. A chat being deleted is marked first, and a marked chat
 answers 404 to every request, so its checkpoint is never written again. Both guarantees hold on
 one host. With Postgres, `--expire-chats` also takes each chat's advisory lock (a chat being
@@ -852,6 +934,7 @@ frontend/ (React + Vite + TypeScript UI)
                   ├── backend/context.py       — Conversation history: pruning, token budget, rolling summary
                   ├── backend/btw_handler.py   — Off-topic /btw handler (streaming, not stored in history)
                   ├── backend/vector_store.py  — Qdrant Cloud vector store with cached embeddings
+                  ├── backend/json_store.py    — users.json and sessions.json: validation, locking, atomic saves
                   ├── backend/memory/          — Long-term memory: store, vectors, policy, skills, consolidate, retrieve
                   ├── backend/paper_loader.py  — Multi-source paper loader (PDF, TXT, MD, URL, ArXiv)
                   ├── backend/chunking.py      — PDF cleanup and section-aware splitting (headers/footers, TOC)
@@ -988,7 +1071,7 @@ graph TD;
 | **Session isolation** | Each session gets its own Qdrant collection (`papeer_{session_id}`) and a separate LangGraph SQLite checkpointer thread — prevents cross-session data leakage |
 | **Graph caching** | The LangGraph graph is built once as a module-level singleton in `backend/api.py` and reused across all requests |
 | **Streaming responses** | `graph.stream()` is used with message mode; the FastAPI backend forwards tokens to the browser over Server-Sent Events, so responses appear token-by-token rather than waiting for the full generation |
-| **Session persistence** | `sessions.json` persists session metadata; SQLite stores full conversation state — backend restarts restore the previous session seamlessly |
+| **Session persistence** | `sessions.json` persists session metadata (locked, atomic saves; a damaged file is refused, never overwritten); SQLite stores full conversation state — backend restarts restore the previous session seamlessly |
 | **Temp file cleanup** | Uploaded files are written to a temp path, processed, then deleted regardless of success or failure |
 | **Async evaluation** | The evaluation pipeline uses throttled concurrency (3 workers, 5 s throttle) to stay within API rate limits |
 | **ArXiv reliability** | Claim verification uses two targeted Tavily searches (general web + `site:arxiv.org`) instead of the `arxiv` Python library, which had reliability issues |

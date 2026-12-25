@@ -11,18 +11,18 @@ rewritten; a new PR adds a line at the top of the Changelog and its full entry b
 
 ## System map
 
-Current architecture, after PR P2a-2a:
+Current architecture, after PR S1a:
 
-1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events.
-2. **Accounts**: `users.json` and JWT login; chat records live in `sessions.json` (file lock, atomic saves).
+1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events. Only a 401 drops the login token; a 503, 500 or network failure keeps it and shows a retry screen.
+2. **Accounts and chat records**: `users.json` (JWT login) and `sessions.json`, both only through `backend/json_store.py`: every record checked, one lock per file across processes (at most 5 s wait), atomic saves with mode 0600. A damaged file is refused (503), never read as empty or overwritten.
 3. **A chat turn**: input guard, rate limit, chat lock, then the LangGraph graph (`backend/rag_graph.py`).
 4. **Graph**: router, load_memory, then retrieve (agent + tools) / direct / verify claim / recall, then answer, then prune_history.
 5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. PDFs (and arXiv PDFs) are cleaned and split per section first (`backend/chunking.py`: running headers/footers and TOC blocks removed; `section`, `section_kind`, `page`/`page_end`, `doc_id` on every chunk). Every paper search asks for 3 × k candidates and keeps at most k: valid scores only, structural fragments out, a per-search cutoff (top − 0.15, floor 0.20), section ranking for limitation questions, contained duplicates of the same document out (`backend/retrieval_quality.py`); each search is numbered per turn and a chunk keeps every search's score (`origin_scores`). Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
 6. **Chat history**: LangGraph checkpoints in SQLite, or Postgres with `DATABASE_URL` (`backend/checkpointer.py`).
 7. **Working memory** (`backend/context.py`, `backend/followup.py`): token budgets, rolling summary, "the first one" resolution.
-8. **Long-term memory** (`backend/memory/`): facts, session summaries and skills in SQLite (truth, schema v1) + Qdrant (index), consolidated in the background. A fact passes a deterministic gate (`policy.py`) and a logical validator (`validate.py`) before it is stored with its slots and provenance; failed turns back off and are abandoned after about a day.
+8. **Long-term memory** (`backend/memory/`; the `skills/` folder ships in the Docker image, and missing skills are logged at startup): facts, session summaries and skills in SQLite (truth, schema v1) + Qdrant (index), consolidated in the background. A fact passes a deterministic gate (`policy.py`) and a logical validator (`validate.py`) before it is stored with its slots and provenance; failed turns back off and are abandoned after about a day.
 9. **Safety**: guardrails (untrusted content, citation check, redaction, upload limits); memory as untrusted data (instruction-like facts dropped at write and read, legacy facts marked, fenced blocks under `MEMORY_DATA_RULE`); the chat lock with guarded checkpoint writes; repair of interrupted turns.
-10. **Operations**: maintenance CLI (prune, expire, `--retry-abandoned-memory`; with SQLite it refuses `--apply` while the API holds the shared maintenance lock), shutdown bounded by one deadline, `/api/health` (liveness) and `/api/ready` (readiness), Docker image, Railway; per-process limits still need one host.
+10. **Operations**: maintenance CLI (prune, expire, `--retry-abandoned-memory`; with SQLite it refuses `--apply` while the API holds the shared maintenance lock, and `--expire-chats` refuses a damaged `sessions.json`), shutdown bounded by one deadline, `/api/health` (liveness) and `/api/ready` (readiness), Docker image, Railway; per-process limits still need one host.
 11. **Deletes**: mark first, then papers, checkpoint and memory; any failed part keeps the chat marked and hidden (502) until a retry finishes it.
 
 ---
@@ -36,6 +36,7 @@ Current architecture, after PR P2a-2a:
 | Assertion slots | The parts of a fact that must each match the evidence: attribute, value, polarity, temporal, scope. |
 | Atomic save | Write a temp file, then rename it over the old one, so a reader sees the old file or the new one, never half. |
 | Backoff | Wait longer between each retry (0.5 s, 1 s, 2 s) so a struggling service gets room to recover. |
+| Bind mount (single file) | Mounting one host file into a container. It cannot be replaced by a rename, so atomic saves fail there; mount its folder instead. |
 | Candidate pool | The extra candidates a search fetches (3 × k) so that filtering can drop some and still keep up to k. |
 | Canonical attribute | A name from a closed list per category (`answer_length`, `programming_language_preference`, …); aliases map onto it. |
 | Checkpoint | LangGraph's saved state of a chat thread after each graph step: messages plus other state. |
@@ -48,6 +49,7 @@ Current architecture, after PR P2a-2a:
 | Consolidation | Background job that turns logged chat turns into long-term facts and session summaries. |
 | Contained duplicate | A chunk whose words appear, in order, inside another kept chunk of the same document (≥ 90 % of it); safe to drop because nothing is lost. |
 | Context window / token budget | The most tokens of history sent to a model call; older turns are dropped or summarised. |
+| Corrupt store | A data file that exists but can't be trusted (empty, cut short, not JSON, or a malformed record). Refused, not read as empty. |
 | Cosine similarity | How closely two vectors point the same way: 1 same, 0 unrelated, -1 opposite. Qdrant returns it as the search score here. |
 | Deadline (single) | One absolute end time computed once; every later step waits only for the time left, never a fresh timeout. |
 | Deterministic check | A rule in code (regex, comparison), no model call, so it always gives the same answer. |
@@ -56,6 +58,7 @@ Current architecture, after PR P2a-2a:
 | Draining | Shutdown phase where the server refuses new work (503) and lets running work finish. |
 | Dry run | Show what a command would change without changing anything. |
 | Durability | Whether a statement is a lasting trait or standing preference, not a request about the current answer. |
+| Durable write (fsync) | Asking the disk to really store data before going on. The file's content and its folder entry (the rename) are flushed separately. |
 | Embedding | A vector of numbers representing text meaning; similar texts have nearby vectors. |
 | Episodic memory | Memory of past sessions (here a short summary per chat). |
 | Execution state | Where a chat turn is: created, running, finishing, done. |
@@ -67,6 +70,7 @@ Current architecture, after PR P2a-2a:
 | Heartbeat | A periodic "am I still OK?" check; missing beats mean something is wrong. |
 | Hermetic test | A test that touches no real network, database or keys; same result on every machine. |
 | Idempotent | Running it twice has the same effect as once (safe to retry). |
+| Inode | The file itself, behind its name. Renaming a new file over an old one keeps the name but changes the inode, and locks belong to the inode. |
 | Interrupted turn | A turn that died midway, leaving partial messages in the checkpoint. |
 | Lease (lock lease) | Proof that you hold a lock (here a `LockLease` object with a secret token). |
 | Legacy (unverified) fact | A fact stored before validation existed; kept, filtered at read time and shown as "(unverified)". |
@@ -82,6 +86,7 @@ Current architecture, after PR P2a-2a:
 | Procedural memory | Memory of how to do things (here `skills/*.md` answer recipes). |
 | Prompt injection | Text that tries to make the model follow new instructions (in a message, PDF or web page). |
 | Provenance | Where a piece of data came from; a memory fact must come from the user's own words. |
+| Read-modify-write | Read a file, change it, write it back. Safe with several writers only if one lock covers all three steps. |
 | Readiness probe | "Can it serve traffic now?" (`/api/ready`). Failing it means take it out of rotation, not restart. |
 | Recovery | Repairing a checkpoint left by an interrupted turn so the chat works again. |
 | Redaction | Replacing secrets (API keys, tokens) with `[redacted]` before output or logs. |
@@ -94,6 +99,7 @@ Current architecture, after PR P2a-2a:
 | Section-aware chunking | Split the text per document section, so a chunk never mixes two sections and the heading stays with its content; `section_kind` names the section's role (limitations, results, …). |
 | Semantic memory | Durable facts about the user (field, expertise, answer preference). |
 | Shared / exclusive lock | Many holders may share a lock at once, but an exclusive holder needs it alone (`fcntl.flock` `LOCK_SH` / `LOCK_EX`). |
+| Sidecar lock file | A separate, permanent `<file>.lock` that writers lock, because the data file itself is replaced at every save. |
 | Sliding window limit | At most N events in the last T seconds, counted per user. |
 | SSE | Server-Sent Events: one HTTP response that streams `data: {...}` lines. |
 | Soft delete (mark) | Mark a record as being deleted first, so everything treats it as gone, then remove its data. |
@@ -104,6 +110,7 @@ Current architecture, after PR P2a-2a:
 | TCP keepalive | Small probes on an idle connection so a dead peer is noticed. |
 | TOC block | Three or more consecutive table-of-contents lines (title, dot leaders or wide gap, page number); removed at ingest. |
 | TTL | Time to live: how long something counts as valid without renewal. |
+| Unconfirmed write | The new file is in place, but the disk did not confirm the rename; reported as "may have been saved", never as "nothing changed". |
 | Untrusted content | Text from documents, web results or tools; shown to the model as data, never as instructions. |
 | Write guard | A wrapper that refuses checkpoint writes unless they come from the current lock holder. |
 | 409 / 503 | 409 Conflict: this chat is busy. 503 Service Unavailable: try again soon (database down, full, or restarting). |
@@ -114,6 +121,7 @@ Current architecture, after PR P2a-2a:
 
 | PR | Date | Title |
 |---|---|---|
+| S1a (branch) | 2026-12-25 | [S1a: storage safety and Docker skills](#pr-s1a-storage-safety-and-docker-skills) |
 | P2a-2a (branch) | 2026-12-15 | [P2a-2a: per-search retrieval filtering and search origins](#pr-p2a-2a-per-search-retrieval-filtering-and-search-origins) |
 | P2a-1 (branch) | 2026-12-15 | [P2a-1: section-aware chunking and scored search](#pr-p2a-1-section-aware-chunking-and-scored-search) |
 | M1a (branch) | 2026-12-13 | [M1a: memory safety, the safe write path](#pr-m1a-memory-safety-the-safe-write-path) |
@@ -126,6 +134,221 @@ Current architecture, after PR P2a-2a:
 | #3 | 2026-12-11 | [Guardrails and answer format](#pr-3-guardrails-and-answer-format) |
 | #2 | 2026-12-11 | [Memory follow-ups](#pr-2-memory-follow-ups) |
 | #1 | 2026-12-11 | [Long-term memory (semantic, episodic, procedural)](#pr-1-long-term-memory-semantic-episodic-procedural) |
+
+---
+
+## PR S1a: storage safety and Docker skills
+
+### 1. PR name, date, branch, commit
+- S1a: storage safety and Docker skills. Phase S1 (security and reliability): **S1a storage and packaging (this PR)**, S1b throttling, error text and `/btw`, then S2 safe URL fetching. 2026-12-25, not merged or pushed yet.
+- Branch `feature/s1a-storage-safety`, from main `237921c` (contains #1 to #12). Commit `4ddc7e3` (code and tests, `4ddc7e3c42d645a4dde795d04c70da49d18c1692`); the docs commit adds this entry.
+
+### 2. The problem it solves
+Each of these was reproduced with a failing test or a synthetic demo before the fix:
+- **A damaged file was read as an empty one, then overwritten.** With 5 chats on disk, a `sessions.json` cut short listed as `200 []`, and the next new chat left 1 chat in the file. With 5 accounts, a cut-short `users.json` made login answer 401, and one signup left 1 account.
+- **Signups raced across processes.** `users.json` had a thread lock only. 4 processes signing up the same 15 emails got 56 "created" answers, and 100 different signups lost accounts.
+- **Saves of `users.json` were not atomic,** so a crash midway produced exactly the damage above, and the file (emails and password hashes) had mode 0644.
+- **A server hiccup logged people out.** The web app deleted its token on any failed `/api/auth/me`, including a 503 or no network, and a chat list that failed to load showed as an empty app.
+- **The Docker image had no skills.** `skills/` was never copied, and a missing folder was silently "no skills".
+- **Out of scope here:** login throttling, general API error text, `/btw` redaction, `StreamRedactor`, SSRF, moving accounts to a database.
+
+### 3. How it works
+1. **One module, `backend/json_store.py`,** is the only way to read or change the two files. `load(path, check)` reads; `update(path, fn, check)` does the whole change under the lock. `users.py` and `sessions_store.py` each supply only their `check` (what a valid record looks like).
+2. **Reading.** No file is an empty store, but only if its folder exists. A file that exists is refused (`CorruptStore`) if it is empty, not UTF-8, not JSON, nested too deeply, not an object, has a duplicate key, or has one malformed record. A permission or disk error is `StoreUnavailable`, never "missing".
+3. **Changing a file:**
+   1. resolve symlinks (so every alias has one lock and the link itself is never replaced);
+   2. take the in-process lock, then `flock` on `<file>.lock`, polling every 10 ms for at most 5 s in total;
+   3. read and validate, run the change, validate the result;
+   4. write a temporary file in the same folder (`mkstemp`, 0600 from creation), flush, `fsync`;
+   5. `os.replace` it over the file;
+   6. `fsync` the folder where the filesystem can;
+   7. release both locks.
+4. **Three different failures.** `CorruptStore`: left as it is. `StoreUnavailable`: nothing changed. `StoreNotDurable`: the change was made and is visible, but the disk did not confirm the rename.
+5. **API.** One handler turns all three into a sanitized 503; `StoreNotDurable` gets its own text ("may have been saved") and no `Retry-After`. The per-file upload, URL and arXiv handlers and the delete path re-raise a store error instead of reporting it as a bad file or a 502. A failed title save after a finished answer is logged, and the answer is still delivered.
+6. **Maintenance.** `--expire-chats` reads `sessions.json` before any database is opened, and prints "refusing to run" with exit code 1 if it can't. A store failure midway stops the run instead of counting as one failed chat.
+7. **Frontend.** Only a 401 drops the token. Any other failure of the sign-in check keeps it, signs nobody in (no app, no other request) and shows "unavailable right now" with Try again and Log out. The same screen replaces an empty app when the first chat list fails.
+8. **Skills.** The image copies `skills/` to where the loader looks. At startup the four expected skills are checked by name and missing ones are logged as an ERROR (names only), unless `MEMORY_ENABLED=false`, which switches skills off on purpose. One broken skill file no longer stops the app.
+
+**Lock order.** Chat lock first, then a store lock. The two stores are never locked inside each other, and no chat lock is ever taken while a store lock is held, so there is no cycle. Password hashing happens before the lock; the email check and the insert happen together inside it.
+
+### 4. Key concepts
+- **Missing is not damaged.** "No file" is a normal first start. Every other surprise means the server does not know, and must say so.
+- **Why a sidecar lock file.** `flock` locks the file behind the name (the inode). A save replaces the data file, so a lock on it would stay on the old one while the next process locks the new one, and both would write. The `.lock` file never changes.
+- **Read-modify-write is one transaction.** Checking the email before taking the lock is the same bug as having no lock.
+- **Before or after the rename.** Before it, "nothing changed" is true. After it, that would be a lie, so it is a different error with a different message.
+- **Keeping a token is not signing in.** The client keeps what it has; only the server's answer opens the app.
+
+### 5. Files changed
+Implementation commit: 20 files, +969 / -104 (1,073 lines: 436 implementation, 637 tests). The 800-line limit was waived for this PR because the excess is regression, concurrency and failure tests.
+- `backend/json_store.py` (new, 174 lines).
+- `backend/users.py`, `backend/sessions_store.py`: moved onto it; their own locking and saving code is gone.
+- `backend/api.py`: the 503 handler, the re-raises, the title save.
+- `backend/maintenance.py`: the refusal.
+- `backend/memory/skills.py`, `Dockerfile`: skills packaged and checked.
+- `frontend/src/`: `components/ServiceUnavailable.tsx` (new), `components/ProtectedRoute.tsx`, `context/AuthContext.tsx`, `pages/AppShell.tsx`.
+- `.gitignore`: the lock file and temporary copies.
+- Tests, new: `tests/unit/test_json_store.py` (27), `tests/integration/test_storage_failures.py` (54), `tests/unit/test_skills_packaging.py` (3), `tests/e2e/auth-recovery.spec.ts` (6 browser tests).
+- Tests, adapted: `test_users.py` and `test_sessions_store.py` (two tests used to pin "a corrupt file is empty"), `test_ingestion_lock.py` (the lock moved), `test_memory_skills.py`.
+- Docs commit: `README.md` (Data files, Maintenance, Postgres and Railway notes), this file.
+
+### 6. Design decisions
+- **One malformed record makes the whole store unavailable, on purpose.** Rejected skipping it: the next save would delete it for good, silently. Cost: one bad account stops every login until someone fixes the file.
+- **No automatic repair, deletion or restore.** An old backup restored silently also loses data. A person decides.
+- **The check is only as strict as history allows.** The record formats came from Git: all 27 past versions of the source files that touch these two files were scanned for every record they build or change: accounts have always had `id`, `email`, `password_hash`; chats from before accounts have no `user_id`, older ones no `last_active` or `status`. So optional fields are checked only when present, and unknown extra fields are kept.
+- **A bounded wait, then 503.** Rejected waiting forever: a stuck process would use up the API's worker threads.
+- **The result is validated before saving.** A bug that wrote a bad record would lock everyone out at the next read.
+- **Reads take no lock.** Saves are atomic, so a reader always sees a whole file.
+- **Kept as is:** JSON files, one host. No database, Redis or new dependency.
+
+### 7. Failure modes and honest limits
+- **Real data has not been checked.** No real `users.json` or `sessions.json` was opened. The README's "Optional check before deploying" is for the owner to run; until then, a surprise in those files would show up as 503s.
+- **The Docker image has not been built or run.** The skills test copies the folders named by the Dockerfile's final-stage `COPY` lines into a temp folder and runs the real loader there. That proves the layout, not the container (base image, dependencies, file ownership, volumes). Container-level verification belongs to OPS-1.
+- **Only the 6 new browser tests were run,** with every API call mocked and no backend. The rest of the browser suite needs a running API and was not run for this PR.
+- **Local disk, one host, folder mounts only.** Network shares, single-file bind mounts and hard links are not supported (README, Data files).
+- **A deleted file looks like a first start.** Only a missing folder is caught.
+- **The lock is advisory.** A person or script editing the file does not take it.
+- **An unconfirmed signup may exist.** Trying again then answers 409 "already registered"; logging in works.
+- **After the app has loaded,** a store failure shows as the existing error of that action; the recovery screen covers the sign-in check and the first chat list only.
+- **Every change rewrites the whole file,** and both stores share one in-process lock. A slow disk slows every writer, up to the 5 s limit.
+- **Killed processes** can leave a private temporary copy behind. **macOS** `fsync` does not empty the drive's own cache.
+- Login and signup are still not rate limited, and signup's 409 still reveals that an email is registered (S1b).
+
+### 8. Tests and mutation checks
+- **Default suite: 1898 passed**, 54 deselected (main before: 1802 passed, 54 deselected). The 54 are the opt-in tests: 42 `postgres`, 12 `live`.
+- **Command.** The suite is `python -m pytest -q`. It was run as six processes at once, each with every sixth of the 77 test files and the flags `-q --no-header -p no:warnings -p no:cacheprovider --tb=short`; the totals are the sum. `--collect-only` on the plain command gives the same 1898 selected and 54 deselected.
+- **DeepEval's pytest plugin** was on for that run (telemetry opted out with `DEEPEVAL_TELEMETRY_OPT_OUT=YES`). It was switched off (`-p no:deepeval`) only in the mutation and repeat runs, because it tries to reach the internet when a run ends; the suite's network guard blocks that and it adds noise. It has no effect on collection: the same 1898 test ids are selected, and 54 deselected, with it on or off.
+- **Browser: 6 passed**, all in `auth-recovery.spec.ts`:
+  1. a 401 drops the token and sends the user to login
+  2. a 503 keeps the token, opens nothing, and can be retried
+  3. a 500 keeps the token, opens nothing, and can be retried
+  4. a network failure keeps the token, opens nothing, and can be retried
+  5. logging out while the service is unavailable drops the token
+  6. chats that cannot be loaded are reported, not shown as an empty list
+- **The commit is what was tested:** the SHA-256 of all 20 files was recorded before the runs and matches the committed ones.
+- **Mutations:** each applied alone, in a throwaway copy of the project, so the sources were never edited (checksums before and after are equal). Every Python mutant was compiled and every frontend mutant type-checked first. Each was run against the test meant for that safeguard, and the failure's reason was read.
+
+| Mutation | Result |
+|---|---|
+| permission error read as a missing file | killed: `test_no_permission_is_unavailable_not_missing` (2 of 2 cases) |
+| invalid JSON read as empty | killed: `test_a_damaged_file_is_refused_and_never_written_to` (4 of 4 cases) |
+| zero-byte file read as empty | killed: `test_a_damaged_file_is_refused_and_never_written_to` (1 of 1 case) |
+| wrong top-level type read as empty | killed: `test_a_damaged_file_is_refused_and_never_written_to` (3 of 3 cases) |
+| record structure not validated | killed: `test_a_damaged_file_is_refused_and_never_written_to` (2 of 2 cases) |
+| malformed records silently dropped | killed: `test_a_damaged_file_is_refused_and_never_written_to` (2 of 2 cases) |
+| duplicate keys accepted | killed: `test_a_damaged_file_is_refused_and_never_written_to` (1 of 1 case) |
+| missing folder read as a first start | killed: `test_a_missing_folder_or_a_folder_in_its_place_is_unavailable` (1 of 1 case) |
+| malformed record can be saved | killed: `test_a_record_that_could_not_be_read_back_is_never_saved` (1 of 1 case) |
+| no atomic replacement (write in place) | killed: `test_a_failure_before_the_replacement_keeps_the_old_file` (3 of 6 cases) |
+| temporary file not fsynced | killed: `test_a_failure_before_the_replacement_keeps_the_old_file` (2 of 2 cases) |
+| temporary file readable by others | killed: `test_a_missing_file_is_an_empty_store_and_the_first_save_creates_it` (1 of 1 case) |
+| temporary file left after a failure | killed: `test_a_failure_before_the_replacement_keeps_the_old_file` (3 of 4 cases) |
+| folder sync failure ignored | killed: `test_a_folder_sync_failure_is_reported_as_changed_but_unconfirmed` (1 of 1 case) |
+| folder sync failure reported as nothing changed | killed: `test_a_folder_sync_failure_is_reported_as_changed_but_unconfirmed` (1 of 1 case) |
+| no cross-process lock | killed: `test_signups_in_separate_processes_lose_and_duplicate_nothing` (2 of 2 cases, in 3 of 3 runs) |
+| data file locked instead of the sidecar | killed: `test_signups_in_separate_processes_lose_and_duplicate_nothing` (1 of 2 cases, in 3 of 3 runs) |
+| lock released before the write | killed: `test_one_lock_file_is_held_through_every_step_of_every_save` (1 of 1 case) |
+| lock wait unbounded | killed: `test_waiting_for_another_process_is_bounded` (the test never returned and was stopped after 25 s) |
+| planted lock link followed | killed: `test_a_link_planted_as_the_lock_file_is_not_followed` (1 of 1 case) |
+| symlinks not resolved | killed: `test_links_to_one_file_keep_pointing_at_it_and_share_its_lock` (1 of 1 case) |
+| uniqueness checked outside the transaction | killed: `test_signups_in_separate_processes_lose_and_duplicate_nothing` (1 of 1 case, in 3 of 3 runs) |
+| email not normalized before the check | killed: `test_signups_in_separate_processes_lose_and_duplicate_nothing` (1 of 1 case, in 3 of 3 runs) |
+| account structure not validated | killed: `test_one_malformed_account_refuses_the_file_and_no_account_is_dropped` (5 of 5 cases) |
+| corruption ignored in session updates | killed: `test_a_malformed_chat_refuses_the_file_for_reads_and_every_change` (6 of 6 cases) |
+| chat structure not validated | killed: `test_a_malformed_chat_refuses_the_file_for_reads_and_every_change` (5 of 6 cases) |
+| exception text sent in the 503 | killed: `test_a_damaged_store_is_a_sanitized_503_and_is_left_as_it_is` (40 of 40 cases) |
+| unconfirmed change reported like any failure | killed: `test_an_unconfirmed_signup_says_so_and_the_account_exists` (1 of 1 case) |
+| file upload swallows a store failure | killed: `test_a_store_damaged_midway_stops_the_request` (1 of 1 case) |
+| URL load swallows a store failure | killed: `test_a_store_damaged_midway_stops_the_request` (1 of 1 case) |
+| arXiv load swallows a store failure | killed: `test_a_store_damaged_midway_stops_the_request` (1 of 1 case) |
+| delete turns a store failure into 502 | killed: `test_a_store_damaged_midway_stops_the_request` (1 of 1 case) |
+| chat starts although its start was not recorded | killed: `test_a_chat_that_cannot_record_its_start_is_503_before_the_graph_runs` (1 of 1 case) |
+| finished answer lost with its title | killed: `test_a_finished_answer_survives_a_store_that_cannot_save_its_title` (1 of 1 case) |
+| maintenance skips the first check | killed: `test_maintenance_refuses_a_damaged_sessions_file_before_opening_the_database` (4 of 4 cases) |
+| maintenance does not refuse | killed: `test_maintenance_refuses_a_damaged_sessions_file_before_opening_the_database` (4 of 4 cases) |
+| maintenance carries on after a midway failure | killed: `test_a_store_that_fails_midway_stops_the_run_and_frees_the_chat` (1 of 1 case) |
+| skills left out of the image | killed: `test_the_image_layout_gives_the_running_app_every_skill` (1 of 1 case) |
+| missing skills not reported | killed: `test_a_missing_skills_folder_is_reported_unless_memory_is_switched_off` (1 of 1 case) |
+| missing skills reported although switched off | killed: `test_a_missing_skills_folder_is_reported_unless_memory_is_switched_off` (1 of 1 case) |
+| one broken skill file stops the app | killed: `test_a_broken_skill_file_is_named_without_its_text_and_the_others_still_load` (1 of 1 case) |
+| frontend: token deleted on a 503 | killed: "a 503 / a 500 / a network failure keeps the token…; logging out while the service is unavailable…" (4 of 6 browser tests) |
+| frontend: a kept token treated as a sign-in | killed: "a 503 / a 500 / a network failure keeps the token, opens nothing…" (3 of 6 browser tests) |
+| frontend: failed chat list shown as an empty app | killed: "chats that cannot be loaded are reported…" (1 of 6 browser tests) |
+| frontend: log out keeps the token | killed: "logging out while the service is unavailable drops the token" (1 of 6 browser tests) |
+
+45/45 killed; no survivors and no equivalent mutants. One had to be corrected: the first version of "data file locked instead of the sidecar" created an empty data file and failed in test setup, which proved nothing about the lock. The version above keeps the file valid, and the separate-process signups then lose accounts.
+
+### 9. How to verify by hand
+Synthetic data only; none of this reads `.env` or a real data file.
+```bash
+cd ResearchGPT
+uv run --offline python -m pytest -q
+uv run --offline python -m pytest -q tests/unit/test_json_store.py tests/integration/test_storage_failures.py tests/unit/test_skills_packaging.py
+
+# Damage a throwaway accounts file and try to use it.
+export PYTHON_DOTENV_DISABLED=1 JWT_SECRET=$(openssl rand -hex 32)
+uv run --offline python - <<'PY'
+import os, tempfile
+from pathlib import Path
+
+folder = Path(tempfile.mkdtemp())
+file = folder / "users.json"
+os.environ["PAPEER_USERS_FILE"] = str(file)
+from backend import json_store, users
+
+users.create_user("ada@example.com", "Ada", "hunter2-password")
+print(oct(file.stat().st_mode & 0o777), sorted(p.name for p in folder.iterdir()))
+file.write_bytes(file.read_bytes()[:60])  # cut it short, as a crash used to
+before = file.read_bytes()
+for name, use in {"login": lambda: users.authenticate("ada@example.com", "hunter2-password"),
+                  "signup": lambda: users.create_user("bob@example.com", "Bob", "hunter2-password")}.items():
+    try:
+        print(name, "answered", use())
+    except json_store.StoreError as e:
+        print(name, "refused:", e)
+print("file unchanged:", file.read_bytes() == before)
+PY
+```
+Expected output:
+```
+0o600 ['users.json', 'users.json.lock']
+login refused: users.json is not valid JSON
+signup refused: users.json is not valid JSON
+file unchanged: True
+```
+The six browser tests, with only the web app running (needs `npm install` in the root and in `frontend/`; the repo's own Playwright config would also start the API, which reads `.env`):
+```bash
+cat > .pw-s1a.config.ts <<'TS'
+import { defineConfig } from "@playwright/test";
+export default defineConfig({
+  testDir: "tests/e2e", outputDir: "/tmp/pw-s1a", workers: 1, reporter: [["list"]],
+  use: { baseURL: "http://localhost:5199" },
+  webServer: { command: "npx vite --port 5199 --strictPort", cwd: "frontend", url: "http://localhost:5199",
+    env: { VITE_API_TARGET: "http://127.0.0.1:9" } },
+});
+TS
+npx playwright test -c .pw-s1a.config.ts auth-recovery; rm -f .pw-s1a.config.ts
+```
+Yours to run, when you choose: the read-only check of your real files (README, "Optional check before deploying"), and the container check (OPS-1).
+
+### 10. Interview talking points
+- The worst bug was a kind default: "can't parse it, so treat it as empty" turned one crash into the loss of every account at the next signup.
+- Why the lock is on a separate file: atomic replace changes the inode, so a lock on the data file protects a file nobody uses any more. The mutation that does this loses accounts in every run.
+- I separate "nothing changed" from "changed but not confirmed", and the API says which one happened.
+- Failing closed has a price, and I state it: one bad record stops all logins, because the other choice is silent loss.
+- Real processes, not threads, in the concurrency tests: a thread lock passes any test made of threads.
+- A killed mutant is only evidence if the right test killed it. Checking the reason exposed one that had failed in setup.
+
+### 11. New glossary terms
+Bind mount (single file), corrupt store, durable write (fsync), inode, read-modify-write, sidecar lock file, unconfirmed write.
+
+### Roadmap (nothing below is started)
+- **S1b** (needs its own review first):
+  - one bounded streaming redaction for main chat **and** `/btw`: today `StreamRedactor` can leak a key when a chunk of 256 or more characters ends inside it. Holding back text after the last space either leaks a long unbroken secret or grows without limit, so the bound must be designed;
+  - tests for secrets split across chunks, large chunks ending inside a secret, long unbroken strings, the final flush, provider failure, cancellation before and during streaming, and clean-up under ASGI 2.3 and 2.4;
+  - HTTP 422 answers must not echo the password;
+  - login and signup throttling, with account-wide limits and trusted-proxy settings reviewed first. It is not complete protection against account enumeration while signup still answers 409 for a registered email.
+- **OPS-1**: build and run the real image; check the skills, file ownership and volumes inside the container.
+- **S2**: SSRF protection and safe URL fetching.
 
 ---
 
