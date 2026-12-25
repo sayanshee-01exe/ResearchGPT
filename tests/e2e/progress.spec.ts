@@ -26,10 +26,24 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("a slow answer shows what the system is doing, not a bare spinner", async ({ page }) => {
-  await stubChat(page, [
-    { type: "stage", node: "router", label: "Understanding your question" },
-    { type: "stage", node: "retrieval", label: "Searching your papers" },
-  ]);
+  // The stream stays open: one that ends here would be a cut-off answer.
+  await page.evaluate(() => {
+    const real = window.fetch;
+    window.fetch = async (url, init) => {
+      if (!String(url).endsWith("/chat")) return real(url, init);
+      const events = [
+        { type: "stage", node: "router", label: "Understanding your question" },
+        { type: "stage", node: "retrieval", label: "Searching your papers" },
+      ];
+      const body = new ReadableStream({
+        start: (controller) =>
+          controller.enqueue(
+            new TextEncoder().encode(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""))
+          ),
+      });
+      return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    };
+  });
 
   await page.getByTestId("composer-input").fill("what is this paper about?");
   await page.getByTestId("composer-send").click();

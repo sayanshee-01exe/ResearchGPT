@@ -434,7 +434,7 @@ def hang_until(release):
 CASES = {
     "caller timeout": ("timeout", "no reply within 0.2s"),
     "client timeout": ("timeout", "APITimeoutError"),
-    "error": ("error", "RuntimeError: model down"),
+    "error": ("error", "RuntimeError at "),
     "empty": ("empty", "no usable text"),
     "only markup": ("empty", "no usable text"),
 }
@@ -471,7 +471,7 @@ def test_summary_failure_reason_is_recorded_and_the_answer_goes_on(wm, monkeypat
     assert len(wm.summarizer.requests) - before == 1  # one attempt this turn
     warnings = [r.getMessage() for r in caplog.records if r.name == "backend.context"]
     assert len(warnings) == 1 and log_text in warnings[0]
-    assert "sk-abcdefghijklmnopqrstuvwx1234" not in warnings[0]  # exception text, redacted
+    assert "sk-abcdefghijklmnopqrstuvwx1234" not in warnings[0] and "model down" not in warnings[0]  # no exception text
     assert question(0).strip() not in warnings[0]  # never the conversation
 
 

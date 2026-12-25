@@ -10,6 +10,7 @@ import {
   streamBtw,
   streamChat,
 } from "../api";
+import { readAnswer, updateAnswer } from "../answerStream";
 import ConfirmDialog from "../components/ConfirmDialog";
 import Composer from "../components/Composer";
 import type { SendOptions, SendResult } from "../components/Composer";
@@ -47,6 +48,7 @@ export default function AppShell() {
   // both runs saw an empty list and each created a session, leaving every new
   // account with a duplicate empty thread on the server.
   const initialised = useRef(false);
+  const lastRequestId = useRef(0);
 
   useEffect(() => {
     if (initialised.current) return;
@@ -138,19 +140,6 @@ export default function AppShell() {
     }));
   };
 
-  const updateLastMessage = (
-    sessionId: string,
-    updater: (m: ChatMessage, list: ChatMessage[]) => ChatMessage
-  ) => {
-    setMessagesBySession((prev) => {
-      const list = prev[sessionId] ?? [];
-      if (list.length === 0) return prev;
-      const next = [...list];
-      next[next.length - 1] = updater(next[next.length - 1], next);
-      return { ...prev, [sessionId]: next };
-    });
-  };
-
   const handleSend = async (
     text: string,
     options: SendOptions = { deep: false, corpus: [] }
@@ -158,86 +147,57 @@ export default function AppShell() {
     if (!activeSessionId) return {};
     const sessionId = activeSessionId;
     const isBtw = text.toLowerCase().startsWith("/btw");
+    const requestId = ++lastRequestId.current;
+    // Only ever this request's answer, whatever else the thread holds by then.
+    const update = (change: Parameters<typeof updateAnswer>[2]) =>
+      setMessagesBySession((prev) =>
+        prev[sessionId]
+          ? { ...prev, [sessionId]: updateAnswer(prev[sessionId], requestId, change) }
+          : prev
+      );
 
-    appendMessage(sessionId, { role: "user", content: text, isBtw });
-    appendMessage(sessionId, { role: "assistant", content: "", pending: true, isBtw });
+    appendMessage(sessionId, { role: "user", content: text, isBtw, requestId });
+    appendMessage(sessionId, { role: "assistant", content: "", pending: true, isBtw, requestId });
     setIsStreaming(true);
 
     try {
       if (isBtw) {
         const query = text.slice(4).trim();
         if (!query) {
-          updateLastMessage(sessionId, (m) => ({
-            ...m,
+          update(() => ({
             content: "Please add a question after `/btw`, e.g. `/btw What is attention?`",
             pending: false,
           }));
         } else {
-          for await (const event of streamBtw(query)) {
-            if (event.type === "token") {
-              updateLastMessage(sessionId, (m) => ({ ...m, content: m.content + event.content }));
-            } else if (event.type === "blocked") {
-              updateLastMessage(sessionId, (m) => ({ ...m, content: event.message }));
-            } else {
-              updateLastMessage(sessionId, (m) => ({ ...m, pending: false }));
-            }
-          }
+          await readAnswer(streamBtw(query), update);
         }
       } else {
-        for await (const event of streamChat(sessionId, text, options)) {
-          if (event.type === "stage") {
-            updateLastMessage(sessionId, (m) => ({ ...m, stage: event.label }));
-          } else if (event.type === "token") {
-            updateLastMessage(sessionId, (m) => ({
-              ...m,
-              content: m.content + event.content,
-              stage: undefined,
-            }));
-          } else if (event.type === "blocked") {
-            updateLastMessage(sessionId, (m) => ({ ...m, content: event.message, stage: undefined }));
-          } else if (event.type === "error") {
-            // The turn failed on the server; the next message repairs the thread.
-            updateLastMessage(sessionId, (m) => ({
-              ...m,
-              content: event.message,
-              pending: false,
-              stage: undefined,
-            }));
-          } else {
-            updateLastMessage(sessionId, (m, list) => ({
-              ...m,
-              content: event.answer ?? m.content,
-              graph_state: event.graph_state,
-              turn: list.filter((x) => x.role === "assistant").length,
-              pending: false,
-              stage: undefined,
-            }));
-            if (event.session_name) {
-              setSessions((prev) =>
-                prev.map((s) =>
-                  s.id === sessionId ? { ...s, name: event.session_name!, is_named: true } : s
-                )
-              );
-            }
+        const turn = activeMessages.filter((m) => m.role === "assistant").length + 1;
+        await readAnswer(streamChat(sessionId, text, options), update, (event) => {
+          update(() => ({ graph_state: event.graph_state, turn }));
+          if (event.session_name) {
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === sessionId ? { ...s, name: event.session_name!, is_named: true } : s
+              )
+            );
           }
-        }
+        });
       }
     } catch (e) {
       if (e instanceof ThreadBusyError) {
         // Not sent: drop this question and its pending answer, keep the typed text.
         setMessagesBySession((prev) => ({
           ...prev,
-          [sessionId]: (prev[sessionId] ?? []).slice(0, -2),
+          [sessionId]: (prev[sessionId] ?? []).filter((m) => m.requestId !== requestId),
         }));
         return { busy: e.message };
       }
-      updateLastMessage(sessionId, (m) => ({
-        ...m,
+      update(() => ({
         content:
-          m.content ||
-          (e instanceof RateLimitError || e instanceof ServiceUnavailableError
-            ? (e as Error).message
-            : `Something went wrong: ${(e as Error).message}`),
+          e instanceof RateLimitError || e instanceof ServiceUnavailableError
+            ? e.message
+            : `Something went wrong: ${(e as Error).message}`,
         pending: false,
       }));
     } finally {

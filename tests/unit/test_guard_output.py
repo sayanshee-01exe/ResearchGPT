@@ -136,9 +136,9 @@ def test_ordinary_text_is_untouched(text):
 
 # ── Streaming ────────────────────────────────────────────────────────────────
 
-def stream(pieces, holdback=output.STREAM_HOLDBACK_CHARS):
-    redactor = StreamRedactor(holdback)
-    emitted = [redactor.feed(p) for p in pieces] + [redactor.flush()]
+def stream(pieces):
+    redactor = StreamRedactor()
+    emitted = [redactor.feed(p) for p in pieces] + [redactor.finish()]
     return [e for e in emitted if e]
 
 
@@ -153,16 +153,6 @@ def test_bearer_token_split_at_its_space_never_streams():
     emitted = stream(["Auth: Bearer ", "abcdefghijklmnopqrstuvwx", " end"])
     assert "".join(emitted) == f"Auth: {REDACTED} end"
     assert all("abcdefgh" not in e for e in emitted)
-
-
-def test_holdback_is_capped_and_flushed():
-    emitted = stream(["a" * 100, "b" * 100, "c" * 100, " tail"], holdback=256)
-    assert emitted[0] == "a" * 100 + "b" * 100 + "c" * 100  # flushed at the cap
-    assert "".join(emitted) == "a" * 100 + "b" * 100 + "c" * 100 + " tail"
-
-
-def test_default_holdback_is_256():
-    assert output.STREAM_HOLDBACK_CHARS == 256
 
 
 def test_plain_text_streams_unchanged():

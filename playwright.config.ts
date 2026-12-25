@@ -38,6 +38,7 @@ export default defineConfig({
         PAPEER_USERS_FILE: path.join(e2eDataDir, "users.json"),
         PAPEER_SESSIONS_FILE: path.join(e2eDataDir, "sessions.json"),
         PAPEER_CHECKPOINTS_FILE: path.join(e2eDataDir, "checkpoints.db"),
+        RATE_SIGNUP_PER_HOUR: "1000", // nearly every test signs up, all from one address
         // Set (empty) so a DATABASE_URL in .env never sends E2E runs to Postgres.
         DATABASE_URL: "",
       },

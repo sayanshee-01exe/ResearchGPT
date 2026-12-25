@@ -141,12 +141,12 @@ def test_lock_is_released_after_an_exception_and_the_error_is_not_shown(env, cap
     assert "qdrant" not in response.text and "internal" not in response.text
     assert not thread_locks.is_busy(one)
 
-    # Logged redacted and bounded at ERROR; the traceback only at DEBUG.
+    # Logged by category only: no exception text, and no traceback at any level.
     error = next(r for r in caplog.records if r.levelno == logging.ERROR)
     assert error.exc_info is None
-    assert "RuntimeError" in error.getMessage() and "abcdefghijklmnopqrstuvwxyz0123456789" not in error.getMessage()
-    assert len(error.getMessage()) <= 600 + len("chat turn failed for session : ") + len(one)
-    assert any(r.levelno == logging.DEBUG and r.exc_info for r in caplog.records)
+    assert f"chat turn on session {one} failed: RuntimeError at " in error.getMessage()
+    assert "qdrant" not in caplog.text and "internal" not in caplog.text
+    assert not any(r.exc_info for r in caplog.records)
 
     env["graph"].error = None
     assert chat(env, one).status_code == 200
