@@ -24,6 +24,10 @@ _md_splitter = RecursiveCharacterTextSplitter.from_language(
 )
 
 
+class PaperNotFound(ValueError):
+    """The search worked, but no paper matches it."""
+
+
 def _stamp_title(docs: list[Document], title: str) -> list[Document]:
     for doc in docs:
         doc.metadata["title"] = title
@@ -106,7 +110,7 @@ def _arxiv_search(query: str) -> str:
     xml = response.text
     m = re.search(r"<id>https?://arxiv\.org/abs/(\d{4}\.\d{4,5}(?:v\d+)?)</id>", xml)
     if not m:
-        raise ValueError(f"No ArXiv paper found for: {query}")
+        raise PaperNotFound("no ArXiv paper matches the query")
     return re.sub(r"v\d+$", "", m.group(1))
 
 

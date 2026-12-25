@@ -20,6 +20,8 @@ _UNSAFE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class UploadRejected(Exception):
+    """Its message is shown to the client: fixed text and numbers only."""
+
     def __init__(self, code: int, message: str):
         super().__init__(message)
         self.code = code
@@ -52,7 +54,7 @@ def validate(filename: str | None, content: bytes) -> tuple[str, str]:
     title, ext = sanitize_filename(filename)
     if ext not in ALLOWED_EXTENSIONS:
         raise UploadRejected(
-            415, f"Unsupported file type {ext or '(none)'}; allowed: {', '.join(ALLOWED_EXTENSIONS)}"
+            415, f"Unsupported file type; allowed: {', '.join(ALLOWED_EXTENSIONS)}"
         )
     if len(content) > max_file_bytes():
         raise UploadRejected(413, f"File is larger than {guardrails.UPLOAD_MAX_MB:g} MB")

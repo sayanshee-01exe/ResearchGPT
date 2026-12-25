@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from backend import json_store
-from backend.auth import hash_password, verify_password
+from backend.auth import DUMMY_HASH, hash_password, verify_password
 
 USERS_FILE = Path(os.environ.get("PAPEER_USERS_FILE", "users.json"))
 
@@ -32,7 +32,7 @@ def _load() -> dict:
     return json_store.load(USERS_FILE, _valid)
 
 
-def _normalize(email: str) -> str:
+def normalize_email(email: str) -> str:
     return email.strip().lower()
 
 
@@ -44,7 +44,7 @@ def public_view(user: dict) -> dict:
 # ── Public API ───────────────────────────────────────────────────────────────
 
 def create_user(email: str, name: str, password: str) -> dict:
-    email = _normalize(email)
+    email = normalize_email(email)
     password_hash = hash_password(password)
     user = {
         "id": str(uuid.uuid4()),
@@ -55,7 +55,7 @@ def create_user(email: str, name: str, password: str) -> dict:
     }
 
     def add(users: dict) -> None:
-        if any(_normalize(u["email"]) == email for u in users.values()):
+        if any(normalize_email(u["email"]) == email for u in users.values()):
             raise EmailAlreadyRegistered(email)
         users[user["id"]] = user
 
@@ -64,9 +64,9 @@ def create_user(email: str, name: str, password: str) -> dict:
 
 
 def get_user_by_email(email: str) -> dict | None:
-    email = _normalize(email)
+    email = normalize_email(email)
     for user in _load().values():
-        if _normalize(user["email"]) == email:
+        if normalize_email(user["email"]) == email:
             return user
     return None
 
@@ -76,14 +76,12 @@ def get_user_by_id(user_id: str) -> dict | None:
 
 
 def authenticate(email: str, password: str) -> dict | None:
-    """Return the public user record on success, None on any failure."""
+    """Return the public user record on success, None on any failure. An
+    unknown email costs a password check too, or its speed would tell."""
     user = get_user_by_email(email)
-    if user is None:
-        return None
     try:
-        if not verify_password(password, user["password_hash"]):
-            return None
+        matches = verify_password(password, user["password_hash"] if user else DUMMY_HASH)
     except ValueError:
         # Over-length password: a failed login, not a server error.
         return None
-    return public_view(user)
+    return public_view(user) if user and matches else None

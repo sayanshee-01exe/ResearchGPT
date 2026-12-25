@@ -5,20 +5,24 @@ import os
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
+from itertools import takewhile
 from pathlib import Path
 
 import anyio
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, field_validator
+from pydantic_core import PydanticCustomError
 
 from backend import guardrails, memory, sessions_store, users
 from backend.auth import MAX_PASSWORD_BYTES, decode_token, make_token
@@ -34,7 +38,7 @@ from backend.checkpointer import (
     make_checkpointer,
 )
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
-from backend.guardrails import ratelimit
+from backend.guardrails import auth_throttle, ratelimit
 from backend.guardrails.output import StreamRedactor, describe_error, redact
 from backend.guardrails.untrusted import scan_chunks
 from backend.guardrails.uploads import (
@@ -53,7 +57,7 @@ from backend.memory.consolidate import (
     log_turn,
     maybe_consolidate,
 )
-from backend.paper_loader import load_arxiv, load_document, load_webpage
+from backend.paper_loader import PaperNotFound, load_arxiv, load_document, load_webpage
 from backend.rag_graph import build_graph
 from backend.recovery import recover_thread, repaired_view
 from backend.thread_lock import (
@@ -67,6 +71,7 @@ from backend.thread_lock import (
     release_until_done,
     thread_locks,
 )
+from backend.url_guard import UnsafeUrl
 from backend.vector_store import add_paper, count_chunks, delete_session_vectors, list_papers
 
 logger = logging.getLogger(__name__)
@@ -237,6 +242,71 @@ async def lock_lost(request: Request, exc: LockLost) -> JSONResponse:
     """The request lost its chat's lock midway (a delete is finished later)."""
     logger.warning("chat lock lost during %s", request.url.path)
     return JSONResponse(status_code=503, content=UNAVAILABLE_BODY, headers={"Retry-After": "5"})
+
+
+@app.exception_handler(auth_throttle.AddressUnknown)
+async def address_unknown(request: Request, exc: auth_throttle.AddressUnknown) -> JSONResponse:
+    """Login or signup from an address no limit can be held to. Reported, at a
+    bounded rate, where it was raised."""
+    return JSONResponse(status_code=503, content=UNAVAILABLE_BODY, headers={"Retry-After": "60"})
+
+
+@app.exception_handler(ratelimit.Limited)
+async def login_or_signup_limited(request: Request, exc: ratelimit.Limited) -> JSONResponse:
+    retry = ratelimit.retry_after_header(exc.wait_s)
+    if exc.full:  # the limiter has no room: not this client's doing
+        return JSONResponse(status_code=503, content=UNAVAILABLE_BODY, headers={"Retry-After": retry})
+    return JSONResponse(status_code=429, content={"detail": f"Too many attempts. Try again in {retry} s."},
+                        headers={"Retry-After": retry})
+
+
+# What is said about an invalid field, by pydantic error type. pydantic's own
+# errors hold the input, and a validator's message or a location can quote it,
+# so only what is listed here goes out; {limit} is the model's own.
+INVALID_MESSAGES = {
+    "missing": "This field is required",
+    "json_invalid": "The request is not valid JSON",
+    "string_type": "Must be text",
+    "list_type": "Must be a list",
+    "bool_type": "Must be true or false",
+    "bool_parsing": "Must be true or false",
+    "model_attributes_type": "Must be a JSON object",
+    "string_pattern_mismatch": "Not in the expected format",
+    "string_too_short": "Must be at least {limit} characters",
+    "string_too_long": "Must be at most {limit} characters",
+    "too_long": "Must have at most {limit} items",
+    "password_too_long": f"Password must be at most {MAX_PASSWORD_BYTES} bytes "
+                         "(non-ASCII characters count as more than one byte)",
+}
+
+
+def _describe_invalid(error: dict) -> dict:
+    kind, context = error["type"], error.get("ctx") or {}
+    if kind not in INVALID_MESSAGES:
+        return {"type": "invalid", "loc": _safe_location(error["loc"]), "msg": "Invalid value"}
+    limit = context.get("min_length", context.get("max_length"))
+    return {"type": kind, "loc": _safe_location(error["loc"]), "msg": INVALID_MESSAGES[kind].format(limit=limit)}
+
+
+def _safe_location(loc: tuple) -> list[str | int]:
+    """The location up to the first name that is not one of our own fields:
+    from there on it is a key the client chose."""
+    return list(takewhile(lambda part: isinstance(part, int) or part in REQUEST_FIELDS, loc))
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": [_describe_invalid(e) for e in exc.errors()]})
+
+
+def _log_failure(operation: str, e: Exception) -> None:
+    """What failed, by category. Never the exception's text: it can hold keys,
+    paths, connection strings or a user's data, and redact() knows only some."""
+    status = getattr(e, "status_code", None) or getattr(getattr(e, "response", None), "status_code", None)
+    frames = traceback.extract_tb(e.__traceback__)
+    where = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "unknown"
+    logger.error("%s failed: %s at %s%s", operation, type(e).__name__, where,
+                 f" (status {status})" if isinstance(status, int) else "")
 
 
 def _refuse_while_draining() -> None:
@@ -412,16 +482,18 @@ class SignupRequest(BaseModel):
     @classmethod
     def password_fits_bcrypt(cls, value: str) -> str:
         if len(value.encode("utf-8")) > MAX_PASSWORD_BYTES:
-            raise ValueError(
-                f"Password must be at most {MAX_PASSWORD_BYTES} bytes "
-                f"(non-ASCII characters count as more than one byte)"
-            )
+            raise PydanticCustomError("password_too_long", "password is too long")  # see INVALID_MESSAGES
         return value
 
 
 class LoginRequest(BaseModel):
     email: str = Field(max_length=254)
     password: str
+
+
+# Names an error's location may show.
+REQUEST_FIELDS = {"body", "path", "query", "header", "files"}.union(
+    *(model.model_fields for model in (ChatRequest, UrlRequest, ArxivRequest, BtwRequest, SignupRequest, LoginRequest)))
 
 
 @app.get("/api/health")
@@ -738,21 +810,30 @@ def _holding(
 
 
 @app.post("/api/auth/signup", status_code=201)
-def signup(req: SignupRequest):
+def signup(req: SignupRequest, request: Request):
+    auth_throttle.signup_attempt(request)
     try:
         user = users.create_user(req.email, req.name, req.password)
     except users.EmailAlreadyRegistered:
+        # Tells anyone who asks that the email has an account. The limit above
+        # only slows that down; closing it needs email verification.
         raise HTTPException(status_code=409, detail="Email is already registered")
     return {"token": make_token(user["id"]), "user": user}
 
 
 @app.post("/api/auth/login")
-def login(req: LoginRequest):
-    user = users.authenticate(req.email, req.password)
+def login(req: LoginRequest, request: Request):
+    refund = auth_throttle.login_attempt(request, users.normalize_email(req.email))
+    try:
+        user = users.authenticate(req.email, req.password)
+    except BaseException:
+        refund()  # the server failed, not the password
+        raise
     if user is None:
         # One message for both unknown-email and wrong-password so the endpoint
         # cannot be used to enumerate registered accounts.
         raise _unauthorized(INVALID_CREDENTIALS)
+    refund()
     return {"token": make_token(user["id"]), "user": user}
 
 
@@ -1183,13 +1264,13 @@ def _ingesting(session_id: str, user: dict) -> Iterator[Callable[[], None]]:
         yield guard
 
 
-def _ingest(docs: list, session_id: str, name: str, guard: Callable[[], None]) -> list[str]:
+def _ingest(docs: list, session_id: str, guard: Callable[[], None]) -> list[str]:
     """Index a loaded document, within the session's chunk budget. Chunks
     that look like instructions to an AI are marked suspicious and reported,
     never dropped. Runs under the chat's lock (_ingesting)."""
     guard()
     check_chunk_budget(count_chunks(session_id), len(docs))
-    warnings = scan_chunks(docs, name)
+    warnings = scan_chunks(docs, f"session {session_id}")  # logged: a link or file name can hold a secret
     guard()
     add_paper(docs, session_id)
     return warnings
@@ -1199,13 +1280,31 @@ def _rejected(name: str, e: UploadRejected) -> dict:
     return {"name": name, "status": "error", "error": str(e), "code": e.code}
 
 
+LIST_FAILED = "Could not load this chat's documents. Please try again."
+LOAD_FAILED = "This document could not be loaded. Check the file or link, then try again."
+URL_REFUSED = "This link cannot be loaded. Use a public http:// or https:// address."
+PAPER_NOT_FOUND = "No arXiv paper matches that title or ID."
+
+
+def _load_failure(e: Exception, session_id: str) -> str:
+    """What the client is told. An expected refusal is known by its class; its
+    text is not used, since it can quote a URL or a query."""
+    if isinstance(e, UnsafeUrl):
+        return URL_REFUSED
+    if isinstance(e, PaperNotFound):
+        return PAPER_NOT_FOUND
+    _log_failure(f"loading a document into session {session_id}", e)
+    return LOAD_FAILED
+
+
 @app.get("/api/sessions/{session_id}/documents")
 def get_documents(session_id: str, user: dict = Depends(get_current_user)):
     _require_owned_session(session_id, user)
     try:
         return list_papers(session_id)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        _log_failure(f"listing the documents of session {session_id}", e)
+        raise HTTPException(status_code=500, detail=LIST_FAILED) from None
 
 
 @app.post("/api/sessions/{session_id}/documents/files")
@@ -1239,14 +1338,14 @@ def _upload_files(session_id: str, files: list[UploadFile], guard: Callable[[], 
             docs = load_document(tmp_path)
             for doc in docs:
                 doc.metadata["title"] = title
-            warnings = _ingest(docs, session_id, f.filename, guard)
+            warnings = _ingest(docs, session_id, guard)
             results.append({"name": f.filename, "status": "ok", "warnings": warnings})
         except UploadRejected as e:
             results.append(_rejected(f.filename, e))
         except (LockLost, StoreError, HTTPException):
             raise  # the chat is gone, its lock lost or its record unreadable: nothing more is written
         except Exception as e:
-            results.append({"name": f.filename, "status": "error", "error": str(e)})
+            results.append({"name": f.filename, "status": "error", "error": _load_failure(e, session_id)})
         finally:
             if tmp_path:
                 Path(tmp_path).unlink(missing_ok=True)
@@ -1265,14 +1364,14 @@ def load_urls(
         for url in req.urls:
             try:
                 docs = load_webpage(url)
-                warnings = _ingest(docs, session_id, url, guard)
+                warnings = _ingest(docs, session_id, guard)
                 results.append({"name": url, "status": "ok", "warnings": warnings})
             except UploadRejected as e:
                 results.append(_rejected(url, e))
             except (LockLost, StoreError, HTTPException):
                 raise
             except Exception as e:
-                results.append({"name": url, "status": "error", "error": str(e)})
+                results.append({"name": url, "status": "error", "error": _load_failure(e, session_id)})
         return results
 
 
@@ -1287,14 +1386,14 @@ def load_arxiv_paper(
         try:
             docs = load_arxiv(req.query.strip())
             loaded_title = docs[0].metadata.get("title") if docs else req.query.strip()
-            warnings = _ingest(docs, session_id, loaded_title, guard)
+            warnings = _ingest(docs, session_id, guard)
             return {"name": loaded_title, "status": "ok", "warnings": warnings}
         except UploadRejected as e:
             raise HTTPException(status_code=e.code, detail=str(e))
         except (LockLost, StoreError, HTTPException):
             raise
         except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            raise HTTPException(status_code=400, detail=_load_failure(e, session_id)) from None
 
 
 # ── Long-term memory ────────────────────────────────────────────────────────
@@ -1323,6 +1422,9 @@ def delete_memory_fact(fact_id: str, user: dict = Depends(get_current_user)):
     return {"id": fact_id, "deleted": True}
 
 
+FORGET_INCOMPLETE = "Your memory could not be fully deleted. Please try again."
+
+
 @app.delete("/api/memory")
 def delete_memory(user: dict = Depends(get_current_user)):
     """Forget everything: facts, episodes and the turn log, plus their vectors."""
@@ -1330,10 +1432,8 @@ def delete_memory(user: dict = Depends(get_current_user)):
         forget_user(user["id"])
     except Exception as e:
         # Rows go first, so a retry only has vectors left to remove.
-        raise HTTPException(
-            status_code=502,
-            detail=f"Memory was deleted but its search index could not be cleared; try again: {e}",
-        )
+        _log_failure("clearing a user's memory index", e)
+        raise HTTPException(status_code=502, detail=FORGET_INCOMPLETE) from None
     return {"deleted": True}
 
 

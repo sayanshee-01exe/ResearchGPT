@@ -5,7 +5,14 @@ import threading
 import pytest
 
 from backend import guardrails
-from backend.guardrails.ratelimit import ConcurrencyLimiter, SlidingWindowLimiter, retry_after_header
+from backend.guardrails import ratelimit
+from backend.guardrails.ratelimit import (
+    ConcurrencyLimiter,
+    Limited,
+    SlidingWindowLimiter,
+    reserve,
+    retry_after_header,
+)
 
 
 class FakeClock:
@@ -73,6 +80,103 @@ def test_window_is_thread_safe(clock):
         t.join()
     assert len(allowed) == 100
 
+
+# ── Bounded tables ───────────────────────────────────────────────────────────
+
+def test_expired_keys_are_removed_a_bounded_number_at_a_time(clock, monkeypatch):
+    monkeypatch.setattr(ratelimit, "SWEEP_MAX", 10)
+    limiter = SlidingWindowLimiter(clock)
+    for i in range(25):
+        limiter.hit(f"k{i}", 1, 60)
+    clock.now += 60
+    sizes = []
+    for _ in range(3):
+        limiter.hit("new", 100, 60)
+        sizes.append(len(limiter._events))
+    assert sizes == [16, 6, 1]  # ten expired keys per call, "new" stays
+
+
+def test_a_key_flood_never_erases_an_active_history(clock, monkeypatch):
+    monkeypatch.setattr(ratelimit, "MAX_KEYS", 5)
+    limiter = SlidingWindowLimiter(clock)
+    for _ in range(3):
+        limiter.hit("attacker", 3, 60)  # the least recently used key from here on
+    clock.now += 1
+    refused = []
+    for i in range(50):
+        try:
+            reserve((limiter, f"flood{i}", 3, 60))
+        except Limited as e:
+            refused.append((e.full, e.wait_s))
+    assert len(limiter._events) == 5
+    assert refused == [(True, pytest.approx(59))] * 46  # until the oldest key frees
+    assert limiter.hit("attacker", 3, 60) == pytest.approx(59)  # still limited
+    assert limiter.hit("flood0", 3, 60) is None  # a key it knows is still served
+    clock.now += 59
+    assert limiter.hit("newcomer", 3, 60) is None  # room again
+
+
+def test_slot_keys_are_bounded_and_removed(clock, monkeypatch):
+    monkeypatch.setattr(ratelimit, "MAX_KEYS", 2)
+    slots = ConcurrencyLimiter(clock)
+    a, _ = slots.acquire("a", 1, 120)
+    slots.acquire("b", 1, 120)  # never released
+    assert slots.acquire("c", 1, 120) == (None, 120)
+    slots.release("a", a)
+    assert slots.held("a") == 0 and set(slots._leases) == {"b"}
+    clock.now += 120
+    assert slots.acquire("c", 1, 120)[0] and set(slots._leases) == {"c"}
+
+
+def test_a_limit_of_zero_refuses_everything(clock):
+    limiter = SlidingWindowLimiter(clock)
+    limiter.hit("k", 1, 60)
+    assert limiter.hit("k", 0, 60) == limiter.hit("new", 0, 60) == 60 and set(limiter._events) == {"k"}
+
+
+# ── Reservations ─────────────────────────────────────────────────────────────
+
+def test_a_request_is_admitted_by_every_limit_or_recorded_by_none(clock):
+    pair, address = SlidingWindowLimiter(clock), SlidingWindowLimiter(clock)
+    address.hit("ip", 1, 90)
+    clock.now += 10
+    with pytest.raises(Limited) as refused:
+        reserve((pair, "ada+ip", 5, 60), (address, "ip", 1, 90))
+    assert (refused.value.full, refused.value.wait_s) == (False, pytest.approx(80))
+    assert "ada+ip" not in pair._events and len(address._events["ip"]) == 1
+
+
+def test_the_wait_satisfies_every_limit(clock):
+    short, long = SlidingWindowLimiter(clock), SlidingWindowLimiter(clock)
+    short.hit("k", 1, 60), long.hit("k", 1, 900)
+    with pytest.raises(Limited) as refused:
+        reserve((short, "k", 1, 60), (long, "k", 1, 900))
+    assert refused.value.wait_s == pytest.approx(900)
+
+
+def test_a_refund_removes_only_its_own_attempt_and_only_once(clock):
+    limiter = SlidingWindowLimiter(clock)
+    [mine] = reserve((limiter, "k", 5, 60))
+    [same_instant] = reserve((limiter, "k", 5, 60))
+    clock.now += 10
+    limiter.hit("k", 5, 60)
+    for _ in range(3):
+        mine.refund()
+    assert list(limiter._events["k"]) == [1000.0, 1010.0]
+    clock.now += 55  # same_instant has expired; the later attempt has not
+    assert limiter.hit("k", 1, 60) == pytest.approx(5)
+    same_instant.refund()
+    assert list(limiter._events.get("k", ())) == [1010.0]
+
+
+def test_refunding_the_last_attempt_forgets_the_key(clock):
+    limiter = SlidingWindowLimiter(clock)
+    [only] = reserve((limiter, "k", 1, 60))
+    only.refund()
+    assert limiter._events == {} and limiter.hit("k", 1, 60) is None
+
+
+# ── Concurrent streams ───────────────────────────────────────────────────────
 
 def test_concurrency_limit_and_release(clock):
     slots = ConcurrencyLimiter(clock)

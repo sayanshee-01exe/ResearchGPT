@@ -111,3 +111,33 @@ test("auth pages have no horizontal overflow on mobile", async ({ page }) => {
   }
   await page.screenshot({ path: `${SHOTS}/task7-07-mobile-signup.png`, fullPage: true });
 });
+
+test("a throttled login says how long to wait and the form stays usable", async ({ page }) => {
+  let throttled = true;
+  let requests = 0;
+  await page.route("**/api/auth/login", (route) => {
+    requests += 1;
+    return throttled
+      ? route.fulfill({
+          status: 429,
+          headers: { "Retry-After": "1" },
+          json: { detail: "Too many attempts. Try again in 1 s." },
+        })
+      : route.fulfill({ status: 401, json: { detail: "Incorrect email or password" } });
+  });
+  await page.goto("/login");
+  await page.getByTestId("login-email").fill("ada@example.com");
+  await page.getByTestId("login-password").fill(PASSWORD);
+  await page.getByTestId("login-submit").click();
+  await expect(page.getByTestId("login-error")).toContainText("Try again in 1 s.");
+  await expect(page.getByTestId("login-email")).toHaveValue("ada@example.com");
+  await expect(page.getByTestId("login-submit")).toBeEnabled();
+
+  await page.waitForTimeout(1500); // past Retry-After: nothing is sent unless the user asks
+  expect(requests).toBe(1);
+
+  throttled = false;
+  await page.getByTestId("login-submit").click();
+  await expect(page.getByTestId("login-error")).toHaveText("Incorrect email or password");
+  expect(requests).toBe(2);
+});
