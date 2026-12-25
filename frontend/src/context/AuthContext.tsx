@@ -7,6 +7,8 @@ interface AuthValue {
   user: User | null;
   /** True until the stored token has been checked against the server. */
   loading: boolean;
+  /** The stored token could not be checked (server or network trouble). Not signed in. */
+  unavailable: boolean;
   login: (email: string, password: string) => Promise<void>;
   signup: (email: string, name: string, password: string) => Promise<void>;
   logout: () => void;
@@ -17,16 +19,21 @@ const AuthContext = createContext<AuthValue | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const [unavailable, setUnavailable] = useState(false);
 
   const logout = useCallback(() => {
     api.setToken(null);
     setUser(null);
+    setUnavailable(false);
   }, []);
 
   // A token rejected mid-session (expired, or the user was removed) should drop
   // us back to a logged-out state rather than leaving a broken shell on screen.
   useEffect(() => {
-    api.setUnauthorizedHandler(() => setUser(null));
+    api.setUnauthorizedHandler(() => {
+      setUser(null);
+      setUnavailable(false);
+    });
     return () => api.setUnauthorizedHandler(null);
   }, []);
 
@@ -42,7 +49,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!cancelled) setUser(me);
       })
       .catch(() => {
-        if (!cancelled) api.setToken(null);
+        // A 401 has already dropped the token (api.ts). Anything else says
+        // nothing about it, so it is kept, and nobody is signed in.
+        if (!cancelled) setUnavailable(api.getToken() !== null);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -65,8 +74,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo(
-    () => ({ user, loading, login, signup, logout }),
-    [user, loading, login, signup, logout]
+    () => ({ user, loading, unavailable, login, signup, logout }),
+    [user, loading, unavailable, login, signup, logout]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

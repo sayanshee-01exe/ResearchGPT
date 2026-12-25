@@ -5,11 +5,19 @@ than an LLM call: it costs nothing per turn, and the same question always gets
 the same instructions, which keeps answers reproducible and testable.
 """
 
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from backend.memory import MEMORY_ENABLED
+
+logger = logging.getLogger(__name__)
+
+# Ships with the app (the Dockerfile copies it) and is never written by it:
+# nothing a user says or uploads can become a skill.
 SKILLS_DIR = Path(__file__).resolve().parent.parent.parent / "skills"
+EXPECTED_SKILLS = ("answer_research_question", "compare_papers", "explain_concept", "literature_review")
 MAX_SKILLS = 2
 
 
@@ -38,7 +46,9 @@ def parse_skill(text: str) -> Skill:
     lines = text.strip().splitlines()
     if not lines or lines[0].strip() != "---":
         raise ValueError("skill file must start with '---' front matter")
-    end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        raise ValueError("skill front matter is never closed")
     meta: dict[str, str] = {}
     for line in lines[1:end]:
         key, _, value = line.partition(":")
@@ -54,12 +64,27 @@ def parse_skill(text: str) -> Skill:
 
 def load_skills(directory: Path = SKILLS_DIR) -> list[Skill]:
     """Sorted by file name so selection order never depends on the filesystem."""
-    if not directory.is_dir():
-        return []
-    return [parse_skill(p.read_text(encoding="utf-8")) for p in sorted(directory.glob("*.md"))]
+    skills = []
+    for p in sorted(directory.glob("*.md")):
+        try:
+            skills.append(parse_skill(p.read_text(encoding="utf-8")))
+        except (OSError, ValueError, KeyError) as e:
+            logger.error("skill file %s could not be loaded: %s", p.name, type(e).__name__)
+    return skills
+
+
+def report_missing(skills: list[Skill], enabled: bool = MEMORY_ENABLED) -> list[str]:
+    """Logs and names the app's own skills that did not load: answers still
+    work without them, so a bad deployment would go unseen. Skills are part of
+    memory, so with MEMORY_ENABLED=false none is missed."""
+    missing = [name for name in EXPECTED_SKILLS if enabled and name not in {s.name for s in skills}]
+    if missing:
+        logger.error("missing from this deployment, so answers ignore them: skills %s", ", ".join(missing))
+    return missing
 
 
 SKILLS: list[Skill] = load_skills()
+report_missing(SKILLS)
 
 
 # ── Selection ────────────────────────────────────────────────────────────────

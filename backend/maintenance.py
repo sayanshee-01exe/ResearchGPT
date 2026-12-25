@@ -38,6 +38,7 @@ from pathlib import Path
 from backend import sessions_store
 from backend.checkpointer import database_url, describe_target, take_maintenance_lock
 from backend.guardrails.output import describe_error
+from backend.json_store import StoreError
 from backend.thread_lock import ThreadBusy, ThreadLock, holding, thread_locks
 
 logger = logging.getLogger(__name__)
@@ -180,6 +181,8 @@ def _locked_delete(action: str, sid: str, done: str, locks: ThreadLock,
             result = delete(lambda: locks.write_allowed(sid, token))
     except ThreadBusy:
         return Result(action, sid, "skipped_busy")
+    except StoreError:
+        raise  # sessions.json itself: stop the run, not just this chat
     except Exception as e:
         logger.error("deleting chat %s failed: %s", sid, describe_error(e))
         return Result(action, sid, "failed", detail=describe_error(e))
@@ -376,6 +379,17 @@ def _report(results: list[Result]) -> None:
 
 def main(argv: list[str] | None = None, *, now: datetime | None = None,
          pg_connect: Callable[..., object] | None = None) -> int:
+    """Exit code. A sessions.json that is damaged or cannot be used stops the
+    run: before anything is opened, or at once if it happens midway."""
+    try:
+        return _run(argv, now=now, pg_connect=pg_connect)
+    except StoreError as e:
+        logger.error("refusing to run: %s", describe_error(e))
+        print(f"refusing to run: {e}")
+        return 1
+
+
+def _run(argv: list[str] | None, *, now: datetime | None, pg_connect: Callable[..., object] | None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m backend.maintenance",
         description="Prune checkpoint history and expire idle chats. A dry run unless --apply.",
@@ -400,12 +414,14 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None,
     url = database_url()
     if url and args.vacuum:
         parser.error("--vacuum is for SQLite only; Postgres autovacuum reclaims space")
+    sessions_path = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
+    if args.expire_chats:
+        sessions_store.load(sessions_path)  # refuse now, before pruning or expiring anything
     # The chat lock, chosen now that the environment is loaded: Postgres (shared
     # with the API) with DATABASE_URL. An unusable one stops here; no fallback.
     thread_locks.configure(connect=pg_connect)
 
     checkpoints_path = Path(os.environ.get("PAPEER_CHECKPOINTS_FILE", "checkpoints.db"))
-    sessions_path = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
     ttl_days = float(os.environ.get("CHAT_TTL_DAYS", "0"))
     mode = "APPLY" if args.apply else "DRY RUN (nothing is changed; add --apply)"
     if url:

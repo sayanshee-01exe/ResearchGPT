@@ -16,6 +16,7 @@ import type { SendOptions, SendResult } from "../components/Composer";
 import HistoryView from "../components/HistoryView";
 import MemoryView from "../components/MemoryView";
 import PlaceholderView from "../components/PlaceholderView";
+import ServiceUnavailable from "../components/ServiceUnavailable";
 import Sidebar from "../components/Sidebar";
 import ThreadView from "../components/ThreadView";
 import { applyTheme, getInitialTheme } from "../theme";
@@ -33,6 +34,7 @@ export default function AppShell() {
   const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>({});
   const [isStreaming, setIsStreaming] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -64,6 +66,8 @@ export default function AppShell() {
           setActiveSessionId(created.id);
           setMessagesBySession({ [created.id]: [] });
         }
+      } catch {
+        setLoadFailed(true); // never an empty list: that would read as "your chats are gone"
       } finally {
         setLoading(false);
       }
@@ -252,6 +256,8 @@ export default function AppShell() {
       </div>
     );
   }
+
+  if (loadFailed) return <ServiceUnavailable />;
 
   return (
     <div

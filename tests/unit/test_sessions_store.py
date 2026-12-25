@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from backend import json_store
 from backend import sessions_store as store
 
 
@@ -13,10 +14,21 @@ def write(path, sessions):
     path.write_text(json.dumps(sessions), encoding="utf-8")
 
 
-def test_load_tolerates_missing_or_broken_files_and_tags_legacy_records(tmp_path):
+@pytest.mark.parametrize("record", [
+    {"id": "other"}, {"user_id": None}, {"created_at": 7}, {"status": True}, {"is_named": "yes"}, ["not", "a", "record"]])
+def test_a_malformed_chat_refuses_the_file_for_reads_and_every_change(tmp_path, record):
     path = tmp_path / "sessions.json"
-    assert store.load(path) == {}
-    path.write_text("{not json", encoding="utf-8")
+    write(path, {"live": {"id": "live", "user_id": "u"}, "bad": record})
+    before = path.read_bytes()
+    for use in (lambda: store.load(path), lambda: store.touch(path, "live"),
+                lambda: store.update(path, lambda s: s.clear()), lambda: run_delete(path)):
+        with pytest.raises(json_store.CorruptStore):
+            use()
+    assert path.read_bytes() == before
+
+
+def test_load_takes_a_missing_file_as_empty_and_tags_legacy_records(tmp_path):
+    path = tmp_path / "sessions.json"
     assert store.load(path) == {}
     write(path, {"a": {"id": "a", "name": "Old", "created_at": "2025-01-01T10:00:00"}})
     assert store.load(path)["a"]["user_id"] == store.LEGACY_OWNER
@@ -46,8 +58,8 @@ def test_save_is_atomic_and_leaves_no_temp_files(tmp_path, monkeypatch):
     def failing_replace(src, dst):
         raise OSError("disk full")
 
-    monkeypatch.setattr(store.os, "replace", failing_replace)
-    with pytest.raises(OSError):
+    monkeypatch.setattr(json_store.os, "replace", failing_replace)
+    with pytest.raises(json_store.StoreUnavailable):
         store.update(path, lambda s: s.__setitem__("c", {"id": "c"}))
     assert set(store.load(path)) == {"a"}  # the old file is whole
     assert sorted(p.name for p in tmp_path.iterdir()) == ["sessions.json", "sessions.json.lock"]

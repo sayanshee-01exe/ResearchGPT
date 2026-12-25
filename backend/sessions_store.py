@@ -1,11 +1,10 @@
 """Chat records (sessions.json), shared by the API and backend/maintenance.py.
 
 Two processes write this file: the API, and the maintenance command when it
-expires chats. So every read-modify-write goes through update(), which holds
-a cross-process lock (fcntl.flock on "<file>.lock") as well as an in-process
-one, and every save is atomic (temp file, then os.replace), so a plain load()
-never sees half a file. The lock is held for these short updates only, never
-while papers or a checkpoint are being deleted.
+expires chats. So every read-modify-write goes through update(), under
+backend/json_store.py's cross-process lock, and a damaged file is refused,
+never read as "no chats". The lock is held for these short updates only,
+never while papers or a checkpoint are being deleted.
 
 A chat is deleted in three steps (delete_chat): mark the record, delete its
 data with the lock released, then remove the record. A marked record counts
@@ -13,18 +12,13 @@ as gone everywhere (the API answers 404 and never writes to its thread), and
 one left marked by a crash is finished by the next maintenance run.
 """
 
-import fcntl
-import json
 import logging
-import os
-import tempfile
-import threading
 from collections.abc import Callable
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from backend import json_store
 from backend.checkpointer import LockLost
 from backend.guardrails.output import describe_error
 
@@ -35,18 +29,20 @@ EXPIRING = "expiring"  # maintenance expiry; memory is kept
 DELETING = "deleting"  # the user's delete; memory is forgotten too
 MARKS = (EXPIRING, DELETING)
 
-_mutex = threading.Lock()
-
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def load(path: Path) -> dict:
-    try:
-        sessions = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+def _valid(session_id: str, record: dict) -> bool:
+    # Only what is there is checked: chats from before auth have no user_id,
+    # and one without dates simply never expires.
+    return (record.get("id", session_id) == session_id
+            and isinstance(record.get("is_named", False), bool)
+            and json_store.strings(record, optional=("user_id", "name", "created_at", "last_active", "status")))
+
+
+def _tag_legacy(sessions: dict) -> dict:
     # Sessions created before auth existed have no owner. Tag them so they are
     # never matched by a real user id rather than leaving the field absent.
     for session in sessions.values():
@@ -54,39 +50,14 @@ def load(path: Path) -> dict:
     return sessions
 
 
-def _save(path: Path, sessions: dict) -> None:
-    path = Path(path)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent or ".")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(sessions, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-
-
-@contextmanager
-def _locked(path: Path):
-    path = Path(path)
-    with _mutex, open(path.with_name(path.name + ".lock"), "a") as lock_file:
-        fcntl.flock(lock_file, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_file, fcntl.LOCK_UN)
+def load(path: Path) -> dict:
+    return _tag_legacy(json_store.load(path, _valid))
 
 
 def update(path: Path, fn: Callable[[dict], Any]) -> Any:
-    """Load, let fn change the sessions in place, save; under both locks.
-    Returns fn's result. Raising in fn saves nothing."""
-    with _locked(path):
-        sessions = load(path)
-        result = fn(sessions)
-        _save(path, sessions)
-        return result
+    """Load, let fn change the sessions in place, save; under the file's
+    lock. Returns fn's result. Raising in fn saves nothing."""
+    return json_store.update(path, lambda sessions: fn(_tag_legacy(sessions)), _valid)
 
 
 def is_marked(record: dict | None) -> bool:

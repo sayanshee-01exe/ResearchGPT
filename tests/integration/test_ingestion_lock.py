@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 
-from backend import guardrails, sessions_store
+from backend import guardrails, json_store, sessions_store
 from backend.guardrails import ratelimit
 from backend.thread_lock import thread_locks
 
@@ -25,8 +25,8 @@ def env(tmp_path, monkeypatch):
 
     def add_paper(docs, session_id):
         # The sessions.json lock is never held around a Qdrant write.
-        assert sessions_store._mutex.acquire(blocking=False), "sessions lock held during add_paper"
-        sessions_store._mutex.release()
+        assert json_store._mutex.acquire(blocking=False), "sessions lock held during add_paper"
+        json_store._mutex.release()
         indexed.extend(docs)
 
     def loader(kind):
