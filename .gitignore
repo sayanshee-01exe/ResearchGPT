@@ -242,10 +242,14 @@ embedding_cache/
 # deep eval
 .deepeval/
 
-# app data — users.json holds emails and bcrypt password hashes
+# app data — users.json holds emails and bcrypt password hashes. The dotted
+# names are temporary copies a killed process can leave behind.
 sessions.json
 sessions.json.lock
+.sessions.json.*
 users.json
+users.json.lock
+.users.json.*
 
 # e2e artefacts
 .e2e-data/

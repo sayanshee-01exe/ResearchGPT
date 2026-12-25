@@ -21,6 +21,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # ── Layer 2: backend package ───────────────────────────────────────────────────
 COPY backend/ backend/
 
+# Answering instructions, read at startup by backend/memory/skills.py.
+COPY skills/ skills/
+
 # ── Layer 3: documents ─────────────────────────────────────────────────────────
 COPY documents/ documents/
 

@@ -44,6 +44,7 @@ from backend.guardrails.uploads import (
     max_request_bytes,
     validate,
 )
+from backend.json_store import StoreError, StoreNotDurable
 from backend.memory import store as memory_store
 from backend.memory.consolidate import (
     forget_fact,
@@ -215,6 +216,22 @@ async def database_unavailable(request: Request, exc: DatabaseUnavailable) -> JS
     return JSONResponse(status_code=503, content=body, headers={"Retry-After": "5"})
 
 
+UNCONFIRMED_BODY = {
+    "code": "service_unavailable",
+    "message": "Your change may have been saved, but the server could not confirm it. Check before trying again.",
+}
+
+
+@app.exception_handler(StoreError)
+async def store_failed(request: Request, exc: StoreError) -> JSONResponse:
+    """users.json or sessions.json is damaged or cannot be used. Never a 401,
+    a 404 or an empty list: the server does not know, so it says so."""
+    logger.error("data file failure during %s: %s", request.url.path, describe_error(exc))
+    if isinstance(exc, StoreNotDurable):  # already changed: no Retry-After
+        return JSONResponse(status_code=503, content=UNCONFIRMED_BODY)
+    return JSONResponse(status_code=503, content=UNAVAILABLE_BODY, headers={"Retry-After": "5"})
+
+
 @app.exception_handler(LockLost)
 async def lock_lost(request: Request, exc: LockLost) -> JSONResponse:
     """The request lost its chat's lock midway (a delete is finished later)."""
@@ -279,7 +296,7 @@ graph = build_graph(checkpointer=checkpoints.saver)
 
 # backend/sessions_store.py: the maintenance command writes this file too, so
 # every read-modify-write takes its cross-process lock; saves are atomic, so a
-# plain read needs none.
+# plain read needs none. A damaged file raises StoreError (503).
 LEGACY_OWNER = sessions_store.LEGACY_OWNER
 
 
@@ -813,8 +830,8 @@ def _delete_session(session_id: str, user: dict, token: str) -> dict:
             forget_memory=lambda: forget_session(user["id"], session_id),
             still_held=lambda: thread_locks.write_allowed(session_id, token),
         )
-    except LockLost:
-        raise  # 503; the record stays marked and maintenance finishes it
+    except (LockLost, StoreError):
+        raise  # 503; a record already marked stays so and maintenance finishes it
     except Exception as e:
         logger.error("deleting session %s failed: %s", session_id, describe_error(e))
         raise HTTPException(status_code=502, detail="Could not delete this chat. Please try again.")
@@ -918,7 +935,7 @@ def chat(
         # its checkpoint is never written again.
         if not sessions_store.touch(SESSIONS_FILE, session_id):
             raise HTTPException(status_code=404, detail="Session not found")
-    except HTTPException:
+    except (HTTPException, StoreError):
         give_up()
         raise
     except Exception as e:
@@ -1074,7 +1091,11 @@ def _chat_events(session_id: str, session: dict, req: ChatRequest, user: dict, l
                     record["name"] = session_name
                     record["is_named"] = True
 
-            update_sessions(name_it)
+            try:
+                update_sessions(name_it)
+            except StoreError as e:  # the answer is complete: only its title is lost, until the next turn
+                logger.error("could not name session %s: %s", session_id, describe_error(e))
+                session_name = None
 
         yield _sse({
             "type": "done",
@@ -1222,8 +1243,8 @@ def _upload_files(session_id: str, files: list[UploadFile], guard: Callable[[], 
             results.append({"name": f.filename, "status": "ok", "warnings": warnings})
         except UploadRejected as e:
             results.append(_rejected(f.filename, e))
-        except (LockLost, HTTPException):
-            raise  # the chat is gone or its lock is lost: nothing more is written
+        except (LockLost, StoreError, HTTPException):
+            raise  # the chat is gone, its lock lost or its record unreadable: nothing more is written
         except Exception as e:
             results.append({"name": f.filename, "status": "error", "error": str(e)})
         finally:
@@ -1248,7 +1269,7 @@ def load_urls(
                 results.append({"name": url, "status": "ok", "warnings": warnings})
             except UploadRejected as e:
                 results.append(_rejected(url, e))
-            except (LockLost, HTTPException):
+            except (LockLost, StoreError, HTTPException):
                 raise
             except Exception as e:
                 results.append({"name": url, "status": "error", "error": str(e)})
@@ -1270,7 +1291,7 @@ def load_arxiv_paper(
             return {"name": loaded_title, "status": "ok", "warnings": warnings}
         except UploadRejected as e:
             raise HTTPException(status_code=e.code, detail=str(e))
-        except (LockLost, HTTPException):
+        except (LockLost, StoreError, HTTPException):
             raise
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))

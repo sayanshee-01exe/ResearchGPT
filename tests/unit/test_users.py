@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+from backend.json_store import CorruptStore
+
 
 @pytest.fixture
 def users(tmp_path, monkeypatch):
@@ -77,9 +79,27 @@ def test_missing_file_is_treated_as_empty(users):
     assert users.get_user_by_email("ada@example.com") is None
 
 
-def test_corrupt_file_is_treated_as_empty(users):
-    users.USERS_FILE.write_text("{ not valid json", encoding="utf-8")
-    assert users.get_user_by_email("ada@example.com") is None
+@pytest.mark.parametrize("change", [
+    {"id": "someone-else"}, {"email": None}, {"email": ""}, {"password_hash": None}, {"name": 7}])
+def test_one_malformed_account_refuses_the_file_and_no_account_is_dropped(users, change):
+    users.create_user("ada@example.com", "Ada", "hunter2-password")
+    bad = users.create_user("bob@example.com", "Bob", "hunter2-password")
+    stored = json.loads(users.USERS_FILE.read_text(encoding="utf-8"))
+    stored[bad["id"]].update(change)
+    users.USERS_FILE.write_text(json.dumps(stored), encoding="utf-8")
+    for use in (lambda: users.get_user_by_email("ada@example.com"),
+                lambda: users.create_user("new@example.com", "New", "hunter2-password")):
+        with pytest.raises(CorruptStore):
+            use()
+    assert json.loads(users.USERS_FILE.read_text(encoding="utf-8")) == stored
+
+
+def test_a_file_from_before_this_store_is_read_and_kept_as_it_was(users):
+    old = {"id": "u1", "email": "Ada@Example.com", "password_hash": "$2b$12$old", "plan": "kept"}  # no name or date
+    users.USERS_FILE.write_text(json.dumps({"u1": old}), encoding="utf-8")
+    assert users.get_user_by_email("ada@example.com") == old
+    users.create_user("bob@example.com", "Bob", "hunter2-password")
+    assert json.loads(users.USERS_FILE.read_text(encoding="utf-8"))["u1"] == old
 
 
 def test_public_view_strips_hash(users):

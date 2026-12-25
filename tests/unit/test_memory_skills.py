@@ -1,6 +1,6 @@
 """Skill selection must be deterministic, rule-based and capped."""
 
-from backend.memory.skills import MAX_SKILLS, SKILLS, parse_skill, select_skills
+from backend.memory.skills import MAX_SKILLS, SKILLS, load_skills, parse_skill, report_missing, select_skills
 
 
 def names(skills):
@@ -51,3 +51,16 @@ def test_keyword_needs_a_word_boundary():
 def test_parse_skill():
     skill = parse_skill("---\nname: x\ndescription: d\nroutes: [retrieve]\nkeywords: [a, b c]\n---\nline 1\nline 2\n")
     assert (skill.name, skill.routes, skill.keywords, skill.body) == ("x", ("retrieve",), ("a", "b c"), "line 1\nline 2")
+
+
+def test_a_broken_skill_file_is_named_without_its_text_and_the_others_still_load(tmp_path, caplog):
+    good = "---\nname: compare_papers\nroutes: []\n---\nCompare."
+    for name, text in {"a.md": "no front matter SECRET", "b.md": "---\nnever closed SECRET",
+                       "c.md": "---\nroutes: []\n---\nSECRET", "good.md": good}.items():
+        (tmp_path / name).write_text(text)
+    skills = load_skills(tmp_path)
+    assert names(skills) == ["compare_papers"]
+    assert report_missing(skills, enabled=True) == ["answer_research_question", "explain_concept", "literature_review"]
+    assert all(name in caplog.text for name in ("a.md", "b.md", "c.md", "literature_review"))
+    assert "SECRET" not in caplog.text and str(tmp_path) not in caplog.text
+    assert report_missing([], enabled=False) == []
