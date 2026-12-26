@@ -11,19 +11,19 @@ rewritten; a new PR adds a line at the top of the Changelog and its full entry b
 
 ## System map
 
-Current architecture, after PR S1b-2b-2:
+Current architecture, after PR S1b-2b-3a:
 
 1. **Frontend** (React + Vite) talks to **FastAPI** (`backend/api.py`); chat answers stream as SSE events, and count as finished only after `done` (`frontend/src/answerStream.ts`). Only a 401 drops the login token; a 503, 500 or network failure keeps it and shows a retry screen.
 2. **Accounts and chat records**: `users.json` (JWT login) and `sessions.json`, both only through `backend/json_store.py`: every record checked, one lock per file across processes (at most 5 s wait), atomic saves with mode 0600. A damaged file is refused (503), never read as empty or overwritten. Login and signup are limited per client address before any password work (`backend/guardrails/auth_throttle.py`); a proxy's address header counts only from `RATE_TRUSTED_PROXIES`.
 3. **A chat turn**: request admission (`backend/guardrails/admission.py`: login token, request rate, size and time of the body, all before anything is parsed), valid body, rate limit and slot, chat lock, input guard, then the LangGraph graph (`backend/rag_graph.py`). Every answer, chat or `/btw`, is redacted as it streams and before it is stored; `graph_state` is an allow-list.
    Every call to a model, web search, embeddings or Qdrant, and every whole answer, has an end time (`backend/deadlines.py`); lock and slot are given back only when the work has stopped, exactly once, by the one life that chat and `/btw` share (`_Answer` in `backend/api.py`).
 4. **Graph**: router, load_memory, then retrieve (agent + tools) / direct / verify claim / recall, then answer, then prune_history.
-5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. PDFs (and arXiv PDFs) are cleaned and split per section first (`backend/chunking.py`: running headers/footers and TOC blocks removed; `section`, `section_kind`, `page`/`page_end`, `doc_id` on every chunk). Every paper search asks for 3 × k candidates and keeps at most k: valid scores only, structural fragments out, a per-search cutoff (top − 0.15, floor 0.20), section ranking for limitation questions, contained duplicates of the same document out (`backend/retrieval_quality.py`); each search is numbered per turn and a chunk keeps every search's score (`origin_scores`). Loading holds the chat lock (409 when busy) and re-checks the chat before every write.
+5. **Papers**: uploaded or fetched, chunked, embedded into a Qdrant collection per chat. PDFs (and arXiv PDFs) are cleaned and split per section first (`backend/chunking.py`: running headers/footers and TOC blocks removed; `section`, `section_kind`, `page`/`page_end`, `doc_id` on every chunk). Every paper search asks for 3 × k candidates and keeps at most k: valid scores only, structural fragments out, a per-search cutoff (top − 0.15, floor 0.20), section ranking for limitation questions, contained duplicates of the same document out (`backend/retrieval_quality.py`); each search is numbered per turn and a chunk keeps every search's score (`origin_scores`). Loading holds the chat lock (409 when busy) and re-checks the chat before every write. A paper is visible only when its entry in the chat's record says `ready` (`backend/documents.py`, `backend/indexing.py`); every search filters by those entries, so parts of failed loads and late writes stay hidden.
 6. **Chat history**: LangGraph checkpoints in SQLite, or Postgres with `DATABASE_URL` (`backend/checkpointer.py`).
 7. **Working memory** (`backend/context.py`, `backend/followup.py`): token budgets, rolling summary, "the first one" resolution.
 8. **Long-term memory** (`backend/memory/`; the `skills/` folder ships in the Docker image, and missing skills are logged at startup): facts, session summaries and skills in SQLite (truth, schema v1) + Qdrant (index), consolidated in the background. A fact passes a deterministic gate (`policy.py`) and a logical validator (`validate.py`) before it is stored with its slots and provenance; failed turns back off and are abandoned after about a day.
 9. **Safety**: guardrails (untrusted content, citation check, redaction, upload limits, bounded rate limits); fixed text for invalid requests and loading failures; memory as untrusted data (instruction-like facts dropped at write and read, legacy facts marked, fenced blocks under `MEMORY_DATA_RULE`); the chat lock with guarded checkpoint writes; repair of interrupted turns.
-10. **Operations**: maintenance CLI (prune, expire, `--retry-abandoned-memory`; with SQLite it refuses `--apply` while the API holds the shared maintenance lock, and `--expire-chats` refuses a damaged `sessions.json`), shutdown begun by the signal itself, with every running operation registered in `backend/lifecycle.py` and one deadline for the app's part, `/api/health` (liveness) and `/api/ready` (readiness), Docker image, Railway; per-process limits still need one host.
+10. **Operations**: maintenance CLI (prune, expire, `--retry-abandoned-memory`, `--clean-documents`; with SQLite it refuses `--apply` while the API holds the shared maintenance lock, and `--expire-chats` refuses a damaged `sessions.json`), shutdown begun by the signal itself, with every running operation registered in `backend/lifecycle.py` and one deadline for the app's part, `/api/health` (liveness) and `/api/ready` (readiness), Docker image, Railway; per-process limits still need one host.
 11. **Deletes**: mark first, then papers, checkpoint and memory; any failed part keeps the chat marked and hidden (502) until a retry finishes it.
 
 ---
@@ -36,6 +36,7 @@ Current architecture, after PR S1b-2b-2:
 | Absolute deadline | One fixed end time for a whole piece of work, retries included; unlike a timeout it never starts again. |
 | Admission | Deciding what a request may cost before any work is done for it. |
 | Advisory lock | A lock in Postgres that means nothing to the data itself; apps agree to respect it. `pg_try_advisory_lock(key)` takes it without waiting. |
+| Allow-list filter | Show only what is on the list. Whatever is unknown, late or forgotten stays hidden by itself. |
 | Ambiguous failure | The connection broke after a request was sent, so nobody knows whether it was carried out. |
 | Assertion slots | The parts of a fact that must each match the evidence: attribute, value, polarity, temporal, scope. |
 | Atomic save | Write a temp file, then rename it over the old one, so a reader sees the old file or the new one, never half. |
@@ -49,6 +50,7 @@ Current architecture, after PR S1b-2b-2:
 | Chunk | A piece of a document (here up to 1,000 characters, 200 overlapping) that is embedded and searched on its own. |
 | Citation check | Comparing `[Source: Title]` in an answer with the titles really retrieved; unknown ones are marked unverified. |
 | Claim (clean-up) | The first one to say "I clean this up" does it; everyone else finds it taken. |
+| Commit point | The one step after which a change counts. Before it nothing is visible, after it everything is. |
 | Compare-and-set | "Change it only if it still has the value I saw", done in one step, so two callers can't both win. |
 | Connection pool | A set of open database connections reused across requests instead of opening one per request. |
 | Connection pooler | A proxy in front of Postgres (PgBouncer) that shares server sessions; breaks session-level advisory locks in transaction mode. |
@@ -72,12 +74,14 @@ Current architecture, after PR S1b-2b-2:
 | Execution state | Where a chat turn is: created, running, finishing, done. |
 | Fail closed | When a check can't decide (error, timeout, malformed output), refuse; never let the data through. |
 | Failure hash | A hash of the prompt versions plus a turn's text; the same failure under the same prompts is recognised and not paid for again. |
+| Fencing | A store refuses a writer whose lock is out of date, for example by comparing a token that each new owner changes. |
 | Fencing token | An increasing number stored with every write; the store rejects writes with an older number. Strong stale-writer protection. Not used here. |
 | Graceful shutdown | Stop accepting work, finish or stop running work within a time bound, then close resources in order. |
 | Guardrail | A check around the model: input filtering, output filtering, limits. |
 | Heartbeat | A periodic "am I still OK?" check; missing beats mean something is wrong. |
 | Hermetic test | A test that touches no real network, database or keys; same result on every machine. |
 | Holdback | Text a stream filter keeps back because it may still become a secret. |
+| Idempotent load | Loading the same document again has the same result as loading it once. |
 | Idempotent | Running it twice has the same effect as once (safe to retry). |
 | Idle timeout | A limit on silence. Every byte starts it again, so it does not limit the whole. |
 | Inode | The file itself, behind its name. Renaming a new file over an old one keeps the name but changes the inode, and locks belong to the inode. |
@@ -92,6 +96,7 @@ Current architecture, after PR S1b-2b-2:
 | Mutation testing | Deliberately break the code (a "mutant") and check that some test fails ("kills" it). |
 | NFKC / NFKD | Unicode normalisation forms that fold look-alike characters (fullwidth letters, ligatures); used for matching only. |
 | Operation registry | The list of everything a process is still working on; joining it and checking for a shutdown is one step. |
+| Orphan (vector) | A stored vector that no document record points to. |
 | Partial failure | Some parts of a multi-step operation succeeded and some failed; here the record stays marked so a retry can finish it. |
 | Poison batch | A batch that fails because of one bad item; split it so the good items still go through. |
 | Polarity | Whether an assertion is positive ("uses X") or negative ("no longer uses X"); a negative is a valid fact. |
@@ -126,6 +131,7 @@ Current architecture, after PR S1b-2b-2:
 | TCP keepalive | Small probes on an idle connection so a dead peer is noticed. |
 | Terminal event | The one event that says how a stream ended (`done` or `error`). |
 | TOC block | Three or more consecutive table-of-contents lines (title, dot leaders or wide gap, page number); removed at ingest. |
+| Tombstone | An entry kept for a while after its data was given up, so that everyone sees that it is dead. |
 | Trusted proxy | The reverse proxy whose client-address header the app believes, recognised by the address it connects from. |
 | TTL | Time to live: how long something counts as valid without renewal. |
 | Unconfirmed write | The new file is in place, but the disk did not confirm the rename; reported as "may have been saved", never as "nothing changed". |
@@ -139,6 +145,7 @@ Current architecture, after PR S1b-2b-2:
 
 | PR | Date | Title |
 |---|---|---|
+| S1b-2b-3a (branch) | 2026-12-25 | [S1b-2b-3a: all-or-nothing document loads](#pr-s1b-2b-3a-all-or-nothing-document-loads) |
 | S1b-2b-2 (branch) | 2026-12-25 | [S1b-2b-2: resource lifecycle and shutdown](#pr-s1b-2b-2-resource-lifecycle-and-shutdown) |
 | S1b-2b-1 (branch) | 2026-12-25 | [S1b-2b-1: provider deadlines](#pr-s1b-2b-1-provider-deadlines) |
 | S1c (branch) | 2026-12-25 | [S1c: request admission and body-size limits](#pr-s1c-request-admission-and-body-size-limits) |
@@ -157,6 +164,180 @@ Current architecture, after PR S1b-2b-2:
 | #3 | 2026-12-11 | [Guardrails and answer format](#pr-3-guardrails-and-answer-format) |
 | #2 | 2026-12-11 | [Memory follow-ups](#pr-2-memory-follow-ups) |
 | #1 | 2026-12-11 | [Long-term memory (semantic, episodic, procedural)](#pr-1-long-term-memory-semantic-episodic-procedural) |
+
+---
+
+## PR S1b-2b-3a: all-or-nothing document loads
+
+### 1. PR name, date, branch, commit
+- S1b-2b, part 3a: a paper is visible in its chat completely or not at all, whatever fails, arrives late or runs twice. 2026-12-25, not merged yet.
+- Branch `feature/s1b2-indexing-visibility`, from main `e4d1206` (contains everything up to S1b-2b-2). Commit `a56cb64` (code and tests); the docs commit adds this entry and the README part.
+
+### 2. The problem it solves
+Each was reproduced on the old code first:
+1. A load that failed after its first batch said "error", but 64 of 200 chunks were listed and used in answers.
+2. A write that timed out in the app but was carried out by Qdrant was visible.
+3. Loading again after a failure, or loading the same file twice, stored it twice (200 chunks became 264, then 464).
+4. A paper was listed while it was still loading.
+5. A load that was cancelled after its first batch wrote all the others and said "ok".
+6. Two different files with one name were mixed under one title.
+7. If creating Qdrant's index failed once, the app believed it existed.
+8. A document without text was reported as loaded.
+
+### 3. How it works
+- **Qdrant stores, `sessions.json` decides.** Each chat's record has a registry: load id → state. Every vector carries the id of the load that wrote it.
+- **States:** `indexing` → `ready`, `indexing` → `discarded`, `ready` → `discarded` (only an incomplete copy, when a complete one replaces it). Nothing leaves `discarded`, and an id is never used twice.
+- **Order of a load:** clear old remains, compare with what is there, check the limits, save `indexing`, then per batch: embed, count, write, demand `completed`. Last, one atomic save makes it `ready`.
+- **Reading:** the filter "written by a ready load, or from before ids existed" is part of the Qdrant search. No record of this user's chat: nothing. Damaged file: an error, not an empty list.
+- **Rollback:** first save `discarded`, then delete the vectors. After a final save that failed, the file is read again: if it says `ready`, the vectors stay.
+- **`loader`:** the record names the lock token of whoever loads. A new owner of the chat's lock puts itself there with its first save and discards what is unfinished; from then on the old one can change nothing.
+- **Sweep:** at most 20 dead loads per chat, under the chat's lock, before each load or with `maintenance --clean-documents` (a dry run unless `--apply`). It asks Qdrant for ids that are not ready, so it also finds ids that no entry knows any more.
+- **Identity:** a file's name, an address without its fragment, an arXiv id without its version; stored as hashes.
+
+### 4. Key concepts
+Commit point, allow-list filter, tombstone, idempotent load, orphan, garbage collection, fencing.
+
+### 5. Files changed
+| File | Change |
+|---|---|
+| `backend/documents.py` | New: identity, states, the commit, who may read what |
+| `backend/indexing.py` | New: a load in batches, rollback, sweep |
+| `backend/sessions_store.py` | Checks the registry like every record; ends old loads for a new lock owner; `public()` for the API |
+| `backend/vector_store.py` | The filter in search, list and counts; writes and deletes that must be `completed`; index creation is retried. `add_paper` is gone |
+| `backend/api.py`, `backend/paper_loader.py`, `backend/rag_graph.py` | Loads go through the registry; the user's id reaches every search; an unreadable registry ends the turn |
+| `backend/maintenance.py`, `backend/guardrails/uploads.py` | `--clean-documents`; the limit on what is stored |
+| `evaluate.py`, `tests/live/conversation_runner.py` | Load by the same rules into records of their own |
+| `tests/` | 4 new test files and a helper process; 37 old files follow the changes (19 of them in one line: where the path of `sessions.json` is set) |
+
+### 6. Design decisions
+- **Deleting is never what makes it correct.** A delete can fail and a write can come after it. The allow-list holds in both cases, so deleting is only housekeeping and the 10 minutes an entry is kept are only tidiness.
+- **The id is next to the metadata, not in it.** A file's own metadata can then never set it, and the model never sees it.
+- **409 instead of replacing.** A changed file under the same name could be a mistake. Replacing needs a decision by the user, and an endpoint of its own later.
+- **One title, one source.** Search filters by title, so a second source with the same title would be mixed in.
+- **`sessions.json`, not a new database.** It already has the lock, the checks and the atomic save, and a chat and its papers are changed in one step.
+- **The path of `sessions.json` moved to `sessions_store.FILE`,** because search needs it too and must not import the API.
+
+### 7. Failure modes and honest limits
+- **No fencing between Postgres and the file.** A process that lost its lock without noticing can commit until the new owner's first save. The result is a complete paper, never a part. If the old process has not saved anything yet, its first save can end the new owner's load, which then fails and is safe to repeat.
+- **Going back to an older version is unsafe:** it would show every hidden remain. Sweeping first is not a guarantee.
+- **Papers from before** cannot be checked: a partly loaded one stays as it is.
+- **Late writes** can exceed the storage limit for a while, and stay until the next load into that chat or the next maintenance run.
+- **A chat deleted during a late write** can leave a collection behind that no record knows. It is invisible, and nothing removes it yet.
+- **An older backup of `sessions.json`** makes papers loaded since invisible, and they are then swept.
+- **The same paper from two sources** (file and link) counts twice, unless the titles are equal, which is a 409.
+- **Not verified:** a real Qdrant (README has the procedure), a real Postgres, Docker, Railway, and the evaluation itself, which was not run.
+
+### 8. Tests and mutation checks
+- **Default suite: 2624 passed**, 54 deselected (S1b-2b-2: 2520), on the current versions and again on FastAPI 0.128.0 with Starlette 0.50.0.
+- **Browser: 132 tests, 127 passed, 5 failed**, the same 5 in `delete-thread` that need Qdrant. With its in-memory mode all 11 tests of that file pass.
+- **The 61 mutations of S1b-2b-2** are all killed on this code too.
+- **Mutations: 71 of 71 killed** in throwaway copies. In the first round three survived, all through weak tests, not missing protection: the lock check at the commit (the test used a second object, which another check refused first), recreating a deleted chat (tried only on an object that had already saved once), and the room for the whole document (with two batches "the next one" and "the rest" were the same number). Three more were killed by an unclear error and got a clear one.
+- **Found while re-reading the code:** a load that had lost its lock could sweep away a newer load that was still running. Nothing wrong became visible, but the newer load failed. Three of five cases failed before the `loader` field was added.
+- **A test that broke another one:** `test_nothing_expensive_starts_once_the_shutdown_has_begun` (from S1b-2b-2) ran a real shutdown without the stand-in for the stores, so it closed the suite's own checkpoint store. A delete test then failed with 502 instead of 503, but only when it ran later in the same process; suites split into several processes did not show it. The app was right. The test now uses the `stores` fixture, and `test_lifecycle.py` followed by `test_storage_failures.py` in one process passes.
+
+| Mutation | Result |
+|---|---|
+| a batch starts after a cancel | killed: `test_no_batch_starts_after_a_cancel` |
+| partial vectors are searchable | killed: `test_a_document_appears_only_when_all_of_it_is_stored` |
+| a failed load is marked ready | killed: `test_a_load_that_fails_after_a_good_batch_leaves_nothing_visible` (2 cases) |
+| user not checked when reading | killed: `test_documents_are_found_only_by_their_user_in_their_chat` |
+| search without the readiness filter | killed: `test_a_failed_rollback_and_late_writes_stay_invisible_until_swept` (2 cases) |
+| listing without the readiness filter | killed: `test_an_unknown_id_is_never_taken_for_an_old_document` (2 cases) |
+| rollback deletes every document | killed: `test_a_load_that_fails_after_a_good_batch_leaves_nothing_visible` (2 cases) |
+| unknown ids count as old documents | killed: `test_an_unknown_id_is_never_taken_for_an_old_document` (2 cases) |
+| loading again stores it twice | killed: `test_loading_a_document_again_changes_nothing` |
+| a failed replacement destroys what was there | killed: `test_a_failed_replacement_keeps_what_was_there` |
+| leftovers are never cleared | killed: `test_a_failed_rollback_and_late_writes_stay_invisible_until_swept` |
+| a discarded attempt commits | killed: `test_only_an_unfinished_attempt_commits` |
+| vectors deleted before the discard | killed: `test_vectors_are_deleted_only_after_the_discard_is_on_disk` (2 cases) |
+| old documents hidden | killed: `test_a_document_from_before_ids_is_kept_and_not_overwritten` (2 cases) |
+| an old document is overwritten | killed: `test_a_document_from_before_ids_is_kept_and_not_overwritten` |
+| the lock is not looked at when saving | killed: `test_the_lock_is_looked_at_again_at_the_commit` |
+| cancel ignored at the commit | killed: `test_a_cancel_after_the_last_write_still_prevents_the_commit` |
+| a stale owner still changes the registry | killed: `test_a_load_that_lost_its_lock_cannot_disturb_a_newer_one` (4 cases) |
+| a stale owner takes the chat back | killed: `test_a_load_that_lost_its_lock_cannot_disturb_a_newer_one` (5 cases) |
+| a new owner leaves old attempts alive | killed: `test_a_chat_turn_and_a_new_load_end_an_interrupted_one` |
+| a chat turn does not end a load | killed: `test_a_chat_turn_and_a_new_load_end_an_interrupted_one` |
+| a new load ends old ones only after parsing | killed: `test_a_chat_turn_and_a_new_load_end_an_interrupted_one` |
+| a deleted chat is recreated | killed: `test_a_chat_that_is_gone_is_not_recreated_by_a_commit` |
+| a chat being deleted accepts and shows | killed: `test_a_chat_that_is_gone_is_not_recreated_by_a_commit` (2 cases) |
+| a commit lands on a newer document | killed: `test_a_load_does_not_commit_over_a_document_that_came_meanwhile` |
+| a failed commit is taken for no commit | killed: `test_a_commit_that_failed_after_the_file_changed_deletes_nothing` (2 cases) |
+| vectors deleted though the registry is unreadable | killed: `test_nothing_is_deleted_while_the_registry_cannot_be_read` (2 cases) |
+| an unsure commit is reported as done | killed: `test_a_commit_that_failed_after_the_file_changed_deletes_nothing` |
+| any answer counts as completed | killed: `test_only_a_completed_write_counts` (4 cases) |
+| a time-out counts as completed | killed: `test_only_a_completed_write_counts` (2 cases) |
+| missing embeddings are dropped | killed: `test_fewer_embeddings_than_chunks_is_a_failed_load` |
+| changed content replaces the document | killed: `test_a_document_is_never_overwritten_or_confused_with_another` (2 cases) |
+| one title for two sources | killed: `test_a_document_is_never_overwritten_or_confused_with_another` |
+| an incomplete document counts as loaded | killed: `test_an_incomplete_document_is_replaced_by_a_whole_one` |
+| the incomplete copy stays visible | killed: `test_an_incomplete_document_is_replaced_by_a_whole_one` |
+| the fragment is part of the identity | killed: `test_the_identity_of_a_link` |
+| the query is not part of the identity | killed: `test_the_identity_of_a_link` |
+| the address is stored as text | killed: `test_the_registry_holds_no_name_title_or_address` |
+| arXiv versions are different papers | killed: `test_every_version_of_an_arxiv_paper_is_one_document` |
+| old documents shown without a record | killed: `test_without_a_record_nothing_is_found_not_even_old_documents` |
+| a damaged file shows old documents | killed: `test_a_damaged_file_raises_instead_of_showing_anything` (3 cases) |
+| a damaged file means nothing found | killed: `test_a_damaged_file_raises_instead_of_showing_anything` (3 cases) |
+| filtering after the search | killed: `test_hidden_chunks_take_no_place_among_the_results` |
+| entries are not checked | killed: `test_a_malformed_entry_makes_the_file_refused` (12 cases) |
+| the registry is sent to the client | killed: `test_the_registry_is_not_sent_to_the_client` |
+| the id sits in the metadata | killed: `test_a_files_own_metadata_cannot_set_the_id` |
+| an explicit null is an old document | killed: `test_an_unknown_id_is_never_taken_for_an_old_document` (2 cases) |
+| only known ids are swept | killed: `test_a_write_later_than_its_forgotten_entry_is_invisible_and_found` |
+| the sweep has no bound | killed: `test_a_sweep_is_bounded_and_touches_only_garbage` |
+| the sweep takes ready documents | killed: `test_a_sweep_is_bounded_and_touches_only_garbage` |
+| a dry run deletes | killed: `test_a_dry_run_reports_and_changes_nothing` |
+| cleaning without the chat's lock | killed: `test_a_chat_in_use_is_skipped` |
+| cleaning goes on after the lock is lost | killed: `test_a_lock_lost_midway_stops_that_chats_cleaning` |
+| a failed sweep stops the load | killed: `test_a_failed_sweep_does_not_stop_the_load` |
+| discarded entries are never forgotten | killed: `test_a_write_later_than_its_forgotten_entry_is_invisible_and_found` |
+| discarded entries are forgotten at once | killed: `test_a_write_later_than_its_forgotten_entry_is_invisible_and_found` |
+| hidden chunks use up the budget | killed: `test_hidden_chunks_do_not_use_up_the_chats_budget_but_have_a_limit` |
+| no limit on what is stored | killed: `test_hidden_chunks_do_not_use_up_the_chats_budget_but_have_a_limit` |
+| room checked for one batch only | killed: `test_the_room_for_the_whole_document_is_checked_before_every_batch` |
+| room checked only before the first batch | killed: `test_the_room_for_the_whole_document_is_checked_before_every_batch` |
+| an unknown size is taken for zero | killed: `test_a_chat_whose_size_is_unknown_accepts_nothing` |
+| a failed index creation is remembered | killed: `test_an_index_that_could_not_be_made_is_tried_again` |
+| the id field has no index | killed: `test_an_index_that_could_not_be_made_is_tried_again` |
+| an empty document is ready | killed: `test_a_document_without_text_is_refused` |
+| vectors written before the entry | killed: `test_a_document_appears_only_when_all_of_it_is_stored` |
+| the evaluation uses the app's records | killed: `test_the_evaluation_finds_its_report_and_touches_nothing_else` |
+| the evaluation loads without a record | killed: `test_the_evaluation_finds_its_report_and_touches_nothing_else` |
+| the evaluation asks as nobody | killed: `test_the_evaluation_finds_its_report_and_touches_nothing_else` |
+| the evaluation leaves its collections | killed: `test_the_evaluation_finds_its_report_and_touches_nothing_else` |
+| the evaluation answers with memory | killed: `test_the_evaluation_finds_its_report_and_touches_nothing_else` |
+| one failed clean-up stops the rest | killed: `test_the_evaluation_finds_its_report_and_touches_nothing_else` |
+
+### 9. How to verify by hand
+In-memory Qdrant, fake embeddings and temporary files only; none of this reads `.env`, a real data file or a live service.
+```bash
+cd ResearchGPT
+export PYTHON_DOTENV_DISABLED=1 DEEPEVAL_TELEMETRY_OPT_OUT=YES
+# Visibility, commits, late writes, identity, limits (about 5 s):
+uv run --offline python -m pytest -q tests/unit/test_documents.py tests/integration/test_document_loads.py
+# Maintenance, and evaluate.py's loading steps without an evaluation:
+uv run --offline python -m pytest -q tests/integration/test_clean_documents.py tests/integration/test_evaluation_compatibility.py
+# Everything (the postgres and live tests stay off):
+uv run --offline python -m pytest -q
+```
+
+### 10. Interview talking points
+- Two stores without a common transaction: write the data first, invisible, then flip one switch in the store that decides.
+- "Delete it if it fails" is not a rollback when a write can arrive after the delete.
+- Filter inside the search, not after it: otherwise hidden rows use up the top k.
+- An exception from a save does not mean that nothing was saved. Look before you undo.
+- An unknown id must mean "invisible". An allow-list fails closed, a list of bad ids fails open.
+- Three mutations survived because another safeguard caught them first. That says the test was not aimed well, not that the code was safe.
+
+### 11. New glossary terms
+Allow-list filter, commit point, fencing, idempotent load, orphan (vector), tombstone.
+
+### Roadmap (nothing below is started)
+- **S1b-2b, part 3b:** PDF reading and splitting in a child process with limits, one end time for a whole load, the slow heading pattern in `chunking.py`, the size of downloads.
+- **Before production:** the check on a real Qdrant; fencing between the Postgres lock and `sessions.json` (or both in one store); a tested way back to an older version; removing collections that no chat knows.
+- **S2**: SSRF protection. **OBS-1**: watching for locks that cannot be released. **OPS-1**: exact Docker versions, real shutdown behaviour in the container and on Railway.
+- **Not ready for public traffic** until these are closed.
 
 ---
 

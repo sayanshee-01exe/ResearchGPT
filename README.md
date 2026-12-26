@@ -48,7 +48,10 @@ In the sidebar, choose one of three loading methods:
 - **Web URL** — paste one or more URLs (one per line)
 - **ArXiv** — enter a paper title or ArXiv ID (e.g. `2303.08774`)
 
-Loaded papers are listed under "Loaded Papers" in the sidebar.
+Loaded papers are listed under "Loaded Papers" in the sidebar. A paper appears there, and in
+answers, only once all of it is stored. Loading the same file again changes nothing; a changed file
+under the same name is refused, so rename it or start a new chat
+(see [Loading documents](#loading-documents-all-or-nothing)).
 
 ### 3. Ask questions
 Type in the chat input. Example queries:
@@ -349,7 +352,7 @@ QDRANT_API_KEY=your-qdrant-api-key
 | `GUARD_LLM_TIMEOUT_S` | `3` | Classifier timeout (no retries) |
 | `UPLOAD_MAX_MB` | `25` | Largest accepted file, per file (413 otherwise) |
 | `UPLOAD_MAX_FILES` | `5` | Files per upload request; extra files get a per-file 422 |
-| `UPLOAD_MAX_CHUNKS_PER_SESSION` | `5000` | Indexed chunks per thread, across files, URLs and arXiv papers (413 once exceeded) |
+| `UPLOAD_MAX_CHUNKS_PER_SESSION` | `5000` | Indexed chunks per thread, across files, URLs and arXiv papers (413 once exceeded). Twice as many may be stored, counting the hidden remains of failed loads |
 | `RATE_CHAT_PER_MIN` | `20` | Chat and `/btw` messages per user per minute (sliding window, 429 after) |
 | `RATE_CHAT_CONCURRENT` | `2` | Answers one user can stream at once (429 after) |
 | `RATE_INGEST_PER_HOUR` | `10` | File uploads, URL loads and arXiv loads per user per hour, combined (429 after) |
@@ -957,12 +960,14 @@ save. Until then:
 - the web app keeps the user's login token, signs nobody in, and shows "ResearchGPT is unavailable
   right now" with **Try again** and **Log out** (at the sign-in check and the first load of the chat
   list; a 401 still signs the user out);
-- maintenance with `--expire-chats` refuses to run, dry runs included.
+- maintenance with `--expire-chats` or `--clean-documents` refuses to run, dry runs included.
 
 Nothing is repaired, deleted or restored from a backup automatically. To recover, stop the app, keep
 a copy of the damaged file, then fix it or put back your own backup. A file that does **not** exist is
 a first start, so an accidentally deleted one looks like an empty app: restore it before anyone signs
 up. A missing *folder* is an error, so an unmounted volume is not mistaken for a first start.
+`sessions.json` also says which papers a chat has. With an older backup, a paper loaded since is
+invisible, and the next load into that chat deletes its vectors: load it again.
 
 **Optional check before deploying.** This version checks records that older versions never did. To see
 whether your files pass, run this from the repo root with `DATA_DIR` set to the folder that holds them.
@@ -1035,6 +1040,11 @@ uv run python -m backend.maintenance --prune-checkpoints --expire-chats --apply
   budget: it clears `abandoned_at`, `attempts`, `next_attempt_at` and `failure_hash`. A dry run
   opens the memory database read-only and only counts them; `--apply` resets them. It does not
   need the API stopped.
+- **`--clean-documents`** (on its own) deletes the hidden vectors that failed or interrupted paper
+  loads left in Qdrant, at most 20 loads per chat and run, and ends loads whose process died. Papers
+  that are loaded, papers from before this mechanism, and other chats are never touched. Each chat is
+  cleaned under its lock; one that is in use is skipped. It is housekeeping only: hidden vectors
+  never reach an answer, and the next load into a chat clears them too. Nothing runs it at startup.
 - Output: a line per chat, then `pruned N threads (R rows, B bytes) · expired M · finished
   interrupted I · skipped busy K · skipped changed C · failed F` and the file size before and
   after. Exit code 1 if anything failed (one chat's failure does not stop the others), if
@@ -1102,6 +1112,8 @@ frontend/ (React + Vite + TypeScript UI)
                   ├── backend/context.py       — Conversation history: pruning, token budget, rolling summary
                   ├── backend/btw_handler.py   — Off-topic /btw handler (streaming, not stored in history)
                   ├── backend/vector_store.py  — Qdrant Cloud vector store with cached embeddings
+                  ├── backend/documents.py     — Which papers a chat can use: states, commit, identity
+                  ├── backend/indexing.py      — Loading a paper in batches, rollback, clearing up
                   ├── backend/json_store.py    — users.json and sessions.json: validation, locking, atomic saves
                   ├── backend/memory/          — Long-term memory: store, vectors, policy, skills, consolidate, retrieve
                   ├── backend/paper_loader.py  — Multi-source paper loader (PDF, TXT, MD, URL, ArXiv)
@@ -1126,6 +1138,80 @@ New PDF uploads and arXiv papers are cleaned and split per section before embedd
 - Every search stamps `retrieval_score` (Qdrant cosine similarity), used by the filtering below.
 - One INFO log line per ingest, with counts only.
 - Papers indexed earlier keep their old chunks; nothing is re-indexed.
+
+### Loading Documents: All or Nothing
+
+A paper is loaded in batches of 64 chunks, and a batch can fail, time out, or arrive in Qdrant after
+the app gave up on it. So what Qdrant holds never decides what a chat can see: the chat's record in
+`sessions.json` does ([backend/documents.py](backend/documents.py)).
+
+1. The load gets a new id, saved as `indexing` before the first vector is written.
+2. Every vector carries that id. Each batch must be answered with `completed`; "acknowledged", a
+   time-out or anything else fails the load.
+3. One atomic save turns `indexing` into `ready`. It looks once more at the chat, its user, the lock,
+   a cancel and the entry's state. Only then does the API say "ok".
+
+Search, the paper list and the chunk count ask Qdrant only for ids that are `ready`, inside the
+search itself, so hidden chunks never take a place among the results. Without a record of this user's
+chat nothing is found at all; a damaged file is a 503 or ends the turn, never "nothing found".
+
+| What happens | What the chat sees |
+|---|---|
+| A batch fails, is unconfirmed, or the load is cancelled | Nothing of it. The entry becomes `discarded`, for good, and its vectors are deleted |
+| Deleting them fails, or a write arrives later | Still nothing. The next load into the chat or `--clean-documents` finds them, also when nothing knows their id any more |
+| The process dies during a load | Nothing. The next turn or load in the chat discards the attempt |
+| One of several files fails | The others stay loaded |
+| The final save fails | The file is read again before anything is deleted: a paper that is `ready` is kept |
+| It is unclear whether that save will last | 503 "Your change may have been saved …". Loading it again is safe |
+| The chat's lock was lost to someone else | The old load can change nothing once the new owner has made its first save |
+
+**The same document.** A file is known by its name, a page by its address without the `#fragment`, an
+arXiv paper by its id without the version (arXiv always serves the latest one, also when an older
+version was asked for).
+- The same content again: "ok", nothing is written, provided every chunk is still there. If some are
+  missing it is loaded anew, and the incomplete copy goes only when the new one is complete.
+- Other content under the same name or address: 409, and the loaded paper stays. There is no "replace".
+- The same content under another name is another paper.
+- The same **title** from another source is a 409 as well: papers are chosen and filtered by title, so
+  two with one title could not be told apart.
+- A document without any text is refused (422) instead of being reported as loaded.
+
+The record keeps hashes of names, titles and addresses, never the text: a link can hold a secret.
+None of it is sent to the browser.
+
+**Papers loaded before this version** have no id. They stay visible in every chat that has a record,
+and are never overwritten (409). One that was only partly loaded back then cannot be recognised or
+repaired; start a new chat to load it again.
+
+**Limits.** `UPLOAD_MAX_CHUNKS_PER_SESSION` counts loaded papers. Everything stored for a chat, hidden
+remains included, may reach twice that; this is checked with the whole rest of the paper before every
+batch, and a chat whose size cannot be read accepts nothing. A write already on its way can still go
+over it for a while.
+
+**Going back to an older version is not safe.** It does not filter: every failed or hidden remain in
+Qdrant would appear in answers as part of a paper, and the chat list would show the internal records.
+Running `--clean-documents` first is not a guarantee, since a late write can follow it. No tested way
+back exists; it needs a migration of its own.
+
+**What is not guaranteed.** With `DATABASE_URL` the chat lock lives in Postgres and the record in a
+file. There is no fencing across the two: a process that lost the lock without noticing can still
+commit until the new owner's first save, which every load and every turn makes right after getting the
+lock. What it commits is a complete paper its user asked for, never a part of one. If it has not made
+its own first save yet, that save can end the new owner's load, which then fails and can be repeated.
+
+**Before the first deployment: check it on a real Qdrant.** The tests use Qdrant's in-memory mode,
+which ignores payload indexes and strict mode. This needs a throwaway collection with made-up text on
+a server of the version used in production, never the real collections:
+1. Write down the server's version (`GET /`) and the client's (`uv pip show qdrant-client`). Set
+   `strict_mode_config` with `unindexed_filtering_retrieve: false`, as on Qdrant Cloud.
+2. Without payload indexes, run a filtered search: it must be refused with a 400, not answered
+   unfiltered. Then let the app create both (`metadata.title` and `ingestion`, type keyword) and repeat.
+3. Store points without `ingestion`, with a ready id, with an unknown id and with `ingestion: null`.
+   Search, list and count with no ready id and with one: only the untagged and the ready ones may
+   appear, at small and large `k`, with and without a title filter, and with 1,000 closer hidden points.
+4. Check that `upsert` and `delete` with `wait=true` answer `completed`, and what a server time-out looks like.
+5. Discard an id, delete its points, write one more with it: it must stay invisible and be swept.
+6. Give another chat's and another user's id: nothing may be found. Delete the collection.
 
 ### Retrieval: Per-search Filtering
 
@@ -1343,3 +1429,12 @@ uv run python evaluate.py
 - On first run, synthetic golden test cases are generated from `documents/Openclaw_Research_Report.pdf` and cached to `goldens.json`
 - Results are written to `eval_results.json` with per-test metric scores, pass/fail status, and failure reasons
 - Subsequent runs reuse cached goldens unless `goldens.json` is deleted
+- The report is loaded by the app's own rules ([Loading documents](#loading-documents-all-or-nothing)),
+  into chats that exist only for the run: records in a temporary folder, never the app's
+  `sessions.json`; collections named `papeer_evaluation_session_*`, deleted at the end (earlier
+  versions left them behind); a lock inside the process, never the one in `DATABASE_URL`. If a
+  collection cannot be deleted, its name is printed
+- **Comparing with older results:** questions, metrics, judge prompts, scoring and the result format
+  are unchanged. So are the chunks, their embeddings, the search and the absence of long-term memory,
+  which is now switched off explicitly because an evaluation chat has a user. No difference is expected
+  from this change; that has not been measured, since the evaluation was not run with it
