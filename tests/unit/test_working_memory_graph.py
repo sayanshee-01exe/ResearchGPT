@@ -92,7 +92,7 @@ def wm(tmp_path, monkeypatch):
     searches = []  # the query of every paper search, tool or direct
     monkeypatch.setattr(rag_graph, "vs_search", lambda **k: searches.append(k["query"]) or [
         Document(page_content="chunk text", metadata={"title": "Paper A", "retrieval_score": 0.9})])
-    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id: ["Paper A"])
+    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id, user_id: ["Paper A"])
     monkeypatch.setattr(memory, "MEMORY_ENABLED", True)
     monkeypatch.setattr(rag_graph, "recall", lambda *a, **k: (
         f"<user_memory>\n- [field] {MEMORY_MARKER}\n</user_memory>", {}, ""))
@@ -161,7 +161,7 @@ def api_client(tmp_path, monkeypatch, wm):
     from backend import users as users_module
 
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
-    monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
     monkeypatch.setattr(api, "graph", wm.graph)
     client = TestClient(api.app)
     token = client.post("/api/auth/signup", json={

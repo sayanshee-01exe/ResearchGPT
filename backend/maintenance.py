@@ -13,6 +13,9 @@
                        gave up on (PAPEER_MEMORY_DB, every user) pending
                        again with a fresh retry budget. Runs on its own; a
                        dry run only counts them.
+  --clean-documents    delete the hidden vectors that failed or interrupted
+                       document loads left in existing chats, at most 20
+                       loads per chat and run. Runs on its own.
 
 With DATABASE_URL the chat lock is a Postgres advisory lock shared with the
 API, so this command skips any chat the API is answering. Without it (SQLite)
@@ -37,7 +40,8 @@ from pathlib import Path
 
 from backend import sessions_store
 from backend.checkpointer import database_url, describe_target, take_maintenance_lock
-from backend.guardrails.output import describe_error
+from backend.documents import ChatDocuments
+from backend.guardrails.output import describe_error, describe_failure
 from backend.json_store import StoreError
 from backend.thread_lock import ThreadBusy, ThreadLock, holding, thread_locks
 
@@ -371,6 +375,37 @@ def retry_abandoned_memory(*, apply: bool) -> int:
     return 0
 
 
+def clean_documents(sessions_path: Path, *, apply: bool, locks: ThreadLock = thread_locks) -> list[Result]:
+    """What failed or interrupted loads left, chat by chat, each under its
+    lock: a chat that is loading or answering is skipped. Vectors of a ready
+    document, or from before the registry, are never touched. A dry run takes
+    no lock, so it may count a load that is still running."""
+    from backend import indexing  # connects to Qdrant
+
+    results = []
+    for sid, record in sessions_store.load(sessions_path).items():
+        if sessions_store.is_marked(record) or "documents" not in record:
+            continue
+        try:
+            if apply:
+                with holding(locks, sid) as token:
+                    chat = ChatDocuments(sid, record["user_id"], token, path=sessions_path, locks=locks)
+                    count = indexing.sweep(chat, chat.check)
+            else:
+                count = len(set().union(*indexing.leftovers(sid, record["documents"])))
+        except ThreadBusy:
+            results.append(Result("clean", sid, "skipped_busy"))
+        except StoreError:
+            raise
+        except Exception as e:
+            logger.error("clearing up chat %s failed: %s", sid, describe_failure(e))
+            results.append(Result("clean", sid, "failed", detail=describe_failure(e)))
+        else:
+            if count:
+                results.append(Result("clean", sid, "cleaned" if apply else "would_clean", detail=f"{count} load(s)"))
+    return results
+
+
 def _report(results: list[Result]) -> None:
     for r in results:
         print(f"{r.action:<7} {r.status:<21} {r.thread_id}  rows={r.rows} bytes={r.bytes}"
@@ -402,12 +437,17 @@ def _run(argv: list[str] | None, *, now: datetime | None, pg_connect: Callable[.
         "--retry-abandoned-memory", action="store_true",
         help="make memory turns that consolidation gave up on pending again",
     )
+    parser.add_argument(
+        "--clean-documents", action="store_true", help="delete hidden vectors left by failed document loads",
+    )
     args = parser.parse_args(argv)
     if args.retry_abandoned_memory:
-        if args.prune_checkpoints or args.expire_chats or args.vacuum:
+        if args.prune_checkpoints or args.expire_chats or args.vacuum or args.clean_documents:
             parser.error("--retry-abandoned-memory runs on its own")
         return retry_abandoned_memory(apply=args.apply)
-    if not (args.prune_checkpoints or args.expire_chats):
+    if args.clean_documents and (args.prune_checkpoints or args.expire_chats or args.vacuum):
+        parser.error("--clean-documents runs on its own")
+    if not (args.clean_documents or args.prune_checkpoints or args.expire_chats):
         parser.error("choose --prune-checkpoints and/or --expire-chats")
     if args.vacuum and not args.apply:
         parser.error("--vacuum needs --apply")
@@ -415,7 +455,7 @@ def _run(argv: list[str] | None, *, now: datetime | None, pg_connect: Callable[.
     if url and args.vacuum:
         parser.error("--vacuum is for SQLite only; Postgres autovacuum reclaims space")
     sessions_path = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
-    if args.expire_chats:
+    if args.expire_chats or args.clean_documents:
         sessions_store.load(sessions_path)  # refuse now, before pruning or expiring anything
     # The chat lock, chosen now that the environment is loaded: Postgres (shared
     # with the API) with DATABASE_URL. An unusable one stops here; no fallback.
@@ -424,6 +464,9 @@ def _run(argv: list[str] | None, *, now: datetime | None, pg_connect: Callable[.
     checkpoints_path = Path(os.environ.get("PAPEER_CHECKPOINTS_FILE", "checkpoints.db"))
     ttl_days = float(os.environ.get("CHAT_TTL_DAYS", "0"))
     mode = "APPLY" if args.apply else "DRY RUN (nothing is changed; add --apply)"
+    if url and args.clean_documents:
+        print(f"{mode}: documents of {sessions_path}")
+        return _clean(sessions_path, args.apply)
     if url:
         if args.prune_checkpoints:
             logger.error("refusing to run: %s", PG_PRUNE_REFUSED)
@@ -454,10 +497,21 @@ def _run(argv: list[str] | None, *, now: datetime | None, pg_connect: Callable[.
             print(message)
             return 1
     try:
+        if args.clean_documents:
+            return _clean(sessions_path, args.apply)
         return _run_sqlite(args, checkpoints_path, sessions_path, ttl_days, now)
     finally:
         if maintenance_fd is not None:
             os.close(maintenance_fd)
+
+
+def _clean(sessions_path: Path, apply: bool) -> int:
+    results = clean_documents(sessions_path, apply=apply)
+    _report(results)
+    failed = sum(r.status == "failed" for r in results)
+    print(f"documents: {sum(r.status in ('cleaned', 'would_clean') for r in results)} chat(s) with leftovers, "
+          f"{sum(r.status == 'skipped_busy' for r in results)} skipped busy, {failed} failed")
+    return 1 if failed else 0
 
 
 def _run_sqlite(args: argparse.Namespace, checkpoints_path: Path, sessions_path: Path,

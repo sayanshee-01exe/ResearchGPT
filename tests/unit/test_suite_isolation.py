@@ -8,10 +8,10 @@ import tempfile
 
 
 def test_the_apps_data_files_are_in_the_suites_temp_dir():
-    from backend import api
+    from backend import api, sessions_store
 
     temp = os.path.realpath(tempfile.gettempdir())
-    for path in (api.checkpoints.target, str(api.SESSIONS_FILE)):
+    for path in (api.checkpoints.target, str(sessions_store.FILE)):
         real = os.path.realpath(path)
         assert real.startswith(temp + os.sep), path
         assert os.path.basename(os.path.dirname(real)).startswith("papeer-test-data-"), path

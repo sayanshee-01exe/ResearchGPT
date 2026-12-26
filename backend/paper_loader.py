@@ -136,9 +136,14 @@ def _load_arxiv_by_id(arxiv_id: str) -> list[Document]:
             Path(tmp_path).unlink(missing_ok=True)
 
 
+def find_arxiv_id(query: str) -> str:
+    """The paper's id without its version: arXiv then serves the latest one,
+    also to a query that names an older version."""
+    return _extract_arxiv_id(query) or _arxiv_search(query)
+
+
 def load_arxiv(query: str) -> list[Document]:
-    arxiv_id = _extract_arxiv_id(query) or _arxiv_search(query)
-    return _load_arxiv_by_id(arxiv_id)
+    return _load_arxiv_by_id(find_arxiv_id(query))
 
 
 def load_document(source: str) -> list[Document]:

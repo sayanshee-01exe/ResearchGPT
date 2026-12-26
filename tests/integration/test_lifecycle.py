@@ -442,8 +442,7 @@ def test_a_lock_that_cannot_be_released_keeps_its_chat_busy_but_not_the_slot(env
 def test_a_delete_or_load_stays_registered_until_its_lock_is_released(env, monkeypatch, stubborn, kind):
     monkeypatch.setattr(api, "_delete_session", lambda *a: {})
     monkeypatch.setattr(api, "load_webpage", lambda url: [])
-    monkeypatch.setattr(api, "add_paper", lambda *a: None)
-    monkeypatch.setattr(api, "count_chunks", lambda sid: 0)
+    monkeypatch.setattr(api, "index_document", lambda *a: None)
     path, body = ("", {}) if kind == "delete" else ("/documents/urls", {"json": {"urls": ["https://a.example"]}})
     response = env.client.request("DELETE" if kind == "delete" else "POST", f"/api/sessions/{env.sid}{path}",
                                   headers=env.headers, **body)
@@ -487,8 +486,8 @@ def test_a_shutdown_while_the_chat_waits_for_its_lock_is_a_503(env, monkeypatch)
 
 # ── Shutdown ─────────────────────────────────────────────────────────────────
 
-def test_nothing_expensive_starts_once_the_shutdown_has_begun(env, monkeypatch):
-    for name in ("check_input", "handle_btw", "load_webpage", "load_arxiv", "load_document", "add_paper",
+def test_nothing_expensive_starts_once_the_shutdown_has_begun(env, monkeypatch, stores):
+    for name in ("check_input", "handle_btw", "load_webpage", "load_arxiv", "load_document", "index_document",
                  "delete_session_vectors"):
         monkeypatch.setattr(api, name, lambda *a, name=name, **k: pytest.fail(name))
     monkeypatch.setattr(consolidate, "_run_if_due", lambda user_id: pytest.fail("a memory job"))
@@ -619,13 +618,12 @@ def test_a_store_is_closed_as_soon_as_its_last_user_stops(env, monkeypatch, stor
 def test_a_load_stops_between_two_documents_and_says_which_it_loaded(env, monkeypatch, how):
     added, opened, busy = [], [], []
 
-    def add(docs, sid):
+    def add(docs, chat, source, guard):
         lifecycle.running.cancel_all()  # in the middle of the first one's write
-        added.append(sid)
+        added.append(source)
         busy.append(held(env))
 
-    monkeypatch.setattr(api, "add_paper", add)
-    monkeypatch.setattr(api, "count_chunks", lambda sid: 0)
+    monkeypatch.setattr(api, "index_document", add)
     for name in ("load_document", "load_webpage"):
         monkeypatch.setattr(api, name, lambda source: opened.append(source) or [])
     path = f"/api/sessions/{env.sid}/documents/{how}"
@@ -641,7 +639,8 @@ def test_a_load_stops_between_two_documents_and_says_which_it_loaded(env, monkey
 
 def test_a_paper_downloaded_during_the_shutdown_is_not_indexed(env, monkeypatch):
     monkeypatch.setattr(api, "load_arxiv", lambda query: lifecycle.running.cancel_all() or [])
-    monkeypatch.setattr(api, "add_paper", lambda *a: pytest.fail("it was indexed"))
+    monkeypatch.setattr(api, "find_arxiv_id", lambda query: query)
+    monkeypatch.setattr(api, "index_document", lambda *a: pytest.fail("it was indexed"))
     response = env.client.post(f"/api/sessions/{env.sid}/documents/arxiv", headers=env.headers, json={"query": "x"})
     assert (response.status_code, response.json()) == (503, api.DRAINING_BODY)
 

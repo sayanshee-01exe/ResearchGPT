@@ -80,7 +80,7 @@ def env(tmp_path, monkeypatch):
         real_touch(session_id)
 
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
-    monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
     monkeypatch.setattr(api, "graph", graph)
     monkeypatch.setattr(api, "recover_thread", lambda graph, config: False)
     monkeypatch.setattr(api, "generate_session_name", name)

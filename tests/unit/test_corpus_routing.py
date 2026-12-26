@@ -103,30 +103,30 @@ def test_ordinary_paper_questions_are_not_hijacked_by_the_listing_route(monkeypa
 # ── Listing tool ────────────────────────────────────────────────────────────
 
 def test_list_tool_reports_every_paper_in_the_thread(monkeypatch):
-    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id: ["Paper A", "Paper B"])
-    output = rag_graph._available_papers("s1", [])
+    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id, user_id: ["Paper A", "Paper B"])
+    output = rag_graph._available_papers("s1", "u1", [])
     assert "Paper A" in output and "Paper B" in output
 
 
 def test_list_tool_reports_only_the_selected_papers(monkeypatch):
-    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id: ["Paper A", "Paper B"])
-    output = rag_graph._available_papers("s1", ["Paper B"])
+    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id, user_id: ["Paper A", "Paper B"])
+    output = rag_graph._available_papers("s1", "u1", ["Paper B"])
     assert "Paper B" in output
     assert "Paper A" not in output
 
 
 def test_list_tool_explains_an_empty_thread(monkeypatch):
-    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id: [])
-    assert "no papers" in rag_graph._available_papers("s1", []).lower()
+    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id, user_id: [])
+    assert "no papers" in rag_graph._available_papers("s1", "u1", []).lower()
 
 
 def test_list_papers_node_sets_the_answer(monkeypatch):
-    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id: ["Paper A", "Paper B"])
+    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id, user_id: ["Paper A", "Paper B"])
     result = rag_graph.list_papers_node(state(corpus=[]))
     assert "Paper A" in result["answer"] and "Paper B" in result["answer"]
 
 
 def test_list_papers_node_respects_the_selection(monkeypatch):
-    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id: ["Paper A", "Paper B"])
+    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id, user_id: ["Paper A", "Paper B"])
     result = rag_graph.list_papers_node(state(corpus=["Paper A"]))
     assert "Paper A" in result["answer"] and "Paper B" not in result["answer"]

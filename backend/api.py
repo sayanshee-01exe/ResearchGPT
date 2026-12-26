@@ -41,17 +41,18 @@ from backend.checkpointer import (
     make_checkpointer,
 )
 from backend.deadlines import Stopped, Work, active, limit, openai_options
+from backend.documents import ChatDocuments, identity
 from backend.guardrails.input_guard import Decision, blocked_message, check_input
 from backend.guardrails import admission, auth_throttle, ratelimit
 from backend.guardrails.output import StreamRedactor, describe_error, describe_failure, redact
 from backend.guardrails.untrusted import scan_chunks
 from backend.guardrails.uploads import (
     UploadRejected,
-    check_chunk_budget,
     max_file_bytes,
     received_files,
     validate,
 )
+from backend.indexing import index_document
 from backend.json_store import StoreError, StoreNotDurable
 from backend.memory import store as memory_store
 from backend.memory.consolidate import (
@@ -61,7 +62,7 @@ from backend.memory.consolidate import (
     log_turn,
     maybe_consolidate,
 )
-from backend.paper_loader import PaperNotFound, load_arxiv, load_document, load_webpage
+from backend.paper_loader import PaperNotFound, find_arxiv_id, load_arxiv, load_document, load_webpage
 from backend.rag_graph import build_graph
 from backend.recovery import recover_thread, repaired_view
 from backend.thread_lock import (
@@ -74,7 +75,7 @@ from backend.thread_lock import (
     thread_locks,
 )
 from backend.url_guard import UnsafeUrl
-from backend.vector_store import add_paper, count_chunks, delete_session_vectors, list_papers
+from backend.vector_store import delete_session_vectors, list_papers
 
 logger = logging.getLogger(__name__)
 
@@ -350,7 +351,6 @@ app.add_middleware(  # last, so outermost: a refusal needs its headers too
 )
 
 
-SESSIONS_FILE = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
 _rename_llm = ChatOpenAI(model="gpt-5.4-mini", **openai_options())
 # SQLite unless DATABASE_URL is set (backend/checkpointer.py); an unusable
 # DATABASE_URL stops startup here.
@@ -377,11 +377,11 @@ LEGACY_OWNER = sessions_store.LEGACY_OWNER
 
 
 def load_sessions() -> dict:
-    return sessions_store.load(SESSIONS_FILE)
+    return sessions_store.load(sessions_store.FILE)
 
 
 def update_sessions(fn):
-    return sessions_store.update(SESSIONS_FILE, fn)
+    return sessions_store.update(sessions_store.FILE, fn)
 
 
 def generate_session_name(first_message: str) -> str:
@@ -983,7 +983,7 @@ def get_sessions(user: dict = Depends(get_current_user)):
     ]
     owned.sort(key=lambda s: s["created_at"], reverse=True)
     # Titles are model text too; only this copy is redacted, the file keeps what it has.
-    return [{**s, "name": redact(s.get("name", ""))} for s in owned]
+    return [{**sessions_store.public(s), "name": redact(s.get("name", ""))} for s in owned]
 
 
 @app.post("/api/sessions")
@@ -1034,7 +1034,7 @@ def _delete_session(session_id: str, user: dict, token: str) -> dict:
     try:
         result = sessions_store.delete_chat(
             session_id,
-            path=SESSIONS_FILE,
+            path=sessions_store.FILE,
             mark=sessions_store.DELETING,
             delete_vectors=delete_session_vectors,
             delete_checkpoint=graph.checkpointer.delete_thread,
@@ -1130,7 +1130,8 @@ def chat(
             # Recorded before the graph runs: expiry skips a chat whose
             # last_active changed, and a chat already being deleted is gone, so
             # its checkpoint is never written again.
-            if not sessions_store.touch(SESSIONS_FILE, session_id):
+            # It also ends a load that lost this chat's lock.
+            if not sessions_store.touch(sessions_store.FILE, session_id, new_owner=True):
                 raise HTTPException(status_code=404, detail="Session not found")
         except (HTTPException, StoreError):
             raise
@@ -1147,7 +1148,7 @@ def chat(
 def _touch_finished(session_id: str) -> None:
     """last_active when the turn ends, however it ends; never breaks it."""
     try:
-        sessions_store.touch(SESSIONS_FILE, session_id)
+        sessions_store.touch(sessions_store.FILE, session_id)
     except Exception as e:
         logger.error("could not record activity for session %s: %s", session_id, describe_failure(e))
 
@@ -1376,15 +1377,15 @@ def _btw_events(req: BtwRequest, user: dict, work: Work) -> Iterator[str]:
 # ── Documents ────────────────────────────────────────────────────────────────
 
 @contextmanager
-def _ingesting(session_id: str, user: dict) -> Iterator[Callable[[], None]]:
+def _ingesting(session_id: str, user: dict) -> Iterator[tuple[ChatDocuments, Callable[[], None]]]:
     """Loading documents holds the chat's lock, like a chat turn or a delete:
     a busy chat answers 409 at once, and two loads on one chat never overlap,
     so the chunk budget is checked and used by one load at a time. Ownership
     is checked again under the lock, and the yielded guard() runs before
-    every persistent write (the Qdrant collection is created by the first
-    add_paper): a chat deleted or marked meanwhile is never recreated, and a
-    lost lock stops the load; so does a shutdown that has waited long enough,
-    between two files and before a write, never in the middle of one. It takes
+    every batch, every persistent write and the commit
+    (indexing.index_document): a chat deleted or marked meanwhile is never
+    recreated, and a lost lock stops the load; so does a shutdown that has
+    waited long enough, never in the middle of a write. It takes
     no chat slot and no chat rate window (those are chat_rate_limit's); uploads
     count in the ingest window only. The sessions.json lock is never held here:
     records are read lock-free."""
@@ -1397,18 +1398,20 @@ def _ingesting(session_id: str, user: dict) -> Iterator[Callable[[], None]]:
                 raise LockLost(f"lost the lock on chat {session_id} while loading documents")
             _require_owned_session(session_id, user)
 
-        yield guard
+        chat = ChatDocuments(session_id, user["id"], token)
+        guard()
+        chat.take_over()
+        yield chat, guard
 
 
-def _ingest(docs: list, session_id: str, guard: Callable[[], None]) -> list[str]:
+def _ingest(docs: list, source: str, chat: ChatDocuments, guard: Callable[[], None]) -> list[str]:
     """Index a loaded document, within the session's chunk budget. Chunks
     that look like instructions to an AI are marked suspicious and reported,
-    never dropped. Runs under the chat's lock (_ingesting)."""
+    never dropped. Runs under the chat's lock (_ingesting). It has returned
+    only when the document is committed."""
     guard()
-    check_chunk_budget(count_chunks(session_id), len(docs))
-    warnings = scan_chunks(docs, f"session {session_id}")  # logged: a link or file name can hold a secret
-    guard()
-    add_paper(docs, session_id)
+    warnings = scan_chunks(docs, f"session {chat.session_id}")  # logged: a link or file name can hold a secret
+    index_document(docs, chat, source, guard)
     return warnings
 
 
@@ -1439,7 +1442,7 @@ def _load_failure(e: Exception, session_id: str) -> str:
 def get_documents(session_id: str, user: dict = Depends(get_current_user)):
     _require_owned_session(session_id, user)
     try:
-        return list_papers(session_id)
+        return list_papers(session_id, user["id"])
     except Exception as e:
         _log_failure(f"listing the documents of session {session_id}", e)
         raise HTTPException(status_code=500, detail=LIST_FAILED) from None
@@ -1480,11 +1483,11 @@ def upload_files(
 ):
     # A plain def, so FastAPI runs it in its threadpool: parsing, embedding
     # and Qdrant writes block, and on the event loop they froze every user.
-    with _ingesting(session_id, user) as guard:
-        return _upload_files(session_id, files, guard)
+    with _ingesting(session_id, user) as (chat, guard):
+        return _upload_files(chat, files, guard)
 
 
-def _upload_files(session_id: str, files: list[UploadFile], guard: Callable[[], None]) -> list[dict]:
+def _upload_files(chat: ChatDocuments, files: list[UploadFile], guard: Callable[[], None]) -> list[dict]:
     results = []
     for index, f in enumerate(files):
         tmp_path = None
@@ -1503,14 +1506,14 @@ def _upload_files(session_id: str, files: list[UploadFile], guard: Callable[[], 
             docs = load_document(tmp_path)
             for doc in docs:
                 doc.metadata["title"] = title
-            warnings = _ingest(docs, session_id, guard)
+            warnings = _ingest(docs, identity("file", title + suffix), chat, guard)
             results.append({"name": f.filename, "status": "ok", "warnings": warnings})
         except UploadRejected as e:
             results.append(_rejected(f.filename, e))
         except (LockLost, StoreError, HTTPException):
             raise  # the chat is gone, its lock lost or its record unreadable: nothing more is written
         except Exception as e:
-            results.append({"name": f.filename, "status": "error", "error": _load_failure(e, session_id)})
+            results.append({"name": f.filename, "status": "error", "error": _load_failure(e, chat.session_id)})
         finally:
             if tmp_path:
                 Path(tmp_path).unlink(missing_ok=True)
@@ -1526,13 +1529,13 @@ def load_urls(
     _rate: None = Depends(ingest_rate_limit),
 ):
     admission.parsed(request)
-    with _ingesting(session_id, user) as guard:
+    with _ingesting(session_id, user) as (chat, guard):
         results = []
         for url in req.urls:
             try:
                 guard()
                 docs = load_webpage(url)
-                warnings = _ingest(docs, session_id, guard)
+                warnings = _ingest(docs, identity("url", url), chat, guard)
                 results.append({"name": url, "status": "ok", "warnings": warnings})
             except UploadRejected as e:
                 results.append(_rejected(url, e))
@@ -1552,11 +1555,12 @@ def load_arxiv_paper(
     _rate: None = Depends(ingest_rate_limit),
 ):
     admission.parsed(request)
-    with _ingesting(session_id, user) as guard:
+    with _ingesting(session_id, user) as (chat, guard):
         try:
-            docs = load_arxiv(req.query.strip())
+            arxiv_id = find_arxiv_id(req.query.strip())
+            docs = load_arxiv(arxiv_id)
             loaded_title = docs[0].metadata.get("title") if docs else req.query.strip()
-            warnings = _ingest(docs, session_id, guard)
+            warnings = _ingest(docs, identity("arxiv", arxiv_id), chat, guard)
             return {"name": loaded_title, "status": "ok", "warnings": warnings}
         except UploadRejected as e:
             raise HTTPException(status_code=e.code, detail=str(e))

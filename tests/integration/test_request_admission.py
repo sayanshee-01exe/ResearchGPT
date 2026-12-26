@@ -56,8 +56,7 @@ def app(env, monkeypatch):  # noqa: F811
     monkeypatch.setattr(formparsers.MultiPartParser, "spool_max_size", 1)  # so really on disk
     for name in ("load_document", "load_webpage", "load_arxiv"):
         monkeypatch.setattr(api, name, load)
-    monkeypatch.setattr(api, "add_paper", lambda docs, session_id: env.ingested.append("embedded"))
-    monkeypatch.setattr(api, "count_chunks", lambda session_id: 0)
+    monkeypatch.setattr(api, "index_document", lambda *args: env.ingested.append("embedded"))
     env.token = env.headers["Authorization"].split()[1]
     env.chat, env.upload = f"/api/sessions/{env.sid}/chat", f"/api/sessions/{env.sid}/documents/files"
 

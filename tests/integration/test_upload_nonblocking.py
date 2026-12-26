@@ -21,9 +21,8 @@ async def test_slow_upload_does_not_delay_health(tmp_path, monkeypatch):
     from backend import users as users_module
 
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
-    monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
-    monkeypatch.setattr(api, "add_paper", lambda docs, session_id: None)
-    monkeypatch.setattr(api, "count_chunks", lambda session_id: 0)
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
+    monkeypatch.setattr(api, "index_document", lambda *args: None)
 
     def slow_loader(path):
         time.sleep(SLOW_S)  # blocking, like PDF parsing and embedding

@@ -36,7 +36,7 @@ def test_secret_never_reaches_the_client_or_memory(tmp_path, monkeypatch):
     from backend import users as users_module
 
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
-    monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
     monkeypatch.setattr(api, "graph", LeakyGraph())
     monkeypatch.setattr(api, "generate_session_name", lambda m: "T")
     monkeypatch.setattr(api, "maybe_consolidate", lambda user_id: None)

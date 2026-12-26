@@ -156,16 +156,17 @@ def test_search_results_are_copied_not_changed(g):
 
 
 @pytest.mark.parametrize("deep, limit", [(False, 12), (True, 36)])
-def test_qdrant_is_asked_for_the_pool(monkeypatch, deep, limit):
+def test_qdrant_is_asked_for_the_pool(monkeypatch, tmp_path, load_into, deep, limit):
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
     client = QdrantClient(location=":memory:")
     monkeypatch.setattr(vector_store, "qdrant_client", client)
     monkeypatch.setattr(vector_store, "embeddings", FixedEmbedding())
     monkeypatch.setattr(vector_store, "EMBEDDING_DIM", 4)
     monkeypatch.setattr(vector_store, "_indexed_collections", set())
     monkeypatch.setattr(rag_graph, "vs_search", vector_store.search)
-    vector_store.add_paper([Document(page_content="same direction", metadata={"title": "Paper A"})], "s1")
+    load_into("s1", [Document(page_content="same direction", metadata={"title": "Paper A"})])
     limits, query_points = [], client.query_points
     monkeypatch.setattr(client, "query_points", lambda *a, **kw: limits.append(kw["limit"]) or query_points(*a, **kw))
-    out = rag_graph._search_papers({"session_id": "s1", "deep": deep, "corpus": []}, "query")
+    out = rag_graph._search_papers({"session_id": "s1", "user_id": "u1", "deep": deep, "corpus": []}, "query")
     assert limits == [limit]
     assert [d.page_content for d in out["retrieved_docs"]] == ["same direction"]
