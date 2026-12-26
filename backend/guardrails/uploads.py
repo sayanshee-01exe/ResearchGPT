@@ -119,6 +119,11 @@ def validate(filename: str | None, content: bytes) -> tuple[str, str]:
     return title, ext
 
 
+def max_stored_chunks() -> int:
+    """Vectors a chat may hold, with the hidden ones that failed loads left."""
+    return 2 * guardrails.UPLOAD_MAX_CHUNKS_PER_SESSION
+
+
 def check_chunk_budget(existing: int, adding: int) -> None:
     limit = guardrails.UPLOAD_MAX_CHUNKS_PER_SESSION
     if existing + adding > limit:

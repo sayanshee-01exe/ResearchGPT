@@ -10,24 +10,38 @@ A chat is deleted in three steps (delete_chat): mark the record, delete its
 data with the lock released, then remove the record. A marked record counts
 as gone everywhere (the API answers 404 and never writes to its thread), and
 one left marked by a crash is finished by the next maintenance run.
+
+A record's "documents" is the registry of what was loaded into the chat, and
+"loader" the lock token of the last one to load (backend/documents.py).
+Neither is ever sent to a client: see public().
 """
 
 import logging
+import os
+import re
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
+
 from backend import json_store
 from backend.checkpointer import LockLost
 from backend.guardrails.output import describe_error
 
+load_dotenv()
 logger = logging.getLogger(__name__)
+
+FILE = Path(os.environ.get("PAPEER_SESSIONS_FILE", "sessions.json"))
 
 LEGACY_OWNER = "legacy"
 EXPIRING = "expiring"  # maintenance expiry; memory is kept
 DELETING = "deleting"  # the user's delete; memory is forgotten too
 MARKS = (EXPIRING, DELETING)
+
+INDEXING, READY, DISCARDED = "indexing", "ready", "discarded"  # a document's states
+_INGESTION_ID = re.compile(r"[0-9a-f]{32}")
 
 
 def now_iso() -> str:
@@ -39,7 +53,35 @@ def _valid(session_id: str, record: dict) -> bool:
     # and one without dates simply never expires.
     return (record.get("id", session_id) == session_id
             and isinstance(record.get("is_named", False), bool)
-            and json_store.strings(record, optional=("user_id", "name", "created_at", "last_active", "status")))
+            and json_store.strings(record, optional=("user_id", "name", "created_at", "last_active", "status", "loader"))
+            and _valid_documents(record.get("documents", {})))
+
+
+def _valid_documents(documents: Any) -> bool:
+    """Records from before the registry have none."""
+    return isinstance(documents, dict) and all(
+        _INGESTION_ID.fullmatch(ingestion) and isinstance(entry, dict)
+        and json_store.strings(entry, required=("identity", "title", "fingerprint", "at"))
+        and entry.get("state") in (INDEXING, READY, DISCARDED)
+        and type(entry.get("chunks")) is int and entry["chunks"] > 0 and _parse(entry["at"]) is not None
+        for ingestion, entry in documents.items())
+
+
+def discard_unfinished(documents: dict) -> None:
+    for entry in documents.values():
+        if entry["state"] == INDEXING:
+            entry.update(state=DISCARDED, at=now_iso())
+
+
+def end_loads(record: dict, loader: str = "") -> None:
+    """For the new holder of the chat's lock: a load that is not finished now
+    never will be, since a load holds that lock from before it starts."""
+    discard_unfinished(record.get("documents", {}))
+    record["loader"] = loader
+
+
+def public(record: dict) -> dict:
+    return {key: value for key, value in record.items() if key not in ("documents", "loader")}
 
 
 def _tag_legacy(sessions: dict) -> dict:
@@ -64,13 +106,16 @@ def is_marked(record: dict | None) -> bool:
     return bool(record) and record.get("status") in MARKS
 
 
-def touch(path: Path, session_id: str, when: str | None = None) -> bool:
-    """Set last_active. False when the chat is gone or being deleted."""
+def touch(path: Path, session_id: str, when: str | None = None, *, new_owner: bool = False) -> bool:
+    """Set last_active. False when the chat is gone or being deleted.
+    new_owner: the caller has just got the chat's lock."""
     def set_active(sessions: dict) -> bool:
         record = sessions.get(session_id)
         if record is None or is_marked(record):
             return False
         record["last_active"] = when or now_iso()
+        if new_owner and "loader" in record:
+            end_loads(record)
         return True
 
     return update(path, set_active)

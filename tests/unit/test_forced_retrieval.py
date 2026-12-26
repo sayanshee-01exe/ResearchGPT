@@ -234,5 +234,5 @@ def test_retrieval_tool_defaults_deep_and_corpus_when_the_state_lacks_them(monke
     graph.add_edge("retrieval", END)
     out = graph.compile().invoke(state)
     pool = min(rag_graph.MAX_K, rag_graph.POOL_FACTOR * rag_graph.resolve_k(deep=False, requested=4))
-    assert calls == [{"query": "q", "session_id": "s1", "k": pool, "titles": []}]
+    assert calls == [{"query": "q", "session_id": "s1", "user_id": None, "k": pool, "titles": []}]
     assert out["messages"][-1].content == "No relevant documents found in the vector store."

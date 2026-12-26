@@ -54,7 +54,7 @@ def env(tmp_path, monkeypatch):
 
     files = {"users": tmp_path / "users.json", "sessions": tmp_path / "sessions.json"}
     monkeypatch.setattr(users, "USERS_FILE", files["users"])
-    monkeypatch.setattr(api, "SESSIONS_FILE", files["sessions"])
+    monkeypatch.setattr("backend.sessions_store.FILE", files["sessions"])
     client = TestClient(api.app, raise_server_exceptions=False)
     body = client.post("/api/auth/signup", json=SIGNUP).json()
     headers = {"Authorization": f"Bearer {body['token']}"}
@@ -95,8 +95,7 @@ def test_a_store_damaged_midway_stops_the_request(env, monkeypatch, name):
     for step in ("load_document", "load_webpage", "load_arxiv", "delete_session_vectors"):
         monkeypatch.setattr(env.api, step, load)
     monkeypatch.setattr(env.api, "forget_session", lambda *args: None)
-    monkeypatch.setattr(env.api, "add_paper", lambda docs, sid: indexed.append(sid))
-    monkeypatch.setattr(env.api, "count_chunks", lambda sid: 0)
+    monkeypatch.setattr(env.api, "index_document", lambda docs, *args: indexed.append(docs))
     response = env.call(name) if name != "files" else env.client.post(
         f"/api/sessions/{env.sid}/documents/files", headers=env.headers,
         files=[("files", ("p.txt", b"text", "text/plain"))])
@@ -104,7 +103,7 @@ def test_a_store_damaged_midway_stops_the_request(env, monkeypatch, name):
 
 
 def test_a_chat_that_cannot_record_its_start_is_503_before_the_graph_runs(env, monkeypatch):
-    def touch(path, sid):
+    def touch(path, sid, **kwargs):
         raise json_store.StoreUnavailable("sessions.json is busy")
 
     monkeypatch.setattr(env.api.sessions_store, "touch", touch)

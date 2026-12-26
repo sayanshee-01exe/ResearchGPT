@@ -91,8 +91,8 @@ def test_count_chunks(monkeypatch, qdrant):
     from backend import vector_store
 
     monkeypatch.setattr(vector_store, "qdrant_client", qdrant)
-    assert vector_store.count_chunks("s-1") == 0
+    assert vector_store.count_chunks("s-1", []) == 0
     name = vector_store.get_collection_name("s-1")
     qdrant.create_collection(name, vectors_config=VectorParams(size=2, distance=Distance.COSINE))
     qdrant.upsert(name, points=[PointStruct(id=i, vector=[1.0, 0.0], payload={}) for i in range(3)])
-    assert vector_store.count_chunks("s-1") == 3
+    assert vector_store.count_chunks("s-1", []) == 3

@@ -9,7 +9,7 @@ from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from qdrant_client import QdrantClient
 
-from backend import vector_store
+from backend import sessions_store, vector_store
 from backend.guardrails.untrusted import wrap_documents
 
 VECTORS = {
@@ -31,14 +31,16 @@ class FixedEmbedding(Embeddings):
 
 
 @pytest.fixture
-def store(monkeypatch):
+def store(monkeypatch, tmp_path, load_into):
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
     monkeypatch.setattr(vector_store, "qdrant_client", QdrantClient(location=":memory:"))
     monkeypatch.setattr(vector_store, "embeddings", FixedEmbedding())
     monkeypatch.setattr(vector_store, "EMBEDDING_DIM", 4)
     monkeypatch.setattr(vector_store, "_indexed_collections", set())
 
-    def add(text, title="Paper A", **meta):
-        vector_store.add_paper([Document(page_content=text, metadata={"title": title, **meta})], "s1")
+    def add(text, title=None, **meta):
+        # Each is a document of its own, so each needs its own title.
+        load_into("s1", [Document(page_content=text, metadata={"title": title or text, **meta})], name=text)
 
     return add
 
@@ -46,7 +48,7 @@ def store(monkeypatch):
 def test_scores_are_qdrant_cosines_in_rank_order(store):
     for text in ("orthogonal", "same direction", "opposite", "sixty degrees"):
         store(text)
-    docs = vector_store.search("query", "s1", k=4)
+    docs = vector_store.search("query", "s1", "u1", k=4)
     got = [(d.page_content, d.metadata["retrieval_score"]) for d in docs]
     assert [t for t, _ in got] == ["same direction", "sixty degrees", "orthogonal", "opposite"]
     assert [s for _, s in got] == pytest.approx([1.0, 0.5, 0.0, -1.0], abs=1e-6)
@@ -56,12 +58,12 @@ def test_scores_are_qdrant_cosines_in_rank_order(store):
 def test_k_still_bounds_the_result(store):
     for text in ("orthogonal", "same direction", "sixty degrees"):
         store(text)
-    assert len(vector_store.search("query", "s1", k=2)) == 2
+    assert len(vector_store.search("query", "s1", "u1", k=2)) == 2
 
 
 def test_stored_score_and_origin_never_pose_as_this_search(store):
     store("orthogonal", retrieval_score=0.99, retrieval_origin=7)
-    [doc] = vector_store.search("query", "s1", k=1)
+    [doc] = vector_store.search("query", "s1", "u1", k=1)
     assert doc.metadata["retrieval_score"] == pytest.approx(0.0, abs=1e-6)
     assert "retrieval_origin" not in doc.metadata
 
@@ -69,15 +71,16 @@ def test_stored_score_and_origin_never_pose_as_this_search(store):
 def test_corpus_filter_still_applies(store):
     store("same direction", title="Paper A")
     store("sixty degrees", title="Paper B")
-    docs = vector_store.search("query", "s1", k=4, titles=["Paper B"])
+    docs = vector_store.search("query", "s1", "u1", k=4, titles=["Paper B"])
     assert [d.metadata["title"] for d in docs] == ["Paper B"]
     assert docs[0].metadata["retrieval_score"] == pytest.approx(0.5, abs=1e-6)
 
 
 def test_other_sessions_are_not_searched(store):
     store("same direction")
+    sessions_store.update(sessions_store.FILE, lambda s: s.setdefault("s2", {"id": "s2", "user_id": "u1"}))
     vector_store.get_vectorstore("s2")  # empty collection of another chat
-    assert vector_store.search("query", "s2", k=4) == []
+    assert vector_store.search("query", "s2", "u1", k=4) == []
 
 
 def test_the_model_never_sees_stamped_metadata():

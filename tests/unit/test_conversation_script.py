@@ -43,7 +43,7 @@ class Search:
     def __init__(self, chunks):
         self.chunks, self.queries = chunks, []
 
-    def __call__(self, query, session_id, k=4, titles=None):
+    def __call__(self, query, session_id, user_id, k=4, titles=None):
         self.queries.append(query)
         wanted = keywords(query)
         scored = [(len(wanted & keywords(c.page_content)), i) for i, c in enumerate(self.chunks)]
@@ -138,7 +138,7 @@ def conversation(tmp_path, monkeypatch, chunks):
     monkeypatch.setattr(memory, "MEMORY_ENABLED", False)
     search = Search(chunks)
     monkeypatch.setattr(rag_graph, "vs_search", search)
-    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id: [PAPER_TITLE])
+    monkeypatch.setattr(rag_graph, "vs_list_papers", lambda session_id, user_id: [PAPER_TITLE])
     monkeypatch.setattr(rag_graph, "retrieval_llm_required", RequiredAgent())
     monkeypatch.setattr(rag_graph, "retrieval_llm", AutoAgent())
     monkeypatch.setattr(rag_graph, "llm", AnswerModel())

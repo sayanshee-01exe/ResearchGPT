@@ -65,7 +65,7 @@ def env(tmp_path, monkeypatch):
 
     graph = GateGraph()
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
-    monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
     monkeypatch.setattr(api, "graph", graph)
     monkeypatch.setattr(api, "generate_session_name", lambda message: "Lock Test")
     monkeypatch.setattr(api.memory, "MEMORY_ENABLED", False)

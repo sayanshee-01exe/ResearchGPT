@@ -28,6 +28,7 @@ from backend.guardrails.format_check import check_length_limits, decide_length_m
 from backend.guardrails.output import check_citations, describe_failure, redact
 from backend.guardrails.titles import clean_web_title
 from backend.guardrails.untrusted import UNTRUSTED_CONTENT_RULE, wrap, wrap_documents
+from backend.json_store import StoreError
 from backend.memory.retrieve import preference_memory, recall
 from backend.models import ClaimVerificationResult, RelevancyDecision, RouterDecision
 from backend.retrieval_quality import POOL_FACTOR, filter_search, same_chunk
@@ -393,6 +394,7 @@ def _paper_search(state: dict, query: str, requested: int | None = None) -> list
     docs = vs_search(
         query=query,
         session_id=state["session_id"],
+        user_id=state.get("user_id"),
         k=min(MAX_K, POOL_FACTOR * k),
         titles=state.get("corpus") or [],
     )
@@ -404,9 +406,9 @@ def _paper_search(state: dict, query: str, requested: int | None = None) -> list
     return _stamp_origin(kept, state.get("retrieval_origins", 0))
 
 
-def _available_papers(session_id: str, corpus: list[str] | None) -> str:
+def _available_papers(session_id: str, user_id: str | None, corpus: list[str] | None) -> str:
     """Titles of the papers this turn is allowed to see, as readable text."""
-    titles = vs_list_papers(session_id)
+    titles = vs_list_papers(session_id, user_id)
     selected = [c for c in (corpus or []) if c and c.strip()]
     if selected:
         titles = [t for t in titles if t in selected]
@@ -422,7 +424,7 @@ def _available_papers(session_id: str, corpus: list[str] | None) -> str:
 
 def list_papers_node(state: RAGState) -> dict:
     """Answer 'which papers are loaded?' from the collection itself."""
-    answer = _available_papers(state["session_id"], state.get("corpus"))
+    answer = _available_papers(state["session_id"], state.get("user_id"), state.get("corpus"))
     # Stored like any answer, so the thread shows it after a reload.
     return {"answer": answer, "messages": [AIMessage(content=answer)], "route": "list_papers"}
 
@@ -554,11 +556,12 @@ def _search_papers(state: RAGState, query: str) -> dict:
     """Paper search without the agent: the retrieval tool's search, as one
     attempt. A failed search is logged and counts as an attempt that found
     nothing, so the turn ends in the usual "nothing found" reply. One that
-    timed out ends the turn instead: nothing was looked at."""
+    timed out, or could not read which documents are there, ends the turn
+    instead: nothing was looked at."""
     try:
         docs = _paper_search(state, query)
     except Exception as e:
-        if is_timeout(e):
+        if is_timeout(e) or isinstance(e, StoreError):
             raise
         logger.error("direct paper search failed: %s", describe_failure(e))
         docs = []

@@ -11,15 +11,12 @@ PDF = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n"
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(tmp_path, monkeypatch, indexed):
     from backend import api
     from backend import users as users_module
 
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
-    monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
-    indexed = []
-    monkeypatch.setattr(api, "add_paper", lambda docs, session_id: indexed.extend(docs))
-    monkeypatch.setattr(api, "count_chunks", lambda session_id: len(indexed))
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
     loaded = []
 
     def fake_loader(path):
@@ -27,7 +24,7 @@ def env(tmp_path, monkeypatch):
         return [Document(page_content="chunk", metadata={}) for _ in range(3)]
 
     monkeypatch.setattr(api, "load_document", fake_loader)
-    monkeypatch.setattr(api, "load_webpage", lambda url: [Document(page_content="w", metadata={})] * 3)
+    monkeypatch.setattr(api, "load_webpage", lambda url: [Document(page_content="w", metadata={"title": "W"})] * 3)
     monkeypatch.setattr(api, "load_arxiv", lambda q: [Document(page_content="a", metadata={"title": "A"})] * 3)
 
     client = TestClient(api.app)

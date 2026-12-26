@@ -40,7 +40,7 @@ def env(tmp_path, monkeypatch, fake_backends, seed):
     from backend import users as users_module
 
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
-    monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
     monkeypatch.setattr(api, "delete_session_vectors", lambda session_id: True)
     monkeypatch.setattr(api.graph, "checkpointer", FakeCheckpointer(), raising=False)
     monkeypatch.setattr(api, "generate_session_name", lambda message: "Named")

@@ -298,6 +298,42 @@ def fake_backends(monkeypatch, qdrant, emb):
     return qdrant, emb
 
 
+@pytest.fixture
+def indexed(monkeypatch, fake_backends):
+    """Documents are really indexed, into in-memory Qdrant with fake
+    embeddings. The list holds every chunk written so far, visible or not."""
+    from backend import vector_store
+
+    written, insert = [], vector_store.insert
+
+    def recorded(session_id, ingestion, docs, vectors):
+        insert(session_id, ingestion, docs, vectors)
+        written.extend(docs)
+
+    monkeypatch.setattr(vector_store, "EMBEDDING_DIM", EMBED_DIM)
+    monkeypatch.setattr(vector_store, "_indexed_collections", set())
+    monkeypatch.setattr(vector_store, "insert", recorded)
+    return written
+
+
+@pytest.fixture
+def load_into():
+    """Load documents as the app does, holding the chat's lock:
+    load_into("s1", docs, name="a.pdf"). The chat is made if there is none."""
+    from backend import sessions_store
+    from backend.documents import ChatDocuments, identity
+    from backend.indexing import index_document
+    from backend.thread_lock import holding, thread_locks
+
+    def load(session_id, docs, name="a.pdf", user_id="u1", check=None):
+        sessions_store.update(sessions_store.FILE, lambda sessions: sessions.setdefault(
+            session_id, {"id": session_id, "user_id": user_id}))
+        with holding(thread_locks, session_id) as token:
+            index_document(docs, ChatDocuments(session_id, user_id, token), identity("file", name), check)
+
+    return load
+
+
 class FakeLLM:
     """Stand-in for a chat model used via `.with_structured_output(Schema)`.
 

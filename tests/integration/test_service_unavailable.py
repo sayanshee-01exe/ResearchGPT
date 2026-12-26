@@ -37,7 +37,7 @@ def env(tmp_path, monkeypatch):
     from backend import users as users_module
 
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
-    monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
     graph = rag_graph.build_graph(db_path=str(tmp_path / "cp.db"))
     monkeypatch.setattr(api, "graph", graph)
     pool = Pool()

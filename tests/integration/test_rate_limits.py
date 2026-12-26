@@ -28,13 +28,12 @@ def env(tmp_path, monkeypatch):
     from backend import users as users_module
 
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
-    monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
     monkeypatch.setattr(api, "graph", QuietGraph())
     monkeypatch.setattr(api, "generate_session_name", lambda m: "T")
     monkeypatch.setattr(api, "maybe_consolidate", lambda user_id: None)
     monkeypatch.setattr(api, "handle_btw", lambda q: iter(["side"]))
-    monkeypatch.setattr(api, "add_paper", lambda docs, session_id: None)
-    monkeypatch.setattr(api, "count_chunks", lambda session_id: 0)
+    monkeypatch.setattr(api, "index_document", lambda *args: None)
     monkeypatch.setattr(api, "load_webpage", lambda url: [Document(page_content="w", metadata={})])
     monkeypatch.setattr(api, "load_arxiv", lambda q: [Document(page_content="a", metadata={"title": "A"})])
 

@@ -9,25 +9,25 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 
-from backend import guardrails, json_store, sessions_store
+from backend import guardrails, json_store, sessions_store, vector_store
 from backend.guardrails import ratelimit
 from backend.thread_lock import thread_locks
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(tmp_path, monkeypatch, indexed):
     from backend import api
     from backend import users as users_module
 
     monkeypatch.setattr(users_module, "USERS_FILE", tmp_path / "users.json")
-    monkeypatch.setattr(api, "SESSIONS_FILE", tmp_path / "sessions.json")
-    indexed, loaded = [], []
+    monkeypatch.setattr("backend.sessions_store.FILE", tmp_path / "sessions.json")
+    loaded, insert = [], vector_store.insert
 
-    def add_paper(docs, session_id):
+    def checked_insert(*args):
         # The sessions.json lock is never held around a Qdrant write.
-        assert json_store._mutex.acquire(blocking=False), "sessions lock held during add_paper"
+        assert json_store._mutex.acquire(blocking=False), "sessions lock held during a write"
         json_store._mutex.release()
-        indexed.extend(docs)
+        insert(*args)
 
     def loader(kind):
         def load(arg):
@@ -35,8 +35,7 @@ def env(tmp_path, monkeypatch):
             return [Document(page_content=kind, metadata={"title": kind}) for _ in range(3)]
         return load
 
-    monkeypatch.setattr(api, "add_paper", add_paper)
-    monkeypatch.setattr(api, "count_chunks", lambda session_id: len(indexed))
+    monkeypatch.setattr(vector_store, "insert", checked_insert)
     monkeypatch.setattr(api, "load_document", loader("file"))
     monkeypatch.setattr(api, "load_webpage", loader("url"))
     monkeypatch.setattr(api, "load_arxiv", loader("arxiv"))
@@ -78,7 +77,7 @@ def test_a_chat_marked_between_the_first_check_and_the_lock_is_404_and_untouched
     real_acquire = lock.acquire
 
     def mark_then_acquire(session_id):  # a delete marks the chat just before the load gets the lock
-        sessions_store.update(env.api.SESSIONS_FILE,
+        sessions_store.update(sessions_store.FILE,
                               lambda s: s[session_id].__setitem__("status", sessions_store.DELETING))
         return real_acquire(session_id)
 
@@ -111,12 +110,12 @@ def test_a_chat_deleted_mid_load_is_never_recreated(env, monkeypatch):
     real = env.api.load_webpage
 
     def load_then_delete(url):
-        sessions_store.update(env.api.SESSIONS_FILE, lambda s: s.pop(env.sid))
+        sessions_store.update(sessions_store.FILE, lambda s: s.pop(env.sid))
         return real(url)
 
     monkeypatch.setattr(env.api, "load_webpage", load_then_delete)
     assert env.post("urls").status_code == 404
-    assert env.indexed == []  # add_paper (which creates the collection) never ran
+    assert env.indexed == []  # insert (which creates the collection) never ran
 
 
 def test_two_loads_at_once_never_pass_the_chunk_budget_together(env, monkeypatch):
